@@ -193,7 +193,7 @@ pub fn build_musicxml_from_homr_parts(
             }
             if !has_events {
                 xml.push_str(&format!(
-                    "      <note><rest measure=\"yes\"/><duration>{WHOLE_NOTE_TICKS}</duration><type>whole</type></note>\n"
+                    "      <note><rest measure=\"yes\"/><duration>{WHOLE_NOTE_TICKS}</duration><voice>1</voice><type>whole</type></note>\n"
                 ));
             }
 
@@ -556,6 +556,8 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
                         *tie_stop = true;
                     }
                     tied_any = true;
+                    // Cette liaison de départ venait d'être consommée comme `<tie>` et non comme phrasé.
+                    open_phrase_slur = false;
                 }
             }
 
@@ -628,9 +630,10 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
     }
 }
 
-/// Supprime les `<slur>` orphelins (début sans fin ou fin sans début) afin d'éviter des arcs
-/// aberrants traversant plusieurs systèmes dans Verovio.
+/// Supprime les `<slur>` orphelins (début sans fin ou fin sans début) ou aberrants
+/// (> 4 mesures d'écart) afin d'éviter des arcs erronés ou inter-portées dans Verovio.
 fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
+    const MAX_SLUR_MEASURE_SPAN: usize = 4;
     let mut open_start: Option<(usize, usize)> = None;
 
     for m_idx in 0..measures.len() {
@@ -641,12 +644,38 @@ fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
                     slur_stop,
                     ..
                 } => (*slur_start, *slur_stop),
+                MeasureEvent::Rest {
+                    is_measure_rest: true,
+                    ..
+                } => {
+                    // Une mesure entière de silence interrompt tout phrasé ouvert.
+                    if let Some((om, oe)) = open_start.take() {
+                        if let MeasureEvent::Note { slur_start, .. } =
+                            &mut measures[om].events[oe]
+                        {
+                            *slur_start = false;
+                        }
+                    }
+                    continue;
+                }
                 MeasureEvent::Rest { .. } => continue,
             };
 
             if has_stop {
-                if open_start.is_some() {
-                    open_start = None;
+                if let Some((om, oe)) = open_start.take() {
+                    if m_idx.saturating_sub(om) > MAX_SLUR_MEASURE_SPAN {
+                        // Écart trop grand : probablement deux extrémités orphelines distinctes.
+                        if let MeasureEvent::Note { slur_start, .. } =
+                            &mut measures[om].events[oe]
+                        {
+                            *slur_start = false;
+                        }
+                        if let MeasureEvent::Note { slur_stop, .. } =
+                            &mut measures[m_idx].events[e_idx]
+                        {
+                            *slur_stop = false;
+                        }
+                    }
                 } else if let MeasureEvent::Note { slur_stop, .. } =
                     &mut measures[m_idx].events[e_idx]
                 {
@@ -998,6 +1027,7 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
             if *tie_start {
                 xml.push_str("<tie type=\"start\"/>");
             }
+            xml.push_str("<voice>1</voice>");
             xml.push_str(&format!("<type>{note_type}</type>"));
             for _ in 0..*dots {
                 xml.push_str("<dot/>");
@@ -1046,7 +1076,7 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
                 xml.push_str("<rest/>");
             }
             xml.push_str(&format!(
-                "<duration>{duration_ticks}</duration><type>{note_type}</type>"
+                "<duration>{duration_ticks}</duration><voice>1</voice><type>{note_type}</type>"
             ));
             for _ in 0..*dots {
                 xml.push_str("<dot/>");
@@ -1165,6 +1195,15 @@ mod tests {
             mix_mode: MixMode::Normal,
         }];
 
+        // Motif réel September Soprano mes. 2-3 : liaison de barre `E4 -> E4` (slurStart + slurStop)
+        // immédiatement suivie d'une syncope `F#4 -> F#4` avec `slurStop` orphelin.
+        let mut e_bar_end = sym("note_8", "E4", "_");
+        e_bar_end.slur = "slurStart".to_string();
+        let mut e_bar_start = sym("note_8", "E4", "_");
+        e_bar_start.slur = "beamStart_slurStop".to_string();
+        let mut e_bar_2 = sym("note_8", "E4", "_");
+        e_bar_2.slur = "beamStop".to_string();
+        let r8 = sym("rest_8", ".", ".");
         let n1 = sym("note_8", "F4", "#");
         let mut n2 = sym("note_8", "F4", "#");
         n2.slur = "beamStart_slurStop".to_string();
@@ -1176,6 +1215,11 @@ mod tests {
             sym("clef_G2", ".", "."),
             sym("keySignature_3", ".", "."),
             sym("timeSignature/4", ".", "."),
+            e_bar_end,
+            sym("barline", ".", "."),
+            e_bar_start,
+            e_bar_2,
+            r8,
             n1,
             n2,
             n3,
@@ -1187,9 +1231,10 @@ mod tests {
         ];
 
         let (xml, count) = build_musicxml_from_homr_parts("Syncope", &parts, &[tokens], 122);
-        assert_eq!(count, 4);
-        assert!(xml.contains("<tie type=\"start\"/>"));
-        assert!(xml.contains("<tie type=\"stop\"/>"));
+        assert_eq!(count, 7);
+        // Les DEUX liaisons (E4->E4 à la barre ET F#4->F#4 syncopé) doivent devenir des `<tie>`.
+        assert_eq!(xml.matches("<tie type=\"start\"/>").count(), 2);
+        assert_eq!(xml.matches("<tie type=\"stop\"/>").count(), 2);
         // La clef et l'armure identiques au système 2 ne doivent pas être ré-émises.
         assert_eq!(xml.matches("<fifths>3</fifths>").count(), 1);
         assert_eq!(xml.matches("<sign>G</sign>").count(), 1);
