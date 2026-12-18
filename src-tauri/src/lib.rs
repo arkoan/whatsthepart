@@ -16,7 +16,8 @@ use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
     BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrImportResult, OmrStatus,
-    PartConfig, ProjectMeta, ProjectPayload, StartingChordNote, TransportAction, TransportState,
+    PartConfig, ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote,
+    TransportAction, TransportState,
 };
 
 pub struct AppState {
@@ -104,6 +105,24 @@ async fn import_pdf(app: AppHandle, path: String) -> Result<OmrImportResult, Str
     })
     .await
     .map_err(|err| format!("Tâche OMR interrompue : {err}"))?
+}
+
+#[tauri::command]
+async fn get_project_source_pdf_pages(
+    path: String,
+    show_guides: Option<bool>,
+) -> Result<Vec<SourcePdfPagePreview>, String> {
+    let guides = show_guides.unwrap_or(false);
+    let project_path = PathBuf::from(path);
+
+    tokio::task::spawn_blocking(move || {
+        let Some(pdf_bytes) = books::read_project_source_pdf(&project_path)? else {
+            return Ok(Vec::new());
+        };
+        omr::render_source_pdf_previews(&pdf_bytes, guides)
+    })
+    .await
+    .map_err(|err| format!("Rendu aperçu source.pdf interrompu : {err}"))?
 }
 
 #[tauri::command]
@@ -377,6 +396,7 @@ pub fn run() {
             omr_get_status,
             omr_download_models,
             import_pdf,
+            get_project_source_pdf_pages,
             load_project,
             save_project,
             play_single_note,

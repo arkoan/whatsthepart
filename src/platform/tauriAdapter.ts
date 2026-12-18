@@ -14,6 +14,7 @@ import type {
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
+  SourcePdfPagePreview,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -46,6 +47,16 @@ export class TauriAdapter implements PlatformAdapter {
 
   async importPdf(path: string): Promise<OmrImportResult> {
     return invoke<OmrImportResult>("import_pdf", { path });
+  }
+
+  async getProjectSourcePdfPages(
+    path: string,
+    showGuides = false,
+  ): Promise<SourcePdfPagePreview[]> {
+    return invoke<SourcePdfPagePreview[]>("get_project_source_pdf_pages", {
+      path,
+      showGuides,
+    });
   }
 
   async onOmrProgress(

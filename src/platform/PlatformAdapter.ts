@@ -12,6 +12,7 @@ import type {
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
+  SourcePdfPagePreview,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -29,6 +30,10 @@ export interface PlatformAdapter {
     listener: (event: OmrModelDownloadEvent) => void,
   ): Promise<() => void>;
   importPdf(path: string): Promise<OmrImportResult>;
+  getProjectSourcePdfPages(
+    path: string,
+    showGuides?: boolean,
+  ): Promise<SourcePdfPagePreview[]>;
   onOmrProgress(
     listener: (event: OmrProgressEvent) => void,
   ): Promise<() => void>;

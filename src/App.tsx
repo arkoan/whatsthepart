@@ -22,6 +22,7 @@ import type {
   PartConfig,
   ProjectMeta,
   ProjectPayload,
+  SourcePdfPagePreview,
   StartingChordNote,
   TouchMode,
 } from "./types/choral";
@@ -79,6 +80,13 @@ export default function App() {
   const [isRenderingScore, setIsRenderingScore] = useState<boolean>(true);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [continuousMode, setContinuousMode] = useState<boolean>(true);
+  const [activeProjectPath, setActiveProjectPath] = useState<string | null>(
+    null,
+  );
+  const [sourcePdfPages, setSourcePdfPages] = useState<SourcePdfPagePreview[]>(
+    [],
+  );
+  const [showRasterGuides, setShowRasterGuides] = useState<boolean>(true);
 
   const [touchMode, setTouchMode] = useState<TouchMode>("ear");
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
@@ -101,6 +109,31 @@ export default function App() {
       void adapter.setBpm(nextBpm);
     },
   });
+
+  // Charge les pages rasterisées du `source.pdf` embarqué si le projet .choral en contient un.
+  useEffect(() => {
+    if (!activeProjectPath) {
+      setSourcePdfPages([]);
+      return;
+    }
+    let cancelled = false;
+    void adapter
+      .getProjectSourcePdfPages(activeProjectPath, showRasterGuides)
+      .then((pages) => {
+        if (!cancelled) {
+          setSourcePdfPages(pages);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSourcePdfPages([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adapter, activeProjectPath, showRasterGuides]);
 
   // Rendu Verovio WASM dès que le MusicXML ou le mode Continu/Paginé change.
   useEffect(() => {
@@ -273,6 +306,7 @@ export default function App() {
       enrichedMeta.parts = applyVoicePreference(enrichedMeta.parts);
 
       setActiveScoreId(scoreId);
+      setActiveProjectPath(payload.path);
       setMeta(enrichedMeta);
       setMusicxml(payload.musicxml);
       tempo.setManualBpm(enrichedMeta.bpm);
@@ -321,6 +355,7 @@ export default function App() {
       let nextMusicXml: string;
 
       if (demo) {
+        setActiveProjectPath(null);
         nextMeta = {
           ...demo.meta,
           bpm: item.override_bpm ?? demo.meta.bpm,
@@ -332,6 +367,7 @@ export default function App() {
       } else {
         try {
           const loaded = await adapter.loadProject(item.file_path);
+          setActiveProjectPath(loaded.path);
           nextMeta = buildProjectMetaFromMusicXml(
             loaded.musicxml,
             item.custom_label ?? loaded.meta.title,
@@ -680,7 +716,10 @@ export default function App() {
           error={renderError}
           verovioVersion={verovioVersion}
           continuousMode={continuousMode}
+          sourcePdfPages={sourcePdfPages}
+          showRasterGuides={showRasterGuides}
           onToggleContinuousMode={setContinuousMode}
+          onToggleRasterGuides={setShowRasterGuides}
           onNoteTap={(note) => void handleNoteTap(note)}
         />
 

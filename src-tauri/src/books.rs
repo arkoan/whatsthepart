@@ -152,6 +152,31 @@ pub fn save_project_with_source_pdf(
     Ok(())
 }
 
+/// Lit le `source.pdf` embarqué dans une archive `.choral`, s'il existe.
+pub fn read_project_source_pdf(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "choral" && ext != "zip" {
+        return Ok(None);
+    }
+
+    let file =
+        File::open(path).map_err(|err| format!("Impossible d'ouvrir {}: {err}", path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| format!("Archive .choral invalide : {err}"))?;
+
+    match read_zip_entry_to_bytes(&mut archive, "source.pdf") {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Liste tous les Books locaux (`books/*.json`) triés du plus récent au plus ancien.
 pub fn list_books(data_dir: &Path) -> Result<Vec<BookPayload>, String> {
     let books_dir = ensure_subdir(data_dir, BOOKS_SUBDIR)?;

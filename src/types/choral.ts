@@ -163,6 +163,14 @@ export interface OmrImportResult {
   warnings: string[];
 }
 
+export interface SourcePdfPagePreview {
+  page_number: number;
+  width: number;
+  height: number;
+  staves_detected: number;
+  image_data_url: string;
+}
+
 export interface GmTimbreOption {
   program: number;
   label: string;

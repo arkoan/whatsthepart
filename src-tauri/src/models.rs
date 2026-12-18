@@ -224,3 +224,12 @@ pub struct OmrImportResult {
     pub pages: Vec<OmrPageAnalysis>,
     pub warnings: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourcePdfPagePreview {
+    pub page_number: usize,
+    pub width: u32,
+    pub height: u32,
+    pub staves_detected: usize,
+    pub image_data_url: String,
+}

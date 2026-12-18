@@ -672,6 +672,96 @@ select {
   will-change: transform;
 }
 
+.active-pill {
+  border-color: var(--accent) !important;
+  color: var(--accent) !important;
+  background: rgba(56, 189, 248, 0.14) !important;
+}
+
+.raster-overlay-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 14px;
+  background: #0f172a;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.slider-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.slider-control input[type="range"] {
+  width: 110px;
+  accent-color: var(--accent);
+}
+
+.raster-overlay-layer {
+  position: absolute;
+  inset: 14px;
+  pointer-events: none;
+  transform-origin: top center;
+  mix-blend-mode: multiply;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.raster-overlay-layer img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.score-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.raster-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.column-caption {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.raster-page-card {
+  margin: 0;
+  background: var(--sheet-bg);
+  border-radius: 10px;
+  padding: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.raster-page-card img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 4px;
+}
+
+.raster-page-card figcaption {
+  margin-top: 6px;
+  font-size: 0.74rem;
+  color: #475569;
+  text-align: center;
+}
+
 /* ---------------- StatusBar ---------------- */
 .status-bar {
   display: flex;

@@ -21,12 +21,15 @@ use crate::homr_onnx::{
 };
 use crate::models::{
     MixMode, OmrBackendKind, OmrImportResult, OmrModelFileStatus, OmrPageAnalysis,
-    OmrProgressEvent, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, CURRENT_SCHEMA_VERSION,
+    OmrProgressEvent, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, SourcePdfPagePreview,
+    CURRENT_SCHEMA_VERSION,
 };
 
 pub const TARGET_OMR_DPI: u32 = 300;
 const PDF_POINTS_PER_INCH: f32 = 72.0;
 const MAX_RASTER_DIM: f32 = 4200.0;
+const TARGET_PREVIEW_DPI: f32 = 150.0;
+const OVERLAY_PREVIEW_MAX_WIDTH: u32 = 1400;
 const PREVIEW_MAX_WIDTH: u32 = 460;
 
 /// Modèles ONNX `homr` (Transformer Encodeur + Décodeur) attendus dans `<app_data_dir>/models/homr/`.
@@ -154,7 +157,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
         let mut processed_staves = 0usize;
 
         for page in pages {
-            for (staff_idx, staff) in page.staves.iter().enumerate() {
+            for staff_idx in 0..page.staves.len() {
                 processed_staves += 1;
                 let pct = 45 + ((processed_staves * 48) / total_staves.max(1)) as u8;
                 on_progress(OmrProgressEvent {
@@ -168,26 +171,13 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     ),
                 });
 
-                let unit = staff.unit_size();
-                let above_limit = if staff_idx > 0 {
-                    page.staves[staff_idx - 1].y_bottom
-                } else {
-                    0
-                };
-                let below_limit = if staff_idx + 1 < page.staves.len() {
-                    page.staves[staff_idx + 1].y_top
-                } else {
-                    page.height
-                };
-
-                let y_min = ((staff.y_top as f32) - 4.0 * unit)
-                    .max(above_limit as f32)
-                    .max(0.0) as u32;
-                let y_max = ((staff.y_bottom as f32) + 4.0 * unit)
-                    .min(below_limit as f32)
-                    .min(page.height as f32) as u32;
-                let x_min = ((staff.x_min as f32) - 2.0 * unit).max(0.0) as u32;
-                let x_max = ((staff.x_max as f32) + 2.0 * unit).min(page.width as f32) as u32;
+                let (x_min, y_min, x_max, y_max) = compute_staff_crop_bounds(
+                    &page.gray,
+                    page.width,
+                    page.height,
+                    &page.staves,
+                    staff_idx,
+                );
 
                 let tensor = prepare_staff_tensor(
                     &page.gray,
@@ -501,7 +491,7 @@ where
         let threshold = compute_otsu_threshold(&gray);
         let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
         let systems_detected = group_staves_into_systems(&staves);
-        let preview_data_url = render_preview_data_url(&gray, width, height, &staves)?;
+        let preview_data_url = render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
 
         results.push(RasterizedPage {
             page_number: page_num,
@@ -756,11 +746,198 @@ fn build_choral_parts(voice_count: usize) -> Vec<PartConfig> {
         .collect()
 }
 
+/// Rend les pages d'un `source.pdf` embarqué à 150 DPI pour la vue Raster superposée / côte à côte.
+pub fn render_source_pdf_previews(
+    pdf_bytes: &[u8],
+    show_guides: bool,
+) -> Result<Vec<SourcePdfPagePreview>, String> {
+    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
+        .map_err(|err| format!("Impossible d'ouvrir le source.pdf : {err:?}"))?;
+
+    let pages = pdf.pages();
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let mut previews = Vec::with_capacity(pages.len());
+
+    for (idx, page) in pages.iter().enumerate() {
+        let (pt_w, pt_h) = page.render_dimensions();
+        let target_scale = TARGET_PREVIEW_DPI / PDF_POINTS_PER_INCH;
+        let max_scale = (2400.0 / pt_w.max(pt_h).max(1.0)).min(target_scale);
+        let scale = max_scale.max(1.0);
+
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: WHITE,
+            },
+        );
+
+        let width = pixmap.width() as u32;
+        let height = pixmap.height() as u32;
+        let mut gray = Vec::with_capacity((width as usize) * (height as usize));
+        for px in pixmap.data() {
+            let luma = ((px.r as u32 * 77 + px.g as u32 * 150 + px.b as u32 * 29) >> 8) as u8;
+            gray.push(luma);
+        }
+
+        let staves = if show_guides {
+            let threshold = compute_otsu_threshold(&gray);
+            detect_five_line_staves(&gray, width as usize, height as usize, threshold)
+        } else {
+            Vec::new()
+        };
+
+        let image_data_url = render_preview_data_url(
+            &gray,
+            width,
+            height,
+            &staves,
+            OVERLAY_PREVIEW_MAX_WIDTH,
+            show_guides,
+        )?;
+
+        previews.push(SourcePdfPagePreview {
+            page_number: idx + 1,
+            width,
+            height,
+            staves_detected: staves.len(),
+            image_data_url,
+        });
+    }
+
+    Ok(previews)
+}
+
+/// Calcule les bornes `(x_min, y_min, x_max, y_max)` d'une portée en coupant proprement
+/// sur la ligne horizontale d'encre minimale entre deux portées adjacentes afin de ne jamais
+/// emprunter de notes, hampes ou paroles à la portée du dessus ni du dessous.
+pub fn compute_staff_crop_bounds(
+    gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    staves: &[DetectedStaff],
+    staff_idx: usize,
+) -> (u32, u32, u32, u32) {
+    let staff = &staves[staff_idx];
+    let unit = staff.unit_size();
+    let max_vertical_margin = 3.2 * unit;
+
+    let x_min = ((staff.x_min as f32) - 2.0 * unit).max(0.0) as u32;
+    let x_max = ((staff.x_max as f32) + 2.0 * unit).min(page_width as f32) as u32;
+
+    let above_seam = if staff_idx > 0 {
+        find_inter_staff_seam_y(
+            gray,
+            page_width,
+            page_height,
+            x_min,
+            x_max,
+            staves[staff_idx - 1].y_bottom,
+            staff.y_top,
+        )
+    } else {
+        0
+    };
+
+    let below_seam = if staff_idx + 1 < staves.len() {
+        find_inter_staff_seam_y(
+            gray,
+            page_width,
+            page_height,
+            x_min,
+            x_max,
+            staff.y_bottom,
+            staves[staff_idx + 1].y_top,
+        )
+    } else {
+        page_height
+    };
+
+    let y_min = ((staff.y_top as f32) - max_vertical_margin)
+        .max(above_seam as f32)
+        .max(0.0) as u32;
+    let y_max = ((staff.y_bottom as f32) + max_vertical_margin)
+        .min(below_seam as f32)
+        .min(page_height as f32) as u32;
+
+    (x_min, y_min, x_max, y_max.max(y_min + 1))
+}
+
+/// Recherche la ligne horizontale la plus blanche entre la portée supérieure (`prev_bottom`)
+/// et la portée inférieure (`next_top`), avec une légère préférence sous les paroles de la
+/// portée du dessus (~60 % de l'inter-portée).
+fn find_inter_staff_seam_y(
+    gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    x_min: u32,
+    x_max: u32,
+    prev_bottom: u32,
+    next_top: u32,
+) -> u32 {
+    if next_top <= prev_bottom + 6 {
+        return (prev_bottom + next_top) / 2;
+    }
+
+    let gap = next_top - prev_bottom;
+    let search_start = (prev_bottom + ((gap as f32) * 0.28) as u32).min(page_height.saturating_sub(1));
+    let search_end = (next_top.saturating_sub(((gap as f32) * 0.14) as u32))
+        .max(search_start)
+        .min(page_height.saturating_sub(1));
+
+    let preferred_y = prev_bottom + ((gap as f32) * 0.60) as u32;
+    let x0 = (x_min as usize).min(page_width as usize);
+    let x1 = (x_max as usize).min(page_width as usize);
+    let span = x1.saturating_sub(x0).max(1);
+    let w = page_width as usize;
+
+    let mut row_darkness: Vec<f32> = Vec::with_capacity((search_end - search_start + 1) as usize);
+    for y in search_start..=search_end {
+        let row_base = (y as usize) * w;
+        let mut dark = 0usize;
+        for x in x0..x1 {
+            if gray[row_base + x] < 200 {
+                dark += 1;
+            }
+        }
+        row_darkness.push((dark as f32) / (span as f32));
+    }
+
+    let mut best_y = preferred_y.clamp(search_start, search_end);
+    let mut best_score = f32::INFINITY;
+
+    for idx in 0..row_darkness.len() {
+        let y = search_start + idx as u32;
+        // Moyenne glissante sur 5 lignes pour privilégier une vraie bande blanche continue.
+        let lo = idx.saturating_sub(2);
+        let hi = (idx + 2).min(row_darkness.len() - 1);
+        let avg_ink: f32 =
+            row_darkness[lo..=hi].iter().sum::<f32>() / ((hi - lo + 1) as f32);
+        let dist_penalty =
+            ((y as f32 - preferred_y as f32).abs() / (gap as f32).max(1.0)) * 0.008;
+        let score = avg_ink + dist_penalty;
+        if score < best_score {
+            best_score = score;
+            best_y = y;
+        }
+    }
+
+    best_y
+}
+
 fn render_preview_data_url(
     gray: &[u8],
     width: u32,
     height: u32,
     staves: &[DetectedStaff],
+    max_width: u32,
+    draw_guides: bool,
 ) -> Result<String, String> {
     let mut rgb = RgbImage::new(width, height);
     for (idx, &luma) in gray.iter().enumerate() {
@@ -769,27 +946,40 @@ fn render_preview_data_url(
         rgb.put_pixel(x, y, Rgb([luma, luma, luma]));
     }
 
-    for staff in staves {
-        let band_top = staff.y_top.saturating_sub(4);
-        let band_bottom = (staff.y_bottom + 4).min(height.saturating_sub(1));
-        for y in band_top..=band_bottom {
-            let is_border = y == band_top || y == band_bottom;
-            for x in staff.x_min..staff.x_max.min(width) {
-                let px = rgb.get_pixel_mut(x, y);
-                if is_border {
-                    *px = Rgb([2, 132, 199]);
-                } else {
-                    px[0] = ((px[0] as u16 * 85 + 56 * 15) / 100) as u8;
-                    px[1] = ((px[1] as u16 * 85 + 189 * 15) / 100) as u8;
-                    px[2] = ((px[2] as u16 * 85 + 248 * 15) / 100) as u8;
+    if draw_guides {
+        for (staff_idx, staff) in staves.iter().enumerate() {
+            let band_top = staff.y_top.saturating_sub(3);
+            let band_bottom = (staff.y_bottom + 3).min(height.saturating_sub(1));
+            for y in band_top..=band_bottom {
+                let is_border = y == band_top || y == band_bottom;
+                for x in staff.x_min..staff.x_max.min(width) {
+                    let px = rgb.get_pixel_mut(x, y);
+                    if is_border {
+                        *px = Rgb([2, 132, 199]);
+                    } else {
+                        px[0] = ((px[0] as u16 * 88 + 56 * 12) / 100) as u8;
+                        px[1] = ((px[1] as u16 * 88 + 189 * 12) / 100) as u8;
+                        px[2] = ((px[2] as u16 * 88 + 248 * 12) / 100) as u8;
+                    }
+                }
+            }
+
+            // Dessine en pointillés ambre la ligne de coupe réelle utilisée pour le recadrage ONNX.
+            let (cx0, cy0, cx1, cy1) =
+                compute_staff_crop_bounds(gray, width, height, staves, staff_idx);
+            for &cut_y in &[cy0, cy1.min(height.saturating_sub(1))] {
+                for x in cx0..cx1.min(width) {
+                    if (x / 10) % 2 == 0 {
+                        rgb.put_pixel(x, cut_y, Rgb([245, 158, 11]));
+                    }
                 }
             }
         }
     }
 
-    let resized = if width > PREVIEW_MAX_WIDTH {
-        let new_h = ((height as f64) * (PREVIEW_MAX_WIDTH as f64) / (width as f64)).round() as u32;
-        image::imageops::resize(&rgb, PREVIEW_MAX_WIDTH, new_h.max(1), FilterType::Triangle)
+    let resized = if width > max_width {
+        let new_h = ((height as f64) * (max_width as f64) / (width as f64)).round() as u32;
+        image::imageops::resize(&rgb, max_width, new_h.max(1), FilterType::Triangle)
     } else {
         rgb
     };
@@ -953,5 +1143,41 @@ mod tests {
         assert!(pages[0].staves[0].x_max > pages[0].staves[0].x_min + 1000);
         assert!(pages[0].preview_data_url.starts_with("data:image/png;base64,"));
         assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn inter_staff_seam_excludes_notes_hanging_from_upper_staff() {
+        // Page blanche 400×400 avec deux portées espacées (y=60..100 et y=220..260).
+        // Une note/parole pend sous la portée du dessus (y=115..145).
+        let w = 400u32;
+        let h = 400u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for y in 115..=145 {
+            for x in 80..320 {
+                gray[(y * w + x) as usize] = 20;
+            }
+        }
+        let staves = vec![
+            DetectedStaff {
+                x_min: 40,
+                x_max: 360,
+                y_top: 60,
+                y_bottom: 100,
+                line_ys: vec![60, 70, 80, 90, 100],
+            },
+            DetectedStaff {
+                x_min: 40,
+                x_max: 360,
+                y_top: 220,
+                y_bottom: 260,
+                line_ys: vec![220, 230, 240, 250, 260],
+            },
+        ];
+
+        let (_, lower_y_min, _, _) = compute_staff_crop_bounds(&gray, w, h, &staves, 1);
+        assert!(
+            lower_y_min > 145,
+            "La découpe de la portée inférieure doit couper sous les éléments de la portée du dessus (lower_y_min={lower_y_min})"
+        );
     }
 }

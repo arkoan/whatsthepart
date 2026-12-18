@@ -13,6 +13,7 @@ import type {
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
+  SourcePdfPagePreview,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -219,6 +220,13 @@ export class WebAdapter implements PlatformAdapter {
     throw new Error(
       "La conversion PDF → MusicXML (OMR local) est disponible sur l'application native macOS / Windows / Android. La délégation serveur optionnelle sera ajoutée ultérieurement.",
     );
+  }
+
+  async getProjectSourcePdfPages(
+    _path: string,
+    _showGuides = false,
+  ): Promise<SourcePdfPagePreview[]> {
+    return [];
   }
 
   async onOmrProgress(
