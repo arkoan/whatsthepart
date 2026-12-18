@@ -183,6 +183,7 @@ export default function App() {
       // Premier frame après démarrage ou recalage : déclenche les notes exactement au point de départ.
       const windowEnd = nowBeat + 0.08;
       for (const note of notes) {
+        if (note.isTiedContinuation) continue;
         if (note.beatPosition >= nowBeat - 0.04 && note.beatPosition <= windowEnd) {
           const durationMs = Math.max(
             120,
@@ -202,6 +203,7 @@ export default function App() {
     }
 
     for (const note of notes) {
+      if (note.isTiedContinuation) continue;
       if (note.beatPosition > prevBeat && note.beatPosition <= nowBeat) {
         const durationMs = Math.max(
           120,

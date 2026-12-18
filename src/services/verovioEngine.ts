@@ -152,6 +152,9 @@ export async function renderMusicXmlWithVerovio(
             continue;
           }
 
+          const isTiedContinuation =
+            onsetBeatById.size > 0 && !onsetBeatById.has(id);
+
           let beatPosition = onsetBeatById.get(id);
           let durationBeats = durationBeatById.get(id);
 
@@ -178,6 +181,7 @@ export async function renderMusicXmlWithVerovio(
             beatPosition: finalBeat,
             durationBeats: finalDuration,
             midiPitch: Math.round(midiInfo.pitch),
+            isTiedContinuation,
           });
         }
       });

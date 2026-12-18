@@ -179,7 +179,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         ),
                     });
 
-                    let (x_min, y_min, x_max, y_max) = compute_staff_crop_bounds(
+                    let tensor = prepare_clean_staff_tensor(
                         &page.gray,
                         page.width,
                         page.height,
@@ -187,27 +187,23 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         staff_idx,
                     );
 
-                    let tensor = prepare_staff_tensor(
-                        &page.gray,
-                        page.width,
-                        page.height,
-                        x_min,
-                        y_min,
-                        x_max,
-                        y_max,
-                    );
-
                     let mut decoded = session.predict_staff(tensor)?;
                     let voice_idx = slot_in_system.min(voice_count - 1);
                     if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
-                        part_symbols[voice_idx].push(DecodedSymbol {
-                            rhythm: "barline".to_string(),
-                            pitch: ".".to_string(),
-                            lift: ".".to_string(),
-                            position: ".".to_string(),
-                            articulation: ".".to_string(),
-                            slur: ".".to_string(),
-                        });
+                        let ends_with_barline = part_symbols[voice_idx]
+                            .last()
+                            .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
+                            .unwrap_or(false);
+                        if !ends_with_barline {
+                            part_symbols[voice_idx].push(DecodedSymbol {
+                                rhythm: "barline".to_string(),
+                                pitch: ".".to_string(),
+                                lift: ".".to_string(),
+                                position: ".".to_string(),
+                                articulation: ".".to_string(),
+                                slur: ".".to_string(),
+                            });
+                        }
                     }
                     part_symbols[voice_idx].append(&mut decoded);
                 }
@@ -584,64 +580,154 @@ fn detect_five_line_staves(
         row_ink[y] = dark_count;
     }
 
-    let min_line_pixels = (width as f32 * 0.22) as usize;
-    let mut line_centers: Vec<u32> = Vec::new();
+    let max_gap = (height as f32 / 55.0).clamp(24.0, 65.0);
+    let max_line_thickness = (height / 80).max(12);
+    let max_row_ink = row_ink.iter().copied().max().unwrap_or(0);
+    let mut staves = Vec::new();
 
-    let mut y = 0;
-    while y < height {
-        if row_ink[y] >= min_line_pixels {
-            let start = y;
-            let mut weighted_sum = 0usize;
-            let mut weight_total = 0usize;
-            while y < height && row_ink[y] >= min_line_pixels {
-                weighted_sum += y * row_ink[y];
-                weight_total += row_ink[y];
+    // Passes adaptatives par rapport au pic maximal d'encre horizontale de la page (`max_row_ink`) :
+    // - Passe 1 (`80 %` du max) : isole exclusivement les vraies lignes de portée (insensible aux
+    //   ligatures, accords denses, grandes liaisons et longs traits de paroles `ooh______`).
+    // - Passe 2 (`52 %` du max) : récupère les systèmes fortement indentés.
+    // - Passe 3 (`24 %` de la largeur) : récupère les courtes portées isolées (coda/incise).
+    let pass_thresholds = [
+        ((max_row_ink as f32) * 0.80)
+            .max((width as f32) * 0.35) as usize,
+        ((max_row_ink as f32) * 0.52)
+            .max((width as f32) * 0.28) as usize,
+        ((width as f32) * 0.24) as usize,
+    ];
+
+    for &min_line_pixels in &pass_thresholds {
+        let mut candidates: Vec<u32> = Vec::new();
+
+        let mut y = 0;
+        while y < height {
+            if row_ink[y] >= min_line_pixels {
+                let start = y;
+                let mut weighted_sum = 0usize;
+                let mut weight_total = 0usize;
+                while y < height && row_ink[y] >= min_line_pixels {
+                    weighted_sum += y * row_ink[y];
+                    weight_total += row_ink[y];
+                    y += 1;
+                }
+                let thickness = y - start;
+                if thickness <= max_line_thickness && weight_total > 0 {
+                    let center = (weighted_sum / weight_total) as u32;
+                    let already_covered = staves.iter().any(|s: &DetectedStaff| {
+                        center + 4 >= s.y_top && center <= s.y_bottom + 4
+                    });
+                    if !already_covered {
+                        candidates.push(center);
+                    }
+                }
+            } else {
                 y += 1;
             }
-            let thickness = y - start;
-            if thickness <= (height / 80).max(12) && weight_total > 0 {
-                line_centers.push((weighted_sum / weight_total) as u32);
+        }
+
+        let mut used = vec![false; candidates.len()];
+        for i in 0..candidates.len() {
+            if used[i] {
+                continue;
             }
-        } else {
-            y += 1;
+            let y0 = candidates[i];
+            let mut matched: Option<[usize; 5]> = None;
+
+            // Cherche une progression arithmétique régulière de 5 lignes (au plus 2 pics parasites sautés
+            // entre deux lignes consécutives, afin de ne jamais enjamber une autre portée).
+            for j in (i + 1)..(i + 4).min(candidates.len()) {
+                if used[j] {
+                    continue;
+                }
+                let gap = (candidates[j].saturating_sub(y0)) as f32;
+                if gap < 3.0 {
+                    continue;
+                }
+                if gap > max_gap {
+                    break;
+                }
+                let mut indices = [i, j, 0, 0, 0];
+                let mut ok = true;
+                let mut search_from = j + 1;
+                let mut prev_y = candidates[j] as f32;
+                let mut est_gap = gap;
+                for k in 2..5 {
+                    let tol = est_gap * 0.32 + 2.5;
+                    let target = prev_y + est_gap;
+                    let mut best_idx: Option<usize> = None;
+                    let mut best_err = f32::INFINITY;
+                    for m in search_from..(search_from + 3).min(candidates.len()) {
+                        if used[m] {
+                            continue;
+                        }
+                        let diff = (candidates[m] as f32) - target;
+                        if diff > tol {
+                            break;
+                        }
+                        let err = diff.abs();
+                        if err <= tol && err < best_err {
+                            best_err = err;
+                            best_idx = Some(m);
+                        }
+                    }
+                    if let Some(found) = best_idx {
+                        indices[k] = found;
+                        search_from = found + 1;
+                        prev_y = candidates[found] as f32;
+                        est_gap = (prev_y - y0 as f32) / (k as f32);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let ys = [
+                        candidates[indices[0]],
+                        candidates[indices[1]],
+                        candidates[indices[2]],
+                        candidates[indices[3]],
+                        candidates[indices[4]],
+                    ];
+                    let gaps = [
+                        ys[1].saturating_sub(ys[0]) as f32,
+                        ys[2].saturating_sub(ys[1]) as f32,
+                        ys[3].saturating_sub(ys[2]) as f32,
+                        ys[4].saturating_sub(ys[3]) as f32,
+                    ];
+                    let avg_gap = (gaps[0] + gaps[1] + gaps[2] + gaps[3]) / 4.0;
+                    if gaps
+                        .iter()
+                        .all(|&g| (g - avg_gap).abs() <= avg_gap * 0.30 + 1.5)
+                    {
+                        matched = Some(indices);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(idxs) = matched {
+                let slice: Vec<u32> = idxs.iter().map(|&idx| candidates[idx]).collect();
+                for &idx in &idxs {
+                    used[idx] = true;
+                }
+                let y_top = slice[0];
+                let y_bottom = slice[4];
+                let (x_min, x_max) =
+                    estimate_staff_horizontal_bounds(gray, width, height, &slice, threshold);
+                staves.push(DetectedStaff {
+                    x_min,
+                    x_max,
+                    y_top,
+                    y_bottom,
+                    line_ys: slice,
+                });
+            }
         }
     }
 
-    let mut staves = Vec::new();
-    let mut i = 0;
-    while i + 4 < line_centers.len() {
-        let slice = &line_centers[i..i + 5];
-        let gaps = [
-            slice[1].saturating_sub(slice[0]) as f32,
-            slice[2].saturating_sub(slice[1]) as f32,
-            slice[3].saturating_sub(slice[2]) as f32,
-            slice[4].saturating_sub(slice[3]) as f32,
-        ];
-        let avg_gap = (gaps[0] + gaps[1] + gaps[2] + gaps[3]) / 4.0;
-        let is_valid_spacing = avg_gap >= 3.0
-            && avg_gap <= (height as f32 / 25.0).max(40.0)
-            && gaps
-                .iter()
-                .all(|&g| (g - avg_gap).abs() <= avg_gap * 0.35 + 1.5);
-
-        if is_valid_spacing {
-            let y_top = slice[0];
-            let y_bottom = slice[4];
-            let (x_min, x_max) =
-                estimate_staff_horizontal_bounds(gray, width, height, slice, threshold);
-            staves.push(DetectedStaff {
-                x_min,
-                x_max,
-                y_top,
-                y_bottom,
-                line_ys: slice.to_vec(),
-            });
-            i += 5;
-        } else {
-            i += 1;
-        }
-    }
-
+    staves.sort_by_key(|s| s.y_top);
     staves
 }
 
@@ -943,8 +1029,8 @@ pub fn compute_staff_crop_bounds(
     let unit = staff.unit_size();
     let max_vertical_margin = 4.0 * unit;
 
-    let x_min = ((staff.x_min as f32) - 1.2 * unit).max(0.0) as u32;
-    let x_max = ((staff.x_max as f32) + 1.5 * unit).min(page_width as f32) as u32;
+    let x_min = staff.x_min.saturating_sub(2);
+    let x_max = (staff.x_max + 4).min(page_width);
 
     let above_seam = if staff_idx > 0 {
         find_inter_staff_seam_y(
@@ -982,6 +1068,55 @@ pub fn compute_staff_crop_bounds(
         .min(page_height as f32) as u32;
 
     (x_min, y_min, x_max, y_max.max(y_min + 1))
+}
+
+/// Prépare le tenseur `1280×256` nettoyé pour `homr` :
+/// - Coupe verticalement sur les coutures blanches inter-portées (`compute_staff_crop_bounds`).
+/// - Ajoute des marges latérales blanches propres (`1.5 × unit`) à gauche/droite pour exclure
+///   totalement les accolades chorales `[` / `{` et les noms de pupitres.
+/// - Supprime les prolongements verticaux de la barre de système au-dessus de `y_top` et
+///   en dessous de `y_bottom` sur le bord gauche de la portée.
+fn prepare_clean_staff_tensor(
+    page_gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    staves: &[DetectedStaff],
+    staff_idx: usize,
+) -> Vec<f32> {
+    let staff = &staves[staff_idx];
+    let unit = staff.unit_size();
+    let (_, y_min, _, y_max) =
+        compute_staff_crop_bounds(page_gray, page_width, page_height, staves, staff_idx);
+
+    let pad_lr = (1.5 * unit).round().max(4.0) as u32;
+    let src_x0 = staff.x_min.saturating_sub(1).min(page_width.saturating_sub(1));
+    let src_x1 = (staff.x_max + 2).min(page_width).max(src_x0 + 1);
+    let content_w = src_x1 - src_x0;
+    let crop_w = content_w + 2 * pad_lr;
+    let crop_h = y_max.saturating_sub(y_min).max(1);
+
+    let mut clean_buf = vec![255u8; (crop_w as usize) * (crop_h as usize)];
+    let pw = page_width as usize;
+    let cw = crop_w as usize;
+
+    for cy in 0..crop_h {
+        let src_y = y_min + cy;
+        let src_row = (src_y as usize) * pw;
+        let dst_row = (cy as usize) * cw;
+        let is_outside_staff_y =
+            src_y + 2 < staff.y_top || src_y > staff.y_bottom + 2;
+
+        for cx in 0..content_w {
+            // Coupe les prolongements verticaux de la barre de liaison inter-portées sur le bord gauche.
+            if is_outside_staff_y && cx <= 6 {
+                continue;
+            }
+            let src_x = (src_x0 + cx) as usize;
+            clean_buf[dst_row + (pad_lr + cx) as usize] = page_gray[src_row + src_x];
+        }
+    }
+
+    prepare_staff_tensor(&clean_buf, crop_w, crop_h, 0, 0, crop_w, crop_h)
 }
 
 /// Recherche la ligne horizontale la plus blanche entre la portée supérieure (`prev_bottom`)
@@ -1294,5 +1429,34 @@ mod tests {
             lower_y_min > 145,
             "La découpe de la portée inférieure doit couper sous les éléments de la portée du dessus (lower_y_min={lower_y_min})"
         );
+    }
+
+    #[test]
+    fn detect_five_line_staves_ignores_intervening_thick_beam() {
+        // Simule une portée de 5 lignes (espacement 17 px) avec une ligature épaisse (28% d'encre)
+        // entre la 2e et la 3e ligne, reproduisant le cas de la page 7 de September.
+        let w = 1000usize;
+        let h = 400usize;
+        let mut gray = vec![255u8; w * h];
+        let staff_ys = [100usize, 117, 134, 151, 168];
+        for &ly in &staff_ys {
+            for dy in 0..2 {
+                for x in 80..920 {
+                    gray[(ly + dy) * w + x] = 10;
+                }
+            }
+        }
+        // Ligature épaisse parasite entre la ligne 117 et la ligne 134 (28% de la largeur).
+        for dy in 0..3 {
+            for x in 200..480 {
+                gray[(125 + dy) * w + x] = 10;
+            }
+        }
+
+        let staves = detect_five_line_staves(&gray, w, h, 180);
+        assert_eq!(staves.len(), 1, "La portée doit être détectée malgré la ligature parasite");
+        assert_eq!(staves[0].line_ys.len(), 5);
+        assert!((staves[0].y_top as i32 - 100).abs() <= 2);
+        assert!((staves[0].y_bottom as i32 - 168).abs() <= 2);
     }
 }

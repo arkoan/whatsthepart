@@ -224,7 +224,9 @@ fn parse_voice_symbols(
     let mut measures: Vec<ParsedMeasure> = Vec::new();
     let mut current = ParsedMeasure::default();
     let mut current_clef = default_clef;
+    let mut emitted_clef: Option<ClefInfo> = None;
     let mut current_key_fifths: i8 = 0;
+    let mut emitted_key_fifths: Option<i8> = None;
     let mut current_octave_shift: i8 = 0;
     let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
     let mut pending_chord = false;
@@ -245,7 +247,10 @@ fn parse_voice_symbols(
 
         if let Some(clef) = parse_clef_token(tok) {
             current_clef = clef;
-            current.clef_change = Some(clef);
+            if emitted_clef != Some(clef) {
+                current.clef_change = Some(clef);
+                emitted_clef = Some(clef);
+            }
             continue;
         }
 
@@ -253,7 +258,10 @@ fn parse_voice_symbols(
             if let Ok(fifths) = rest_key.parse::<i8>() {
                 let clamped = fifths.clamp(-7, 7);
                 current_key_fifths = clamped;
-                current.key_fifths = Some(clamped);
+                if emitted_key_fifths != Some(clamped) {
+                    current.key_fifths = Some(clamped);
+                    emitted_key_fifths = Some(clamped);
+                }
             }
             continue;
         }
@@ -431,6 +439,8 @@ fn parse_voice_symbols(
     }
 
     convert_same_pitch_slurs_to_ties(&mut measures);
+    sanitize_slurs(&mut measures);
+    sanitize_beams(&mut measures);
     (measures, note_count)
 }
 
@@ -455,68 +465,300 @@ fn parse_slur_and_beam(token: &str) -> (bool, bool, Option<&'static str>) {
 
 /// Passe inspirée de `homr/music_xml/passes.py::convert_ties` :
 /// `homr` prédit liaisons de phrasé et liaisons de prolongation avec les mêmes tokens
-/// `slurStart`/`slurStop`. Quand deux notes consécutives (y compris par-dessus une barre
-/// de mesure) ont la même hauteur (`step`, `alter`, `octave`), la liaison devient un `<tie>`.
+/// `slurStart`/`slurStop`. Quand deux notes ou accords consécutifs (y compris par-dessus une barre
+/// de mesure) partagent la même hauteur (`step`, `alter`, `octave`) :
+/// - `slurStart` -> `slurStop` devient un `<tie>` ;
+/// - un `slurStop` orphelin (sans liaison de phrasé ouverte) sur la même hauteur que la note
+///   immédiatement précédente devient également un `<tie>` (fréquent sur les syncopes).
 fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
-    let mut prev_note_loc: Option<(usize, usize, char, i8, i8)> = None;
+    // Regroupe les notes simultanées (accords `is_chord`) en groupes chronologiques, séparés par les silences.
+    #[derive(Clone)]
+    struct ChordNoteRef {
+        m_idx: usize,
+        e_idx: usize,
+        pitch: (char, i8, i8),
+        slur_start: bool,
+        slur_stop: bool,
+    }
 
-    for m_idx in 0..measures.len() {
-        let ev_len = measures[m_idx].events.len();
-        for e_idx in 0..ev_len {
-            let cur_info = match &measures[m_idx].events[e_idx] {
+    let mut groups: Vec<Option<Vec<ChordNoteRef>>> = Vec::new();
+    for (m_idx, measure) in measures.iter().enumerate() {
+        for (e_idx, ev) in measure.events.iter().enumerate() {
+            match ev {
+                MeasureEvent::Rest { .. } => {
+                    groups.push(None);
+                }
                 MeasureEvent::Note {
                     step,
                     alter,
                     octave,
-                    slur_stop,
-                    slur_start,
                     is_chord,
+                    slur_start,
+                    slur_stop,
                     ..
-                } => Some((*step, *alter, *octave, *slur_stop, *slur_start, *is_chord)),
-                MeasureEvent::Rest { .. } => {
-                    prev_note_loc = None;
-                    None
+                } => {
+                    let item = ChordNoteRef {
+                        m_idx,
+                        e_idx,
+                        pitch: (*step, *alter, *octave),
+                        slur_start: *slur_start,
+                        slur_stop: *slur_stop,
+                    };
+                    if *is_chord {
+                        if let Some(Some(last_group)) = groups.last_mut() {
+                            last_group.push(item);
+                            continue;
+                        }
+                    }
+                    groups.push(Some(vec![item]));
                 }
-            };
+            }
+        }
+    }
 
-            let Some((step, alter, octave, cur_slur_stop, cur_slur_start, is_chord)) = cur_info
-            else {
-                continue;
-            };
+    let mut open_phrase_slur = false;
+    let mut prev_group: Option<Vec<ChordNoteRef>> = None;
 
-            if !is_chord {
-                if let Some((pm, pe, p_step, p_alter, p_oct)) = prev_note_loc {
-                    if cur_slur_stop && p_step == step && p_alter == alter && p_oct == octave {
-                        if let MeasureEvent::Note {
-                            slur_start: prev_ss,
-                            tie_start: prev_ts,
-                            ..
-                        } = &mut measures[pm].events[pe]
+    for group_opt in groups {
+        let Some(cur_group) = group_opt else {
+            prev_group = None;
+            continue;
+        };
+
+        let mut tied_any = false;
+
+        if let Some(prev) = &prev_group {
+            // 1. Cas nominal : `prev.slur_start` + `cur.slur_stop` sur la même hauteur.
+            for p_note in prev {
+                if !p_note.slur_start {
+                    continue;
+                }
+                if let Some(c_note) = cur_group
+                    .iter()
+                    .find(|c| c.slur_stop && c.pitch == p_note.pitch)
+                {
+                    if let MeasureEvent::Note {
+                        slur_start,
+                        tie_start,
+                        ..
+                    } = &mut measures[p_note.m_idx].events[p_note.e_idx]
+                    {
+                        *slur_start = false;
+                        *tie_start = true;
+                    }
+                    if let MeasureEvent::Note {
+                        slur_stop,
+                        tie_stop,
+                        ..
+                    } = &mut measures[c_note.m_idx].events[c_note.e_idx]
+                    {
+                        *slur_stop = false;
+                        *tie_stop = true;
+                    }
+                    tied_any = true;
+                }
+            }
+
+            // 2. Cas syncope : `slurStop` orphelin (sans phrasé ouvert) sur exactement la même hauteur.
+            if !tied_any && !open_phrase_slur {
+                for c_note in &cur_group {
+                    if !c_note.slur_stop {
+                        continue;
+                    }
+                    if let Some(p_note) = prev.iter().find(|p| p.pitch == c_note.pitch) {
+                        if let MeasureEvent::Note { tie_start, .. } =
+                            &mut measures[p_note.m_idx].events[p_note.e_idx]
                         {
-                            if *prev_ss {
-                                *prev_ss = false;
-                                *prev_ts = true;
-                                if let MeasureEvent::Note {
-                                    slur_stop: cur_st,
-                                    tie_stop: cur_ts,
-                                    ..
-                                } = &mut measures[m_idx].events[e_idx]
-                                {
-                                    *cur_st = false;
-                                    *cur_ts = true;
-                                }
-                            }
+                            *tie_start = true;
+                        }
+                        if let MeasureEvent::Note {
+                            slur_stop,
+                            tie_stop,
+                            ..
+                        } = &mut measures[c_note.m_idx].events[c_note.e_idx]
+                        {
+                            *slur_stop = false;
+                            *tie_stop = true;
+                        }
+                        tied_any = true;
+                    }
+                }
+            }
+
+            // 3. Accords liés (divisi) : propage le `<tie>` à toutes les notes communes tenues.
+            if tied_any && prev.len() > 1 && cur_group.len() > 1 {
+                for p_note in prev {
+                    if let Some(c_note) = cur_group.iter().find(|c| c.pitch == p_note.pitch) {
+                        if let MeasureEvent::Note { tie_start, .. } =
+                            &mut measures[p_note.m_idx].events[p_note.e_idx]
+                        {
+                            *tie_start = true;
+                        }
+                        if let MeasureEvent::Note { tie_stop, .. } =
+                            &mut measures[c_note.m_idx].events[c_note.e_idx]
+                        {
+                            *tie_stop = true;
                         }
                     }
                 }
-
-                prev_note_loc = if cur_slur_start {
-                    Some((m_idx, e_idx, step, alter, octave))
-                } else {
-                    None
-                };
             }
         }
+
+        // Met à jour l'état de liaison de phrasé ouverte avec les flags restants après conversion des `<tie>`.
+        let cur_has_stop = cur_group.iter().any(|n| {
+            matches!(
+                measures[n.m_idx].events[n.e_idx],
+                MeasureEvent::Note { slur_stop: true, .. }
+            )
+        });
+        let cur_has_start = cur_group.iter().any(|n| {
+            matches!(
+                measures[n.m_idx].events[n.e_idx],
+                MeasureEvent::Note { slur_start: true, .. }
+            )
+        });
+        if cur_has_stop {
+            open_phrase_slur = false;
+        }
+        if cur_has_start {
+            open_phrase_slur = true;
+        }
+
+        prev_group = Some(cur_group);
+    }
+}
+
+/// Supprime les `<slur>` orphelins (début sans fin ou fin sans début) afin d'éviter des arcs
+/// aberrants traversant plusieurs systèmes dans Verovio.
+fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
+    let mut open_start: Option<(usize, usize)> = None;
+
+    for m_idx in 0..measures.len() {
+        for e_idx in 0..measures[m_idx].events.len() {
+            let (has_start, has_stop) = match &measures[m_idx].events[e_idx] {
+                MeasureEvent::Note {
+                    slur_start,
+                    slur_stop,
+                    ..
+                } => (*slur_start, *slur_stop),
+                MeasureEvent::Rest { .. } => continue,
+            };
+
+            if has_stop {
+                if open_start.is_some() {
+                    open_start = None;
+                } else if let MeasureEvent::Note { slur_stop, .. } =
+                    &mut measures[m_idx].events[e_idx]
+                {
+                    *slur_stop = false;
+                }
+            }
+
+            if has_start {
+                if let Some((om, oe)) = open_start {
+                    // Ferme proprement un ancien début resté orphelin.
+                    if let MeasureEvent::Note { slur_start, .. } = &mut measures[om].events[oe] {
+                        *slur_start = false;
+                    }
+                }
+                open_start = Some((m_idx, e_idx));
+            }
+        }
+    }
+
+    if let Some((om, oe)) = open_start {
+        if let MeasureEvent::Note { slur_start, .. } = &mut measures[om].events[oe] {
+            *slur_start = false;
+        }
+    }
+}
+
+/// Garantit des groupes de ligatures `<beam number="1">` valides (`begin -> [continue...] -> end`,
+/// >= 2 notes ligaturables dans la même mesure).
+fn sanitize_beams(measures: &mut [ParsedMeasure]) {
+    let is_beamable = |note_type: &str| {
+        matches!(note_type, "eighth" | "16th" | "32nd" | "64th")
+    };
+
+    for measure in measures.iter_mut() {
+        // 1. Efface tout beam sur une figure non ligaturable ou sur une note d'accord secondaire.
+        for ev in &mut measure.events {
+            if let MeasureEvent::Note {
+                note_type,
+                is_chord,
+                beam,
+                ..
+            } = ev
+            {
+                if *is_chord || !is_beamable(note_type) {
+                    *beam = None;
+                }
+            }
+        }
+
+        // 2. Valide les groupes contigus (coupés par les silences ou notes sans beam).
+        let mut group: Vec<usize> = Vec::new();
+        let finalize_group = |events: &mut [MeasureEvent], grp: &mut Vec<usize>| {
+            if grp.len() < 2 {
+                for &idx in grp.iter() {
+                    if let MeasureEvent::Note { beam, .. } = &mut events[idx] {
+                        *beam = None;
+                    }
+                }
+            } else {
+                let last = grp.len() - 1;
+                for (pos, &idx) in grp.iter().enumerate() {
+                    if let MeasureEvent::Note { beam, .. } = &mut events[idx] {
+                        *beam = Some(if pos == 0 {
+                            "begin"
+                        } else if pos == last {
+                            "end"
+                        } else {
+                            "continue"
+                        });
+                    }
+                }
+            }
+            grp.clear();
+        };
+
+        let len = measure.events.len();
+        for idx in 0..len {
+            match &measure.events[idx] {
+                MeasureEvent::Rest { .. } => {
+                    finalize_group(&mut measure.events, &mut group);
+                }
+                MeasureEvent::Note {
+                    is_chord: true, ..
+                } => {}
+                MeasureEvent::Note { beam: None, .. } => {
+                    finalize_group(&mut measure.events, &mut group);
+                }
+                MeasureEvent::Note {
+                    beam: Some("begin"),
+                    ..
+                } => {
+                    finalize_group(&mut measure.events, &mut group);
+                    group.push(idx);
+                }
+                MeasureEvent::Note {
+                    beam: Some("continue"),
+                    ..
+                } => {
+                    group.push(idx);
+                }
+                MeasureEvent::Note {
+                    beam: Some("end"), ..
+                } => {
+                    group.push(idx);
+                    finalize_group(&mut measure.events, &mut group);
+                }
+                MeasureEvent::Note { beam: Some(_), .. } => {
+                    finalize_group(&mut measure.events, &mut group);
+                }
+            }
+        }
+        finalize_group(&mut measure.events, &mut group);
     }
 }
 
@@ -910,5 +1152,48 @@ mod tests {
         assert!(xml.contains("<tied type=\"stop\"/>"));
         assert!(xml.contains("<slur type=\"start\" number=\"1\"/>"));
         assert!(xml.contains("<slur type=\"stop\" number=\"1\"/>"));
+    }
+
+    #[test]
+    fn converts_orphan_slur_stop_on_same_pitch_to_tie_and_deduplicates_system_attributes() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Soprano".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        let n1 = sym("note_8", "F4", "#");
+        let mut n2 = sym("note_8", "F4", "#");
+        n2.slur = "beamStart_slurStop".to_string();
+        let mut n3 = sym("note_8", "F4", "#");
+        n3.slur = "beamStop".to_string();
+
+        // Deux systèmes consécutifs portant tous deux clef_G2 + keySignature_3
+        let tokens = vec![
+            sym("clef_G2", ".", "."),
+            sym("keySignature_3", ".", "."),
+            sym("timeSignature/4", ".", "."),
+            n1,
+            n2,
+            n3,
+            sym("barline", ".", "."),
+            sym("clef_G2", ".", "."),
+            sym("keySignature_3", ".", "."),
+            sym("note_4", "E4", "_"),
+            sym("barline", ".", "."),
+        ];
+
+        let (xml, count) = build_musicxml_from_homr_parts("Syncope", &parts, &[tokens], 122);
+        assert_eq!(count, 4);
+        assert!(xml.contains("<tie type=\"start\"/>"));
+        assert!(xml.contains("<tie type=\"stop\"/>"));
+        // La clef et l'armure identiques au système 2 ne doivent pas être ré-émises.
+        assert_eq!(xml.matches("<fifths>3</fifths>").count(), 1);
+        assert_eq!(xml.matches("<sign>G</sign>").count(), 1);
+        // Aucun slur orphelin ne subsiste.
+        assert!(!xml.contains("<slur "));
     }
 }

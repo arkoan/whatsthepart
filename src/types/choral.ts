@@ -44,6 +44,8 @@ export interface NoteEntry {
   durationBeats: number;
   /** Hauteur MIDI avant décalage d'octave et transposition globale */
   midiPitch: number;
+  /** True si cette note prolonge la précédente via un `<tie type="stop"/>` (pas de nouvelle attaque audio) */
+  isTiedContinuation?: boolean;
 }
 
 export interface BookItem {
