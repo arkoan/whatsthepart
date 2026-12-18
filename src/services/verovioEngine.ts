@@ -1,0 +1,193 @@
+import type { VerovioToolkit } from "verovio/esm";
+import type { NoteEntry } from "../types/choral";
+import { parseMusicXmlInfo } from "./musicxml";
+
+export interface VerovioRenderResult {
+  pages: string[];
+  notes: NoteEntry[];
+  totalBeats: number;
+  version: string;
+}
+
+export interface VerovioRenderOptions {
+  /** Largeur cible de page en unités Verovio (1/10 mm ≈ px à 100%) */
+  pageWidth?: number;
+  /** Hauteur de page (ignorée en mode défilement continu) */
+  pageHeight?: number;
+  /** Échelle d'affichage (ex. 40 = standard lisible pupitre) */
+  scale?: number;
+  /** Mode continu (1 seule longue page) ou paginé */
+  continuous?: boolean;
+}
+
+let toolkitPromise: Promise<VerovioToolkit> | null = null;
+
+/**
+ * Initialise une instance singleton de `VerovioToolkit` (module WASM chargé en lazy chunk).
+ */
+export async function getVerovioToolkit(): Promise<VerovioToolkit> {
+  if (!toolkitPromise) {
+    toolkitPromise = (async () => {
+      const [{ default: createVerovioModule }, { VerovioToolkit: ToolkitCtor }] =
+        await Promise.all([import("verovio/wasm"), import("verovio/esm")]);
+      const verovioModule = await createVerovioModule();
+      return new ToolkitCtor(verovioModule);
+    })().catch((err) => {
+      toolkitPromise = null;
+      throw err;
+    });
+  }
+  return toolkitPromise;
+}
+
+/**
+ * Charge un document MusicXML dans Verovio WASM, génère les pages SVG interactives
+ * et construit le `NoteIndex` (`id` SVG ↔ `partId`, `measureNumber`, `beatPosition`, `midiPitch`).
+ */
+export async function renderMusicXmlWithVerovio(
+  musicxml: string,
+  options: VerovioRenderOptions = {},
+): Promise<VerovioRenderResult> {
+  const toolkit = await getVerovioToolkit();
+  const {
+    pageWidth = 2100,
+    pageHeight = 2970,
+    scale = 42,
+    continuous = true,
+  } = options;
+
+  const info = parseMusicXmlInfo(musicxml);
+
+  toolkit.setOptions({
+    pageWidth,
+    pageHeight: continuous ? 60000 : pageHeight,
+    scale,
+    adjustPageHeight: true,
+    breaks: continuous ? "auto" : "auto",
+    footer: "none",
+    header: "none",
+    svgViewBox: true,
+    svgAdditionalAttribute: ["note@pname", "note@oct"],
+  });
+
+  const loaded = toolkit.loadData(musicxml);
+  if (!loaded) {
+    const logMsg = toolkit.getLog();
+    throw new Error(
+      `Verovio n'a pas pu charger ce fichier MusicXML.${logMsg ? ` (${logMsg})` : ""}`,
+    );
+  }
+
+  // Requis par Verovio avant `getMIDIValuesForElement` et `renderToTimemap`.
+  toolkit.renderToMIDI();
+
+  const pageCount = toolkit.getPageCount();
+  const pages: string[] = [];
+  for (let page = 1; page <= pageCount; page += 1) {
+    pages.push(toolkit.renderToSVG(page, false));
+  }
+
+  // Construction de la carte temporelle (qstamp = position en noires depuis le début)
+  const timemap = toolkit.renderToTimemap({ includeMeasures: true });
+  const onsetBeatById = new Map<string, number>();
+  const durationBeatById = new Map<string, number>();
+  let maxBeat = 0;
+
+  for (const entry of timemap) {
+    const beat = typeof entry.qstamp === "number" ? entry.qstamp : 0;
+    if (beat > maxBeat) {
+      maxBeat = beat;
+    }
+    if (entry.on) {
+      for (const id of entry.on) {
+        if (!onsetBeatById.has(id)) {
+          onsetBeatById.set(id, beat);
+        }
+      }
+    }
+    if (entry.off) {
+      for (const id of entry.off) {
+        const start = onsetBeatById.get(id);
+        if (start !== undefined && beat >= start) {
+          durationBeatById.set(id, Math.max(0.125, beat - start));
+        }
+      }
+    }
+  }
+
+  // Parcours des SVG rendus pour associer chaque `<g class="note" id="...">`
+  // à sa portée (`partId`) et à son numéro de mesure (`measureNumber`).
+  const domParser = new DOMParser();
+  const notes: NoteEntry[] = [];
+  const seenIds = new Set<string>();
+  let runningMeasureNumber = 0;
+
+  for (const svgString of pages) {
+    const svgDoc = domParser.parseFromString(svgString, "image/svg+xml");
+    const measureNodes = Array.from(svgDoc.querySelectorAll("g.measure"));
+
+    for (const measureEl of measureNodes) {
+      runningMeasureNumber += 1;
+      const staves = Array.from(measureEl.querySelectorAll(":scope > g.staff"));
+
+      staves.forEach((staffEl, staffIdx) => {
+        const partId =
+          info.staffToPartId[staffIdx] ??
+          info.parts[staffIdx]?.part_id ??
+          info.parts[0]?.part_id ??
+          "P1";
+
+        const noteEls = Array.from(staffEl.querySelectorAll("g.note[id]"));
+        for (const noteEl of noteEls) {
+          const id = noteEl.getAttribute("id");
+          if (!id || seenIds.has(id)) continue;
+          seenIds.add(id);
+
+          const midiInfo = toolkit.getMIDIValuesForElement(id);
+          if (
+            !midiInfo ||
+            typeof midiInfo.pitch !== "number" ||
+            midiInfo.pitch <= 0
+          ) {
+            continue;
+          }
+
+          let beatPosition = onsetBeatById.get(id);
+          let durationBeats = durationBeatById.get(id);
+
+          if (beatPosition === undefined || durationBeats === undefined) {
+            const times = toolkit.getTimesForElement(id);
+            if (times?.qfracOn && times.qfracOn[1] > 0) {
+              beatPosition = times.qfracOn[0] / times.qfracOn[1];
+            }
+            if (times?.qfracDuration && times.qfracDuration[1] > 0) {
+              durationBeats = times.qfracDuration[0] / times.qfracDuration[1];
+            }
+          }
+
+          const finalBeat = beatPosition ?? 0;
+          const finalDuration = Math.max(0.25, durationBeats ?? 1);
+          if (finalBeat + finalDuration > maxBeat) {
+            maxBeat = finalBeat + finalDuration;
+          }
+
+          notes.push({
+            id,
+            partId,
+            measureNumber: runningMeasureNumber,
+            beatPosition: finalBeat,
+            durationBeats: finalDuration,
+            midiPitch: Math.round(midiInfo.pitch),
+          });
+        }
+      });
+    }
+  }
+
+  return {
+    pages,
+    notes,
+    totalBeats: Math.max(4, maxBeat),
+    version: toolkit.getVersion(),
+  };
+}

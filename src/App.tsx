@@ -1,0 +1,685 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
+import { BookSidebar } from "./components/BookSidebar";
+import { MixerPanel } from "./components/MixerPanel";
+import { ScoreViewer } from "./components/ScoreViewer";
+import { TransportBar } from "./components/TransportBar";
+import { BUILTIN_DEMO_SCORES } from "./data/demoScores";
+import { useTempoTap } from "./hooks/useTempoTap";
+import { getPlatformAdapter } from "./platform/PlatformAdapter";
+import {
+  buildProjectMetaFromMusicXml,
+  readScoreFileInBrowser,
+} from "./services/musicxml";
+import { renderMusicXmlWithVerovio } from "./services/verovioEngine";
+import type {
+  BookItem,
+  BookPayload,
+  MixMode,
+  NoteEntry,
+  PartConfig,
+  ProjectMeta,
+  ProjectPayload,
+  StartingChordNote,
+  TouchMode,
+} from "./types/choral";
+
+function createDefaultBook(): BookPayload {
+  return {
+    schema_version: 1,
+    book_id: "book-repetition-demo",
+    title: "Concert de printemps 2027",
+    updated_at: new Date().toISOString(),
+    items: [
+      {
+        score_id: "cantique-demo",
+        file_path: "scores/cantique-demo.choral",
+        order: 0,
+        custom_label: "Cantique de démonstration (SATB)",
+        note: "Départ doux, bien écouter l'accord de départ",
+        override_bpm: 96,
+        override_transposition: 0,
+      },
+      {
+        score_id: "ave-verum-demo",
+        file_path: "scores/ave-verum-demo.choral",
+        order: 1,
+        custom_label: "Motet lent — Répétition",
+        note: "Respiration mesurée avant la mesure 3",
+        override_bpm: 72,
+        override_transposition: 0,
+      },
+    ],
+  };
+}
+
+export default function App() {
+  const adapter = useMemo(() => getPlatformAdapter(), []);
+
+  const [books, setBooks] = useState<BookPayload[]>([createDefaultBook()]);
+  const [activeBookId, setActiveBookId] = useState<string>(
+    "book-repetition-demo",
+  );
+  const [activeScoreId, setActiveScoreId] = useState<string>("cantique-demo");
+
+  const [meta, setMeta] = useState<ProjectMeta>(
+    BUILTIN_DEMO_SCORES["cantique-demo"].meta,
+  );
+  const [musicxml, setMusicxml] = useState<string>(
+    BUILTIN_DEMO_SCORES["cantique-demo"].musicxml,
+  );
+
+  // État Verovio WASM
+  const [svgPages, setSvgPages] = useState<string[]>([]);
+  const [notes, setNotes] = useState<NoteEntry[]>([]);
+  const [totalBeats, setTotalBeats] = useState<number>(16);
+  const [verovioVersion, setVerovioVersion] = useState<string | null>(null);
+  const [isRenderingScore, setIsRenderingScore] = useState<boolean>(true);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [continuousMode, setContinuousMode] = useState<boolean>(true);
+
+  const [touchMode, setTouchMode] = useState<TouchMode>("ear");
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
+  const [isMixerCollapsed, setIsMixerCollapsed] = useState<boolean>(false);
+  const [keepMyVoice, setKeepMyVoice] = useState<boolean>(true);
+  const [preferredVoice, setPreferredVoice] = useState<{
+    label: string;
+    mode: MixMode;
+  } | null>({ label: "Ténor", mode: "focus" });
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const lastScheduledBeatRef = useRef<number>(-1);
+
+  const tempo = useTempoTap({
+    initialBpm: meta.bpm,
+    totalBeats,
+    onBpmChange: (nextBpm) => {
+      setMeta((prev) => ({ ...prev, bpm: nextBpm }));
+      void adapter.setBpm(nextBpm);
+    },
+  });
+
+  // Rendu Verovio WASM dès que le MusicXML ou le mode Continu/Paginé change.
+  useEffect(() => {
+    let cancelled = false;
+    setIsRenderingScore(true);
+    setRenderError(null);
+
+    void renderMusicXmlWithVerovio(musicxml, {
+      continuous: continuousMode,
+      scale: 42,
+      pageWidth: 2100,
+    })
+      .then((result) => {
+        if (cancelled) return;
+        setSvgPages(result.pages);
+        setNotes(result.notes);
+        setTotalBeats(result.totalBeats);
+        setVerovioVersion(result.version);
+        setIsRenderingScore(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRenderError(
+          err instanceof Error
+            ? err.message
+            : "Erreur lors du rendu Verovio WASM.",
+        );
+        setIsRenderingScore(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [musicxml, continuousMode]);
+
+  // Déclenchement audio synchronisé des notes franchies par le curseur pendant la lecture.
+  useEffect(() => {
+    if (!tempo.isRunning) {
+      lastScheduledBeatRef.current = -1;
+      return;
+    }
+
+    const prevBeat = lastScheduledBeatRef.current;
+    const nowBeat = tempo.currentBeat;
+
+    if (prevBeat < 0 || nowBeat < prevBeat) {
+      // Premier frame après démarrage ou recalage : déclenche les notes exactement au point de départ.
+      const windowEnd = nowBeat + 0.08;
+      for (const note of notes) {
+        if (note.beatPosition >= nowBeat - 0.04 && note.beatPosition <= windowEnd) {
+          const durationMs = Math.max(
+            120,
+            Math.round((note.durationBeats * 60_000) / tempo.bpm * 0.92),
+          );
+          void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
+        }
+      }
+      lastScheduledBeatRef.current = nowBeat;
+      return;
+    }
+
+    // Ignore les grands sauts (recalage tactile loin devant) pour éviter une rafale audio.
+    if (nowBeat - prevBeat > 1.5) {
+      lastScheduledBeatRef.current = nowBeat;
+      return;
+    }
+
+    for (const note of notes) {
+      if (note.beatPosition > prevBeat && note.beatPosition <= nowBeat) {
+        const durationMs = Math.max(
+          120,
+          Math.round((note.durationBeats * 60_000) / tempo.bpm * 0.92),
+        );
+        void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
+      }
+    }
+
+    lastScheduledBeatRef.current = nowBeat;
+  }, [tempo.currentBeat, tempo.isRunning, tempo.bpm, notes, adapter]);
+
+  // Chargement initial des Books locaux et synchronisation du mixeur audio.
+  useEffect(() => {
+    void adapter.syncParts(meta.parts, meta.transposition_semitones);
+    void (async () => {
+      try {
+        const stored = await adapter.listBooks();
+        if (stored.length > 0) {
+          setBooks(stored);
+          setActiveBookId(stored[0].book_id);
+        } else {
+          const seed = createDefaultBook();
+          await adapter.saveBook(seed);
+          setBooks([seed]);
+          setActiveBookId(seed.book_id);
+        }
+      } catch (err) {
+        setStatusMessage(
+          err instanceof Error ? err.message : "Impossible de charger les Books.",
+        );
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter]);
+
+  const activeBook = useMemo(
+    () => books.find((b) => b.book_id === activeBookId) ?? books[0] ?? null,
+    [books, activeBookId],
+  );
+
+  const orderedItems = useMemo(() => {
+    if (!activeBook) return [];
+    return [...activeBook.items].sort((a, b) => a.order - b.order);
+  }, [activeBook]);
+
+  const activeItemIndex = orderedItems.findIndex(
+    (item) => item.score_id === activeScoreId,
+  );
+
+  const persistBook = useCallback(
+    async (updatedBook: BookPayload) => {
+      const stamped: BookPayload = {
+        ...updatedBook,
+        updated_at: new Date().toISOString(),
+      };
+      setBooks((prev) => {
+        const exists = prev.some((b) => b.book_id === stamped.book_id);
+        return exists
+          ? prev.map((b) => (b.book_id === stamped.book_id ? stamped : b))
+          : [stamped, ...prev];
+      });
+      await adapter.saveBook(stamped);
+    },
+    [adapter],
+  );
+
+  const applyVoicePreference = useCallback(
+    (parts: PartConfig[]): PartConfig[] => {
+      if (!keepMyVoice || !preferredVoice) return parts;
+      const targetLower = preferredVoice.label.trim().toLowerCase();
+      const hasMatch = parts.some(
+        (p) => p.label.trim().toLowerCase() === targetLower,
+      );
+      if (!hasMatch) return parts;
+      return parts.map((part) => ({
+        ...part,
+        mix_mode:
+          part.label.trim().toLowerCase() === targetLower
+            ? preferredVoice.mode
+            : "normal",
+      }));
+    },
+    [keepMyVoice, preferredVoice],
+  );
+
+  const activateLoadedProject = useCallback(
+    async (
+      scoreId: string,
+      payload: ProjectPayload,
+      addToCurrentBook: boolean,
+    ) => {
+      tempo.stop();
+      lastScheduledBeatRef.current = -1;
+      setTouchMode("ear");
+
+      const enrichedMeta = buildProjectMetaFromMusicXml(
+        payload.musicxml,
+        payload.meta.title,
+        payload.meta,
+      );
+      enrichedMeta.parts = applyVoicePreference(enrichedMeta.parts);
+
+      setActiveScoreId(scoreId);
+      setMeta(enrichedMeta);
+      setMusicxml(payload.musicxml);
+      tempo.setManualBpm(enrichedMeta.bpm);
+      await adapter.syncParts(
+        enrichedMeta.parts,
+        enrichedMeta.transposition_semitones,
+      );
+
+      if (addToCurrentBook && activeBook) {
+        const alreadyInBook = activeBook.items.some(
+          (i) => i.score_id === scoreId,
+        );
+        if (!alreadyInBook) {
+          const nextItem: BookItem = {
+            score_id: scoreId,
+            file_path: payload.path,
+            order: activeBook.items.length,
+            custom_label: enrichedMeta.title,
+            note: null,
+            override_bpm: enrichedMeta.bpm,
+            override_transposition: enrichedMeta.transposition_semitones,
+          };
+          await persistBook({
+            ...activeBook,
+            items: [...activeBook.items, nextItem],
+          });
+        }
+      }
+
+      setStatusMessage(
+        `Partition chargée : ${enrichedMeta.title} (${enrichedMeta.parts.length} voix)`,
+      );
+    },
+    [activeBook, adapter, applyVoicePreference, persistBook, tempo],
+  );
+
+  const openBookItem = useCallback(
+    async (item: BookItem) => {
+      tempo.stop();
+      lastScheduledBeatRef.current = -1;
+      setTouchMode("ear");
+      setActiveScoreId(item.score_id);
+
+      const demo = BUILTIN_DEMO_SCORES[item.score_id];
+      let nextMeta: ProjectMeta;
+      let nextMusicXml: string;
+
+      if (demo) {
+        nextMeta = {
+          ...demo.meta,
+          bpm: item.override_bpm ?? demo.meta.bpm,
+          transposition_semitones:
+            item.override_transposition ?? demo.meta.transposition_semitones,
+          parts: demo.meta.parts.map((p) => ({ ...p })),
+        };
+        nextMusicXml = demo.musicxml;
+      } else {
+        try {
+          const loaded = await adapter.loadProject(item.file_path);
+          nextMeta = buildProjectMetaFromMusicXml(
+            loaded.musicxml,
+            item.custom_label ?? loaded.meta.title,
+            {
+              ...loaded.meta,
+              bpm: item.override_bpm ?? loaded.meta.bpm,
+              transposition_semitones:
+                item.override_transposition ??
+                loaded.meta.transposition_semitones,
+            },
+          );
+          nextMusicXml = loaded.musicxml;
+        } catch (err) {
+          setStatusMessage(
+            err instanceof Error
+              ? err.message
+              : "Impossible d'ouvrir la partition.",
+          );
+          return;
+        }
+      }
+
+      nextMeta.parts = applyVoicePreference(nextMeta.parts);
+      setMeta(nextMeta);
+      setMusicxml(nextMusicXml);
+      tempo.setManualBpm(nextMeta.bpm);
+      await adapter.syncParts(nextMeta.parts, nextMeta.transposition_semitones);
+      setStatusMessage(
+        `Partition ouverte : ${item.custom_label ?? nextMeta.title}`,
+      );
+    },
+    [adapter, applyVoicePreference, tempo],
+  );
+
+  const handleOpenScoreFile = async (file: File) => {
+    try {
+      const payload = await readScoreFileInBrowser(file);
+      const slug =
+        payload.meta.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/(^-|-$)/g, "") || `score-${Date.now()}`;
+      await adapter.saveProject(payload.path, payload.meta, payload.musicxml);
+      await activateLoadedProject(slug, payload, true);
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'importer ce fichier MusicXML.",
+      );
+    }
+  };
+
+  const handleOpenScoreNative = async () => {
+    try {
+      const selected = await openNativeDialog({
+        multiple: false,
+        filters: [
+          {
+            name: "Partitions ChoralReader",
+            extensions: ["musicxml", "xml", "choral"],
+          },
+        ],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      const payload = await adapter.loadProject(selected);
+      const slug =
+        payload.meta.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/(^-|-$)/g, "") || `score-${Date.now()}`;
+      await activateLoadedProject(slug, payload, true);
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'ouvrir le fichier sélectionné.",
+      );
+    }
+  };
+
+  const handlePlayPause = async () => {
+    if (tempo.isRunning) {
+      tempo.pause();
+      setTouchMode("ear");
+      await adapter.transportControl({ type: "pause" });
+    } else {
+      lastScheduledBeatRef.current = -1;
+      tempo.start();
+      setTouchMode("follow");
+      await adapter.transportControl({ type: "play" });
+    }
+  };
+
+  const handleStop = async () => {
+    tempo.stop();
+    lastScheduledBeatRef.current = -1;
+    setTouchMode("ear");
+    await adapter.transportControl({ type: "stop" });
+  };
+
+  const handleNoteTap = useCallback(
+    async (note: NoteEntry) => {
+      if (touchMode === "follow") {
+        lastScheduledBeatRef.current = note.beatPosition;
+        const feedback = tempo.handleNoteTap(note.beatPosition);
+        await adapter.transportControl({
+          type: "seek_beat",
+          beat: note.beatPosition,
+        });
+        if (feedback.kind === "tempo_updated") {
+          setStatusMessage(
+            `Tempo recalculé : ♩ = ${Math.round(feedback.bpm)} BPM`,
+          );
+        } else {
+          setStatusMessage(
+            `Pointeur recalé sur la mesure ${note.measureNumber}.`,
+          );
+        }
+      } else {
+        await adapter.playSingleNote(note.partId, note.midiPitch, 850);
+      }
+    },
+    [adapter, tempo, touchMode],
+  );
+
+  const handlePlayStartingChord = async () => {
+    const currentMeasure =
+      notes.find((n) => n.beatPosition >= tempo.currentBeat - 0.05)
+        ?.measureNumber ?? 1;
+    const chordNotes: StartingChordNote[] = [];
+
+    for (const part of meta.parts) {
+      const partNotes = notes
+        .filter((n) => n.partId === part.part_id)
+        .sort((a, b) => a.beatPosition - b.beatPosition);
+      const inMeasure =
+        partNotes.find((n) => n.measureNumber >= currentMeasure) ?? partNotes[0];
+      if (inMeasure) {
+        chordNotes.push({
+          part_id: part.part_id,
+          midi_pitch: inMeasure.midiPitch,
+        });
+      }
+    }
+
+    if (chordNotes.length === 0) return;
+    await adapter.playStartingChord(chordNotes, 1800);
+    setStatusMessage(`Accord de départ joué (mesure ${currentMeasure}).`);
+  };
+
+  const handleUpdatePart = async (
+    partId: string,
+    patch: Partial<
+      Pick<PartConfig, "label" | "mix_mode" | "octave_offset" | "gm_program">
+    >,
+  ) => {
+    const updatedParts = meta.parts.map((part) =>
+      part.part_id === partId ? { ...part, ...patch } : part,
+    );
+    const changed = updatedParts.find((p) => p.part_id === partId);
+    setMeta((prev) => ({ ...prev, parts: updatedParts }));
+
+    if (changed) {
+      if (changed.mix_mode === "solo" || changed.mix_mode === "focus") {
+        setPreferredVoice({ label: changed.label, mode: changed.mix_mode });
+      }
+      await adapter.setMix(
+        changed.part_id,
+        changed.mix_mode,
+        changed.octave_offset,
+        changed.gm_program,
+      );
+    }
+  };
+
+  const handleChangeTransposition = async (semitones: number) => {
+    const clamped = Math.max(-12, Math.min(12, semitones));
+    setMeta((prev) => ({ ...prev, transposition_semitones: clamped }));
+    await adapter.setTransposition(clamped);
+  };
+
+  const handleCreateBook = async (title: string) => {
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)/g, "");
+    const newBook: BookPayload = {
+      schema_version: 1,
+      book_id: `book-${slug || Date.now()}`,
+      title,
+      updated_at: new Date().toISOString(),
+      items: [],
+    };
+    await persistBook(newBook);
+    setActiveBookId(newBook.book_id);
+    setStatusMessage(`Book « ${title} » créé.`);
+  };
+
+  const handleReorderItem = async (
+    bookId: string,
+    index: number,
+    direction: -1 | 1,
+  ) => {
+    const targetBook = books.find((b) => b.book_id === bookId);
+    if (!targetBook) return;
+    const sorted = [...targetBook.items].sort((a, b) => a.order - b.order);
+    const swapIdx = index + direction;
+    if (swapIdx < 0 || swapIdx >= sorted.length) return;
+    const [moved] = sorted.splice(index, 1);
+    sorted.splice(swapIdx, 0, moved);
+    const reindexed = sorted.map((item, order) => ({ ...item, order }));
+    await persistBook({ ...targetBook, items: reindexed });
+  };
+
+  const handleRemoveItem = async (bookId: string, scoreId: string) => {
+    const targetBook = books.find((b) => b.book_id === bookId);
+    if (!targetBook) return;
+    const remaining = targetBook.items
+      .filter((i) => i.score_id !== scoreId)
+      .map((item, order) => ({ ...item, order }));
+    await persistBook({ ...targetBook, items: remaining });
+  };
+
+  const handleExportBook = async (bookId: string) => {
+    try {
+      await adapter.exportChoralbook(bookId);
+      setStatusMessage("Archive .choralbook exportée.");
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error ? err.message : "Export .choralbook impossible.",
+      );
+    }
+  };
+
+  const handleImportChoralbookFile = async (file: File) => {
+    try {
+      const summary = await adapter.importChoralbook(file);
+      const refreshed = await adapter.listBooks();
+      setBooks(refreshed);
+      setActiveBookId(summary.book_id);
+      setStatusMessage(
+        `Book « ${summary.title} » importé (${summary.item_count} morceaux).`,
+      );
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error ? err.message : "Import .choralbook impossible.",
+      );
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <BookSidebar
+        isOpen={isSidebarOpen}
+        books={books}
+        activeBookId={activeBookId}
+        activeScoreId={activeScoreId}
+        keepMyVoice={keepMyVoice}
+        preferredVoiceLabel={preferredVoice?.label ?? null}
+        onClose={() => setIsSidebarOpen(false)}
+        onSelectBook={setActiveBookId}
+        onSelectItem={(item) => void openBookItem(item)}
+        onCreateBook={(title) => void handleCreateBook(title)}
+        onReorderItem={(bookId, idx, dir) =>
+          void handleReorderItem(bookId, idx, dir)
+        }
+        onRemoveItem={(bookId, scoreId) =>
+          void handleRemoveItem(bookId, scoreId)
+        }
+        onExportBook={(bookId) => void handleExportBook(bookId)}
+        onImportChoralbookFile={
+          adapter.capabilities.runtime === "web"
+            ? (file) => void handleImportChoralbookFile(file)
+            : undefined
+        }
+        onToggleKeepMyVoice={setKeepMyVoice}
+      />
+
+      <main className="workspace-main">
+        <TransportBar
+          title={meta.title}
+          isPlaying={tempo.isRunning}
+          bpm={tempo.bpm}
+          transposition={meta.transposition_semitones}
+          touchMode={touchMode}
+          capabilities={adapter.capabilities}
+          lastFeedback={tempo.lastFeedback}
+          canPrevScore={activeItemIndex > 0}
+          canNextScore={
+            activeItemIndex >= 0 && activeItemIndex < orderedItems.length - 1
+          }
+          onToggleSidebar={() => setIsSidebarOpen((open) => !open)}
+          onOpenScoreNative={() => void handleOpenScoreNative()}
+          onOpenScoreFile={(file) => void handleOpenScoreFile(file)}
+          onPlayPause={() => void handlePlayPause()}
+          onStop={() => void handleStop()}
+          onPrevScore={() => {
+            if (activeItemIndex > 0) {
+              void openBookItem(orderedItems[activeItemIndex - 1]);
+            }
+          }}
+          onNextScore={() => {
+            if (
+              activeItemIndex >= 0 &&
+              activeItemIndex < orderedItems.length - 1
+            ) {
+              void openBookItem(orderedItems[activeItemIndex + 1]);
+            }
+          }}
+          onPlayStartingChord={() => void handlePlayStartingChord()}
+          onChangeTouchMode={setTouchMode}
+          onChangeBpm={(nextBpm) => tempo.setManualBpm(nextBpm)}
+          onChangeTransposition={(st) => void handleChangeTransposition(st)}
+        />
+
+        <MixerPanel
+          parts={meta.parts}
+          isCollapsed={isMixerCollapsed}
+          onToggleCollapse={() => setIsMixerCollapsed((c) => !c)}
+          onUpdatePart={(partId, patch) => void handleUpdatePart(partId, patch)}
+        />
+
+        <ScoreViewer
+          pages={svgPages}
+          parts={meta.parts}
+          notes={notes}
+          currentBeat={tempo.currentBeat}
+          touchMode={touchMode}
+          isLoading={isRenderingScore}
+          error={renderError}
+          verovioVersion={verovioVersion}
+          continuousMode={continuousMode}
+          onToggleContinuousMode={setContinuousMode}
+          onNoteTap={(note) => void handleNoteTap(note)}
+        />
+
+        {statusMessage && (
+          <footer className="status-bar" role="status">
+            <span>{statusMessage}</span>
+            <button
+              type="button"
+              className="status-dismiss"
+              onClick={() => setStatusMessage(null)}
+            >
+              OK
+            </button>
+          </footer>
+        )}
+      </main>
+    </div>
+  );
+}

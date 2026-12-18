@@ -1,0 +1,483 @@
+import JSZip from "jszip";
+import type {
+  BookPayload,
+  BookSummary,
+  DriveFileItem,
+  DriveRole,
+  MixMode,
+  PartConfig,
+  PlatformCapabilities,
+  ProjectMeta,
+  ProjectPayload,
+  ScoreSummary,
+  StartingChordNote,
+  TransportAction,
+  TransportState,
+} from "../types/choral";
+import type { PlatformAdapter } from "./PlatformAdapter";
+
+const STORAGE_BOOKS_KEY = "choralreader.books.v1";
+const STORAGE_PROJECTS_KEY = "choralreader.projects.v1";
+
+interface ActiveVoice {
+  oscillator: OscillatorNode;
+  gain: GainNode;
+  timeoutId?: number;
+}
+
+function midiToFrequency(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function clampMidi(pitch: number): number {
+  return Math.max(0, Math.min(127, Math.round(pitch)));
+}
+
+function computeGainForPart(
+  mode: MixMode,
+  hasSolo: boolean,
+  hasFocus: boolean,
+): number {
+  if (hasSolo) {
+    return mode === "solo" ? 1.0 : 0.0;
+  }
+  if (hasFocus) {
+    if (mode === "focus") return 1.0;
+    if (mode === "normal") return 0.28;
+    return 0.0;
+  }
+  return mode === "mute" ? 0.0 : 0.79;
+}
+
+function programToOscillatorType(program: number): OscillatorType {
+  if (program === 19) return "sine"; // Orgue doux
+  if (program === 52 || program === 53) return "triangle"; // Chœur / Voix
+  if (program === 48) return "sawtooth"; // Cordes
+  return "triangle"; // Piano doux par défaut
+}
+
+export class WebAdapter implements PlatformAdapter {
+  readonly capabilities: PlatformCapabilities = {
+    runtime: "web",
+    supportsLocalOmr: false,
+    supportsNativeAudio: false,
+    supportsFileSystemPaths: false,
+  };
+
+  private audioCtx: AudioContext | null = null;
+  private partGainNodes = new Map<string, GainNode>();
+  private activeVoices = new Map<string, ActiveVoice>();
+  private parts: PartConfig[] = [];
+  private transpositionSemitones = 0;
+  private transport: TransportState = {
+    is_playing: false,
+    bpm: 90,
+    current_beat: 0,
+    loop_start_beat: null,
+    loop_end_beat: null,
+  };
+
+  private ensureAudioContext(): AudioContext {
+    if (!this.audioCtx) {
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      this.audioCtx = new AudioContextCtor();
+    }
+    if (this.audioCtx.state === "suspended") {
+      void this.audioCtx.resume();
+    }
+    return this.audioCtx;
+  }
+
+  private getOrCreatePartGain(partId: string): GainNode {
+    const ctx = this.ensureAudioContext();
+    let gainNode = this.partGainNodes.get(partId);
+    if (!gainNode) {
+      gainNode = ctx.createGain();
+      gainNode.gain.value = 0.79;
+      gainNode.connect(ctx.destination);
+      this.partGainNodes.set(partId, gainNode);
+    }
+    return gainNode;
+  }
+
+  private applyWebMixGains(): void {
+    const hasSolo = this.parts.some((p) => p.mix_mode === "solo");
+    const hasFocus = this.parts.some((p) => p.mix_mode === "focus");
+    const ctx = this.audioCtx;
+
+    for (const part of this.parts) {
+      const target = computeGainForPart(part.mix_mode, hasSolo, hasFocus);
+      const gainNode = this.partGainNodes.get(part.part_id);
+      if (gainNode && ctx) {
+        gainNode.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
+      }
+    }
+  }
+
+  private triggerVoice(
+    partId: string,
+    midiPitch: number,
+    velocityScale: number,
+    durationMs?: number,
+  ): void {
+    const ctx = this.ensureAudioContext();
+    const part = this.parts.find((p) => p.part_id === partId);
+    const octaveOffset = part?.octave_offset ?? 0;
+    const gmProgram = part?.gm_program ?? 0;
+
+    const shifted = clampMidi(
+      midiPitch + octaveOffset * 12 + this.transpositionSemitones,
+    );
+    const voiceKey = `${partId}:${shifted}`;
+    this.releaseVoiceKey(voiceKey, true);
+
+    const osc = ctx.createOscillator();
+    const envGain = ctx.createGain();
+    const partGain = this.getOrCreatePartGain(partId);
+    this.applyWebMixGains();
+
+    osc.type = programToOscillatorType(gmProgram);
+    osc.frequency.setValueAtTime(midiToFrequency(shifted), ctx.currentTime);
+
+    const peak = 0.24 * velocityScale;
+    const now = ctx.currentTime;
+    envGain.gain.setValueAtTime(0.0001, now);
+    envGain.gain.linearRampToValueAtTime(peak, now + 0.018);
+    envGain.gain.exponentialRampToValueAtTime(peak * 0.65, now + 0.16);
+
+    osc.connect(envGain);
+    envGain.connect(partGain);
+    osc.start(now);
+
+    const voice: ActiveVoice = { oscillator: osc, gain: envGain };
+    if (durationMs && durationMs > 0) {
+      voice.timeoutId = window.setTimeout(() => {
+        this.releaseVoiceKey(voiceKey, false);
+      }, durationMs);
+    }
+
+    this.activeVoices.set(voiceKey, voice);
+  }
+
+  private releaseVoiceKey(voiceKey: string, immediate: boolean): void {
+    const existing = this.activeVoices.get(voiceKey);
+    if (!existing) return;
+    this.activeVoices.delete(voiceKey);
+
+    if (existing.timeoutId !== undefined) {
+      window.clearTimeout(existing.timeoutId);
+    }
+
+    const ctx = this.audioCtx;
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const releaseSec = immediate ? 0.015 : 0.22;
+    existing.gain.gain.cancelScheduledValues(now);
+    existing.gain.gain.setValueAtTime(
+      Math.max(existing.gain.gain.value, 0.0001),
+      now,
+    );
+    existing.gain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+    try {
+      existing.oscillator.stop(now + releaseSec + 0.02);
+    } catch {
+      // Déjà arrêté
+    }
+  }
+
+  async importPdf(_path: string): Promise<ScoreSummary> {
+    throw new Error(
+      "La conversion PDF → MusicXML (OMR local) est désactivée dans la version Web PWA. Importez un fichier .choral ou .choralbook préparé sur desktop/Android.",
+    );
+  }
+
+  async loadProject(path: string): Promise<ProjectPayload> {
+    const projects = this.readProjectsMap();
+    const found = projects[path];
+    if (!found) {
+      throw new Error(`Partition '${path}' introuvable dans le stockage Web local.`);
+    }
+    await this.syncParts(found.meta.parts, found.meta.transposition_semitones);
+    this.transport.bpm = found.meta.bpm;
+    return found;
+  }
+
+  async saveProject(
+    path: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<void> {
+    const projects = this.readProjectsMap();
+    const existing = projects[path];
+    projects[path] = {
+      path,
+      meta,
+      musicxml: musicxml ?? existing?.musicxml ?? "",
+    };
+    localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
+    await this.syncParts(meta.parts, meta.transposition_semitones);
+  }
+
+  async syncParts(
+    parts: PartConfig[],
+    transpositionSemitones: number,
+  ): Promise<void> {
+    this.parts = parts.map((p) => ({ ...p }));
+    this.transpositionSemitones = transpositionSemitones;
+    this.applyWebMixGains();
+  }
+
+  async playSingleNote(
+    partId: string,
+    midiPitch: number,
+    durationMs = 850,
+  ): Promise<void> {
+    this.triggerVoice(partId, midiPitch, 1.0, durationMs);
+  }
+
+  async playStartingChord(
+    notes: StartingChordNote[],
+    durationMs = 1800,
+  ): Promise<void> {
+    const hasSolo = this.parts.some((p) => p.mix_mode === "solo");
+    const hasFocus = this.parts.some((p) => p.mix_mode === "focus");
+
+    for (const note of notes) {
+      const part = this.parts.find((p) => p.part_id === note.part_id);
+      if (part) {
+        const isActive = hasSolo
+          ? part.mix_mode === "solo"
+          : part.mix_mode !== "mute";
+        if (!isActive) continue;
+
+        const velocityScale =
+          !hasSolo && hasFocus && part.mix_mode === "normal" ? 0.72 : 1.0;
+        this.triggerVoice(
+          note.part_id,
+          note.midi_pitch,
+          velocityScale,
+          durationMs,
+        );
+      } else {
+        this.triggerVoice(note.part_id, note.midi_pitch, 1.0, durationMs);
+      }
+    }
+  }
+
+  async stopNote(partId: string, midiPitch: number): Promise<void> {
+    const part = this.parts.find((p) => p.part_id === partId);
+    const shifted = clampMidi(
+      midiPitch + (part?.octave_offset ?? 0) * 12 + this.transpositionSemitones,
+    );
+    this.releaseVoiceKey(`${partId}:${shifted}`, false);
+  }
+
+  async stopAllNotes(immediate = false): Promise<void> {
+    for (const key of Array.from(this.activeVoices.keys())) {
+      this.releaseVoiceKey(key, immediate);
+    }
+  }
+
+  async transportControl(action: TransportAction): Promise<TransportState> {
+    switch (action.type) {
+      case "play":
+        this.transport.is_playing = true;
+        break;
+      case "pause":
+        this.transport.is_playing = false;
+        await this.stopAllNotes(false);
+        break;
+      case "stop":
+        this.transport.is_playing = false;
+        this.transport.current_beat = 0;
+        await this.stopAllNotes(false);
+        break;
+      case "seek_beat":
+        this.transport.current_beat = Math.max(0, action.beat);
+        break;
+      case "set_loop":
+        this.transport.loop_start_beat = action.start_beat;
+        this.transport.loop_end_beat = action.end_beat;
+        break;
+    }
+    return { ...this.transport };
+  }
+
+  async setMix(
+    partId: string,
+    mode: MixMode,
+    octaveOffset: number,
+    gmProgram?: number,
+  ): Promise<void> {
+    const idx = this.parts.findIndex((p) => p.part_id === partId);
+    if (idx >= 0) {
+      this.parts[idx] = {
+        ...this.parts[idx],
+        mix_mode: mode,
+        octave_offset: Math.max(-2, Math.min(2, octaveOffset)),
+        gm_program: gmProgram ?? this.parts[idx].gm_program,
+      };
+    } else {
+      this.parts.push({
+        part_id: partId,
+        label: partId,
+        midi_channel: this.parts.length,
+        gm_program: gmProgram ?? 0,
+        octave_offset: octaveOffset,
+        mix_mode: mode,
+      });
+    }
+    this.applyWebMixGains();
+  }
+
+  async setBpm(bpm: number): Promise<number> {
+    this.transport.bpm = Math.max(30, Math.min(220, bpm));
+    return this.transport.bpm;
+  }
+
+  async setTransposition(semitones: number): Promise<void> {
+    this.transpositionSemitones = Math.max(-12, Math.min(12, semitones));
+  }
+
+  async listBooks(): Promise<BookPayload[]> {
+    try {
+      const raw = localStorage.getItem(STORAGE_BOOKS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as BookPayload[];
+      return parsed.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    } catch {
+      return [];
+    }
+  }
+
+  async saveBook(book: BookPayload): Promise<void> {
+    const books = await this.listBooks();
+    const idx = books.findIndex((b) => b.book_id === book.book_id);
+    if (idx >= 0) {
+      books[idx] = book;
+    } else {
+      books.push(book);
+    }
+    localStorage.setItem(STORAGE_BOOKS_KEY, JSON.stringify(books));
+  }
+
+  async exportChoralbook(bookId: string): Promise<void> {
+    const books = await this.listBooks();
+    const book = books.find((b) => b.book_id === bookId);
+    if (!book) {
+      throw new Error(`Book '${bookId}' introuvable.`);
+    }
+
+    const zip = new JSZip();
+    zip.file("book.json", JSON.stringify(book, null, 2));
+
+    const projects = this.readProjectsMap();
+    for (const item of book.items) {
+      const project = projects[item.file_path];
+      if (!project) continue;
+      const scoreZip = new JSZip();
+      scoreZip.file("meta.json", JSON.stringify(project.meta, null, 2));
+      scoreZip.file("score.musicxml", project.musicxml);
+      const scoreBlob = await scoreZip.generateAsync({ type: "uint8array" });
+      const fileName = item.file_path.split("/").pop() || `${item.score_id}.choral`;
+      zip.file(`scores/${fileName}`, scoreBlob);
+    }
+
+    const archiveBlob = await zip.generateAsync({ type: "blob" });
+    const url = URL.createObjectURL(archiveBlob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${book.book_id}.choralbook`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async importChoralbook(source: string | File): Promise<BookSummary> {
+    if (typeof source === "string") {
+      throw new Error(
+        "En mode Web PWA, sélectionnez un fichier .choralbook depuis le sélecteur de fichiers.",
+      );
+    }
+
+    const zip = await JSZip.loadAsync(source);
+    const bookFile = zip.file("book.json");
+    if (!bookFile) {
+      throw new Error("Archive .choralbook invalide : book.json manquant.");
+    }
+
+    const book = JSON.parse(await bookFile.async("string")) as BookPayload;
+    const projects = this.readProjectsMap();
+
+    const entries = Object.values(zip.files);
+    for (const entry of entries) {
+      if (entry.dir || !entry.name.startsWith("scores/")) continue;
+      const scoreBytes = await entry.async("uint8array");
+      const scoreZip = await JSZip.loadAsync(scoreBytes);
+      const metaEntry = scoreZip.file("meta.json");
+      const xmlEntry = scoreZip.file("score.musicxml");
+      if (!metaEntry || !xmlEntry) continue;
+
+      const meta = JSON.parse(await metaEntry.async("string")) as ProjectMeta;
+      const musicxml = await xmlEntry.async("string");
+      projects[entry.name] = { path: entry.name, meta, musicxml };
+    }
+
+    localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
+    await this.saveBook(book);
+
+    return {
+      book_id: book.book_id,
+      title: book.title,
+      item_count: book.items.length,
+      updated_at: book.updated_at,
+    };
+  }
+
+  async gdriveConnect(): Promise<void> {
+    throw new Error(
+      "Google Drive (Google Identity Services) n'est pas encore configuré sur la cible Web PWA.",
+    );
+  }
+
+  async gdriveDisconnect(): Promise<void> {
+    return;
+  }
+
+  async gdriveListFolder(_folderId?: string): Promise<DriveFileItem[]> {
+    return [];
+  }
+
+  async gdriveDownloadFile(_fileId: string, _destName: string): Promise<string> {
+    throw new Error("Téléchargement Google Drive Web non encore configuré.");
+  }
+
+  async gdrivePushBook(
+    _bookId: string,
+    _folderId?: string,
+  ): Promise<DriveFileItem> {
+    throw new Error("Publication Google Drive Web non encore configurée.");
+  }
+
+  async gdriveShareBook(
+    _fileId: string,
+    _role: DriveRole,
+    _email?: string,
+  ): Promise<string> {
+    throw new Error("Partage Google Drive Web non encore configuré.");
+  }
+
+  private readProjectsMap(): Record<string, ProjectPayload> {
+    try {
+      const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, ProjectPayload>) : {};
+    } catch {
+      return {};
+    }
+  }
+}

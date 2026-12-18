@@ -1,0 +1,183 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  BookPayload,
+  BookSummary,
+  DriveFileItem,
+  DriveRole,
+  MixMode,
+  PartConfig,
+  PlatformCapabilities,
+  ProjectMeta,
+  ProjectPayload,
+  ScoreSummary,
+  StartingChordNote,
+  TransportAction,
+  TransportState,
+} from "../types/choral";
+import type { PlatformAdapter } from "./PlatformAdapter";
+
+export class TauriAdapter implements PlatformAdapter {
+  readonly capabilities: PlatformCapabilities = {
+    runtime: "tauri",
+    supportsLocalOmr: true,
+    supportsNativeAudio: true,
+    supportsFileSystemPaths: true,
+  };
+
+  async importPdf(path: string): Promise<ScoreSummary> {
+    return invoke<ScoreSummary>("import_pdf", { path });
+  }
+
+  async loadProject(path: string): Promise<ProjectPayload> {
+    return invoke<ProjectPayload>("load_project", { path });
+  }
+
+  async saveProject(
+    path: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<void> {
+    await invoke<void>("save_project", {
+      path,
+      meta,
+      musicxml: musicxml ?? null,
+    });
+  }
+
+  async syncParts(
+    parts: PartConfig[],
+    transpositionSemitones: number,
+  ): Promise<void> {
+    await this.setTransposition(transpositionSemitones);
+    for (const part of parts) {
+      await this.setMix(
+        part.part_id,
+        part.mix_mode,
+        part.octave_offset,
+        part.gm_program,
+      );
+    }
+  }
+
+  async playSingleNote(
+    partId: string,
+    midiPitch: number,
+    durationMs?: number,
+  ): Promise<void> {
+    await invoke<void>("play_single_note", {
+      partId,
+      midiPitch,
+      durationMs: durationMs ?? null,
+    });
+  }
+
+  async playStartingChord(
+    notes: StartingChordNote[],
+    durationMs?: number,
+  ): Promise<void> {
+    await invoke<void>("play_starting_chord", {
+      notes,
+      durationMs: durationMs ?? null,
+    });
+  }
+
+  async stopNote(partId: string, midiPitch: number): Promise<void> {
+    await invoke<void>("stop_note", { partId, midiPitch });
+  }
+
+  async stopAllNotes(immediate = false): Promise<void> {
+    await invoke<void>("stop_all_notes", { immediate });
+  }
+
+  async transportControl(action: TransportAction): Promise<TransportState> {
+    return invoke<TransportState>("transport_control", { action });
+  }
+
+  async setMix(
+    partId: string,
+    mode: MixMode,
+    octaveOffset: number,
+    gmProgram?: number,
+  ): Promise<void> {
+    await invoke<void>("set_mix", {
+      partId,
+      mode,
+      octaveOffset,
+      gmProgram: gmProgram ?? null,
+    });
+  }
+
+  async setBpm(bpm: number): Promise<number> {
+    return invoke<number>("set_bpm", { bpm });
+  }
+
+  async setTransposition(semitones: number): Promise<void> {
+    await invoke<void>("set_transposition", { semitones });
+  }
+
+  async listBooks(): Promise<BookPayload[]> {
+    return invoke<BookPayload[]>("list_books");
+  }
+
+  async saveBook(book: BookPayload): Promise<void> {
+    await invoke<void>("save_book", { book });
+  }
+
+  async exportChoralbook(bookId: string, destPath?: string): Promise<void> {
+    if (!destPath) {
+      throw new Error(
+        "Un chemin de destination est requis pour exporter le .choralbook en mode natif.",
+      );
+    }
+    await invoke<void>("export_choralbook", { bookId, destPath });
+  }
+
+  async importChoralbook(source: string | File): Promise<BookSummary> {
+    if (typeof source !== "string") {
+      throw new Error(
+        "En mode natif Tauri, passez le chemin local du fichier .choralbook.",
+      );
+    }
+    return invoke<BookSummary>("import_choralbook", { srcPath: source });
+  }
+
+  async gdriveConnect(): Promise<void> {
+    await invoke<void>("gdrive_connect");
+  }
+
+  async gdriveDisconnect(): Promise<void> {
+    await invoke<void>("gdrive_disconnect");
+  }
+
+  async gdriveListFolder(folderId?: string): Promise<DriveFileItem[]> {
+    return invoke<DriveFileItem[]>("gdrive_list_folder", {
+      folderId: folderId ?? null,
+    });
+  }
+
+  async gdriveDownloadFile(fileId: string, destName: string): Promise<string> {
+    return invoke<string>("gdrive_download_file", { fileId, destName });
+  }
+
+  async gdrivePushBook(
+    bookId: string,
+    folderId?: string,
+  ): Promise<DriveFileItem> {
+    return invoke<DriveFileItem>("gdrive_push_book", {
+      bookId,
+      folderId: folderId ?? null,
+    });
+  }
+
+  async gdriveShareBook(
+    fileId: string,
+    role: DriveRole,
+    email?: string,
+  ): Promise<string> {
+    return invoke<string>("gdrive_share_book", {
+      fileId,
+      role,
+      email: email ?? null,
+    });
+  }
+}

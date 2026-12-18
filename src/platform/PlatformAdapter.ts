@@ -1,0 +1,87 @@
+import type {
+  BookPayload,
+  BookSummary,
+  DriveFileItem,
+  DriveRole,
+  MixMode,
+  PartConfig,
+  PlatformCapabilities,
+  ProjectMeta,
+  ProjectPayload,
+  ScoreSummary,
+  StartingChordNote,
+  TransportAction,
+  TransportState,
+} from "../types/choral";
+import { TauriAdapter } from "./tauriAdapter";
+import { WebAdapter } from "./webAdapter";
+
+export interface PlatformAdapter {
+  readonly capabilities: PlatformCapabilities;
+
+  // Projets & OMR
+  importPdf(path: string): Promise<ScoreSummary>;
+  loadProject(path: string): Promise<ProjectPayload>;
+  saveProject(
+    path: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<void>;
+
+  // Audio temps réel & mixage par pupitre
+  syncParts(parts: PartConfig[], transpositionSemitones: number): Promise<void>;
+  playSingleNote(
+    partId: string,
+    midiPitch: number,
+    durationMs?: number,
+  ): Promise<void>;
+  playStartingChord(
+    notes: StartingChordNote[],
+    durationMs?: number,
+  ): Promise<void>;
+  stopNote(partId: string, midiPitch: number): Promise<void>;
+  stopAllNotes(immediate?: boolean): Promise<void>;
+  transportControl(action: TransportAction): Promise<TransportState>;
+  setMix(
+    partId: string,
+    mode: MixMode,
+    octaveOffset: number,
+    gmProgram?: number,
+  ): Promise<void>;
+  setBpm(bpm: number): Promise<number>;
+  setTransposition(semitones: number): Promise<void>;
+
+  // Books & .choralbook
+  listBooks(): Promise<BookPayload[]>;
+  saveBook(book: BookPayload): Promise<void>;
+  exportChoralbook(bookId: string, destPath?: string): Promise<void>;
+  importChoralbook(source: string | File): Promise<BookSummary>;
+
+  // Google Drive (optionnel)
+  gdriveConnect(): Promise<void>;
+  gdriveDisconnect(): Promise<void>;
+  gdriveListFolder(folderId?: string): Promise<DriveFileItem[]>;
+  gdriveDownloadFile(fileId: string, destName: string): Promise<string>;
+  gdrivePushBook(bookId: string, folderId?: string): Promise<DriveFileItem>;
+  gdriveShareBook(
+    fileId: string,
+    role: DriveRole,
+    email?: string,
+  ): Promise<string>;
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
+  );
+}
+
+let cachedAdapter: PlatformAdapter | null = null;
+
+export function getPlatformAdapter(): PlatformAdapter {
+  if (!cachedAdapter) {
+    cachedAdapter = isTauriRuntime() ? new TauriAdapter() : new WebAdapter();
+  }
+  return cachedAdapter;
+}

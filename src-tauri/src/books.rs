@@ -1,0 +1,384 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::models::{
+    BookPayload, BookSummary, MixMode, PartConfig, ProjectMeta, ProjectPayload,
+    CURRENT_SCHEMA_VERSION,
+};
+
+const BOOKS_SUBDIR: &str = "books";
+const SCORES_SUBDIR: &str = "scores";
+
+/// Charge un projet `.choral` (archive ZIP contenant `meta.json` et `score.musicxml`)
+/// ou, à défaut, un fichier `.musicxml` / `.xml` brut.
+pub fn load_project(path: &Path) -> Result<ProjectPayload, String> {
+    if !path.exists() {
+        return Err(format!("Fichier introuvable : {}", path.display()));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "musicxml" || ext == "xml" {
+        let musicxml = fs::read_to_string(path)
+            .map_err(|err| format!("Impossible de lire le MusicXML : {err}"))?;
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Partition sans titre")
+            .to_string();
+
+        let meta = ProjectMeta {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            title,
+            bpm: 90.0,
+            transposition_semitones: 0,
+            parts: default_satb_parts(),
+        };
+
+        return Ok(ProjectPayload {
+            path: path.to_string_lossy().to_string(),
+            meta,
+            musicxml,
+        });
+    }
+
+    let file =
+        File::open(path).map_err(|err| format!("Impossible d'ouvrir {}: {err}", path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| format!("Archive .choral invalide ({}): {err}", path.display()))?;
+
+    let meta_json = read_zip_entry_to_string(&mut archive, "meta.json")?;
+    let meta: ProjectMeta = serde_json::from_str(&meta_json)
+        .map_err(|err| format!("meta.json invalide dans {}: {err}", path.display()))?;
+
+    let musicxml = read_zip_entry_to_string(&mut archive, "score.musicxml")?;
+
+    Ok(ProjectPayload {
+        path: path.to_string_lossy().to_string(),
+        meta,
+        musicxml,
+    })
+}
+
+/// Enregistre un projet au format `.choral` (archive ZIP).
+/// Si `musicxml` est `None`, conserve le `score.musicxml` existant de l'archive cible.
+/// Conserve également `source.pdf` s'il était présent.
+pub fn save_project(
+    path: &Path,
+    meta: &ProjectMeta,
+    musicxml: Option<&str>,
+) -> Result<(), String> {
+    let mut preserved_musicxml: Option<String> = None;
+    let mut preserved_pdf: Option<Vec<u8>> = None;
+
+    if path.exists() {
+        if let Ok(existing_file) = File::open(path) {
+            if let Ok(mut archive) = ZipArchive::new(existing_file) {
+                if musicxml.is_none() {
+                    preserved_musicxml = read_zip_entry_to_string(&mut archive, "score.musicxml").ok();
+                }
+                preserved_pdf = read_zip_entry_to_bytes(&mut archive, "source.pdf").ok();
+            }
+        }
+    }
+
+    let final_musicxml = musicxml
+        .map(str::to_string)
+        .or(preserved_musicxml)
+        .unwrap_or_default();
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Impossible de créer le dossier cible : {err}"))?;
+        }
+    }
+
+    let out_file = File::create(path)
+        .map_err(|err| format!("Impossible de créer {}: {err}", path.display()))?;
+    let mut writer = ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let meta_bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|err| format!("Sérialisation meta.json : {err}"))?;
+    writer
+        .start_file("meta.json", options)
+        .map_err(|err| format!("Écriture meta.json : {err}"))?;
+    writer
+        .write_all(&meta_bytes)
+        .map_err(|err| format!("Écriture meta.json : {err}"))?;
+
+    writer
+        .start_file("score.musicxml", options)
+        .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
+    writer
+        .write_all(final_musicxml.as_bytes())
+        .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
+
+    if let Some(pdf_bytes) = preserved_pdf {
+        writer
+            .start_file("source.pdf", options)
+            .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+        writer
+            .write_all(&pdf_bytes)
+            .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+    }
+
+    writer
+        .finish()
+        .map_err(|err| format!("Finalisation archive .choral : {err}"))?;
+
+    Ok(())
+}
+
+/// Liste tous les Books locaux (`books/*.json`) triés du plus récent au plus ancien.
+pub fn list_books(data_dir: &Path) -> Result<Vec<BookPayload>, String> {
+    let books_dir = ensure_subdir(data_dir, BOOKS_SUBDIR)?;
+    let mut books = Vec::new();
+
+    let entries = fs::read_dir(&books_dir)
+        .map_err(|err| format!("Impossible de lire le dossier books : {err}"))?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match fs::read_to_string(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|raw| serde_json::from_str::<BookPayload>(&raw).map_err(|e| e.to_string()))
+        {
+            Ok(book) => books.push(book),
+            Err(err) => log::warn!("Book ignoré ({}): {err}", path.display()),
+        }
+    }
+
+    books.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(books)
+}
+
+/// Sauvegarde un Book au format JSON dans `books/<book_id>.json`.
+pub fn save_book(data_dir: &Path, book: &BookPayload) -> Result<(), String> {
+    let safe_id = sanitize_id(&book.book_id)?;
+    let books_dir = ensure_subdir(data_dir, BOOKS_SUBDIR)?;
+    let target_path = books_dir.join(format!("{safe_id}.json"));
+
+    let payload = serde_json::to_string_pretty(book)
+        .map_err(|err| format!("Sérialisation book.json : {err}"))?;
+    fs::write(&target_path, payload)
+        .map_err(|err| format!("Écriture {}: {err}", target_path.display()))
+}
+
+/// Exporte un Book et ses fichiers `.choral` référencés dans une archive `.choralbook` (ZIP).
+pub fn export_choralbook(data_dir: &Path, book_id: &str, dest_path: &Path) -> Result<(), String> {
+    let safe_id = sanitize_id(book_id)?;
+    let book_path = ensure_subdir(data_dir, BOOKS_SUBDIR)?.join(format!("{safe_id}.json"));
+
+    let book_raw = fs::read_to_string(&book_path)
+        .map_err(|err| format!("Book '{book_id}' introuvable : {err}"))?;
+    let book: BookPayload =
+        serde_json::from_str(&book_raw).map_err(|err| format!("Book JSON invalide : {err}"))?;
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Impossible de créer le dossier de destination : {err}"))?;
+        }
+    }
+
+    let out_file = File::create(dest_path)
+        .map_err(|err| format!("Impossible de créer {}: {err}", dest_path.display()))?;
+    let mut writer = ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    writer
+        .start_file("book.json", options)
+        .map_err(|err| format!("Écriture book.json dans .choralbook : {err}"))?;
+    writer
+        .write_all(book_raw.as_bytes())
+        .map_err(|err| format!("Écriture book.json dans .choralbook : {err}"))?;
+
+    for item in &book.items {
+        let candidate = resolve_score_path(data_dir, &item.file_path);
+        if candidate.is_file() {
+            let file_name = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("score.choral");
+            let archive_entry_name = format!("{SCORES_SUBDIR}/{file_name}");
+            let bytes = fs::read(&candidate)
+                .map_err(|err| format!("Lecture {}: {err}", candidate.display()))?;
+
+            writer
+                .start_file(archive_entry_name, options)
+                .map_err(|err| format!("Ajout partition au .choralbook : {err}"))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|err| format!("Écriture partition dans .choralbook : {err}"))?;
+        } else {
+            log::warn!(
+                "Partition référencée introuvable lors de l'export : {}",
+                candidate.display()
+            );
+        }
+    }
+
+    writer
+        .finish()
+        .map_err(|err| format!("Finalisation .choralbook : {err}"))?;
+    Ok(())
+}
+
+/// Importe une archive `.choralbook`, extrait les `.choral` dans `scores/`
+/// et enregistre `book.json` dans `books/`.
+pub fn import_choralbook(data_dir: &Path, src_path: &Path) -> Result<BookSummary, String> {
+    let file = File::open(src_path)
+        .map_err(|err| format!("Impossible d'ouvrir {}: {err}", src_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| format!("Archive .choralbook invalide : {err}"))?;
+
+    let book_raw = read_zip_entry_to_string(&mut archive, "book.json")?;
+    let book: BookPayload = serde_json::from_str(&book_raw)
+        .map_err(|err| format!("book.json invalide dans .choralbook : {err}"))?;
+
+    let scores_dir = ensure_subdir(data_dir, SCORES_SUBDIR)?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| format!("Lecture entrée ZIP #{index} : {err}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+
+        let is_score_file = enclosed
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            == Some(SCORES_SUBDIR);
+
+        if is_score_file {
+            if let Some(file_name) = enclosed.file_name() {
+                let target = scores_dir.join(file_name);
+                let mut buffer = Vec::new();
+                entry
+                    .read_to_end(&mut buffer)
+                    .map_err(|err| format!("Extraction partition : {err}"))?;
+                fs::write(&target, buffer)
+                    .map_err(|err| format!("Écriture {}: {err}", target.display()))?;
+            }
+        }
+    }
+
+    save_book(data_dir, &book)?;
+
+    Ok(BookSummary {
+        book_id: book.book_id,
+        title: book.title,
+        item_count: book.items.len(),
+        updated_at: book.updated_at,
+    })
+}
+
+fn ensure_subdir(base: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = base.join(name);
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("Impossible de créer le dossier {}: {err}", dir.display()))?;
+    Ok(dir)
+}
+
+fn sanitize_id(id: &str) -> Result<String, String> {
+    let sanitized: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if sanitized.is_empty() {
+        return Err("Identifiant de Book invalide".to_string());
+    }
+    Ok(sanitized)
+}
+
+fn resolve_score_path(data_dir: &Path, file_path: &str) -> PathBuf {
+    let path = PathBuf::from(file_path);
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
+fn read_zip_entry_to_string(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+) -> Result<String, String> {
+    let mut entry = archive
+        .by_name(entry_name)
+        .map_err(|err| format!("Entrée '{entry_name}' manquante dans l'archive : {err}"))?;
+    let mut content = String::new();
+    entry
+        .read_to_string(&mut content)
+        .map_err(|err| format!("Lecture '{entry_name}' : {err}"))?;
+    Ok(content)
+}
+
+fn read_zip_entry_to_bytes(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut entry = archive
+        .by_name(entry_name)
+        .map_err(|err| format!("Entrée '{entry_name}' manquante : {err}"))?;
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Lecture '{entry_name}' : {err}"))?;
+    Ok(bytes)
+}
+
+fn default_satb_parts() -> Vec<PartConfig> {
+    vec![
+        PartConfig {
+            part_id: "P1".to_string(),
+            label: "Soprano".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        },
+        PartConfig {
+            part_id: "P2".to_string(),
+            label: "Alto".to_string(),
+            midi_channel: 1,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        },
+        PartConfig {
+            part_id: "P3".to_string(),
+            label: "Ténor".to_string(),
+            midi_channel: 2,
+            gm_program: 0,
+            octave_offset: -1,
+            mix_mode: MixMode::Normal,
+        },
+        PartConfig {
+            part_id: "P4".to_string(),
+            label: "Basse".to_string(),
+            midi_channel: 3,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        },
+    ]
+}

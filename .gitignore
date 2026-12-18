@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-web/
+src-tauri/target/
+src-tauri/gen/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# SoundFont large binaries (drop your .sf2 locally in src-tauri/resources/soundfont/)
+src-tauri/resources/soundfont/*.sf2
+src-tauri/resources/soundfont/*.sf3

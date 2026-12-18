@@ -1,0 +1,349 @@
+pub mod audio;
+pub mod books;
+pub mod gdrive;
+pub mod models;
+pub mod omr;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use tauri::{AppHandle, Manager, State};
+
+use crate::audio::AudioEngine;
+use crate::gdrive::GDriveClient;
+use crate::models::{
+    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, ProjectMeta, ProjectPayload,
+    ScoreSummary, StartingChordNote, TransportAction, TransportState,
+};
+
+pub struct AppState {
+    pub audio: AudioEngine,
+    pub transport: Mutex<TransportState>,
+    pub gdrive: GDriveClient,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            audio: AudioEngine::new(),
+            transport: Mutex::new(TransportState::default()),
+            gdrive: GDriveClient::new(),
+        }
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Impossible de résoudre app_data_dir : {err}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("Impossible de créer app_data_dir : {err}"))?;
+    Ok(dir)
+}
+
+fn find_first_soundfont(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("sf2"))
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Commandes IPC — Projets & OMR
+// ============================================================================
+
+#[tauri::command]
+async fn import_pdf(app: AppHandle, path: String) -> Result<ScoreSummary, String> {
+    let data_dir = app_data_dir(&app)?;
+    omr::import_pdf(Path::new(&path), &data_dir).await
+}
+
+#[tauri::command]
+fn load_project(state: State<'_, AppState>, path: String) -> Result<ProjectPayload, String> {
+    let payload = books::load_project(Path::new(&path))?;
+    state
+        .audio
+        .sync_project_parts(payload.meta.parts.clone(), payload.meta.transposition_semitones)?;
+    if let Ok(mut transport) = state.transport.lock() {
+        transport.bpm = payload.meta.bpm.clamp(30.0, 220.0);
+    }
+    Ok(payload)
+}
+
+#[tauri::command]
+fn save_project(
+    state: State<'_, AppState>,
+    path: String,
+    meta: ProjectMeta,
+    musicxml: Option<String>,
+) -> Result<(), String> {
+    books::save_project(Path::new(&path), &meta, musicxml.as_deref())?;
+    state
+        .audio
+        .sync_project_parts(meta.parts.clone(), meta.transposition_semitones)?;
+    Ok(())
+}
+
+// ============================================================================
+// Commandes IPC — Audio temps réel & Mixage
+// ============================================================================
+
+#[tauri::command]
+fn play_single_note(
+    state: State<'_, AppState>,
+    part_id: String,
+    midi_pitch: u8,
+    duration_ms: Option<u32>,
+) -> Result<(), String> {
+    state
+        .audio
+        .play_single_note(&part_id, midi_pitch, duration_ms)
+}
+
+#[tauri::command]
+fn play_starting_chord(
+    state: State<'_, AppState>,
+    notes: Vec<StartingChordNote>,
+    duration_ms: Option<u32>,
+) -> Result<(), String> {
+    state.audio.play_starting_chord(&notes, duration_ms)
+}
+
+#[tauri::command]
+fn stop_note(state: State<'_, AppState>, part_id: String, midi_pitch: u8) -> Result<(), String> {
+    state.audio.stop_note(&part_id, midi_pitch)
+}
+
+#[tauri::command]
+fn stop_all_notes(state: State<'_, AppState>, immediate: Option<bool>) -> Result<(), String> {
+    state.audio.stop_all_notes(immediate.unwrap_or(false))
+}
+
+#[tauri::command]
+fn transport_control(
+    state: State<'_, AppState>,
+    action: TransportAction,
+) -> Result<TransportState, String> {
+    let mut transport = state
+        .transport
+        .lock()
+        .map_err(|_| "Verrou transport corrompu".to_string())?;
+
+    match action {
+        TransportAction::Play => {
+            transport.is_playing = true;
+        }
+        TransportAction::Pause => {
+            transport.is_playing = false;
+            state.audio.stop_all_notes(false)?;
+        }
+        TransportAction::Stop => {
+            transport.is_playing = false;
+            transport.current_beat = 0.0;
+            state.audio.stop_all_notes(false)?;
+        }
+        TransportAction::SeekBeat { beat } => {
+            transport.current_beat = beat.max(0.0);
+        }
+        TransportAction::SetLoop {
+            start_beat,
+            end_beat,
+        } => {
+            transport.loop_start_beat = start_beat;
+            transport.loop_end_beat = end_beat;
+        }
+    }
+
+    Ok(transport.clone())
+}
+
+#[tauri::command]
+fn set_mix(
+    state: State<'_, AppState>,
+    part_id: String,
+    mode: MixMode,
+    octave_offset: i8,
+    gm_program: Option<u8>,
+) -> Result<(), String> {
+    state
+        .audio
+        .set_mix(&part_id, mode, octave_offset, gm_program)
+}
+
+#[tauri::command]
+fn set_bpm(state: State<'_, AppState>, bpm: f32) -> Result<f32, String> {
+    let clamped = bpm.clamp(30.0, 220.0);
+    let mut transport = state
+        .transport
+        .lock()
+        .map_err(|_| "Verrou transport corrompu".to_string())?;
+    transport.bpm = clamped;
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn set_transposition(state: State<'_, AppState>, semitones: i8) -> Result<(), String> {
+    state.audio.set_transposition(semitones.clamp(-12, 12))
+}
+
+// ============================================================================
+// Commandes IPC — Books & .choralbook
+// ============================================================================
+
+#[tauri::command]
+fn list_books(app: AppHandle) -> Result<Vec<BookPayload>, String> {
+    let data_dir = app_data_dir(&app)?;
+    books::list_books(&data_dir)
+}
+
+#[tauri::command]
+fn save_book(app: AppHandle, book: BookPayload) -> Result<(), String> {
+    let data_dir = app_data_dir(&app)?;
+    books::save_book(&data_dir, &book)
+}
+
+#[tauri::command]
+fn export_choralbook(app: AppHandle, book_id: String, dest_path: String) -> Result<(), String> {
+    let data_dir = app_data_dir(&app)?;
+    books::export_choralbook(&data_dir, &book_id, Path::new(&dest_path))
+}
+
+#[tauri::command]
+fn import_choralbook(app: AppHandle, src_path: String) -> Result<BookSummary, String> {
+    let data_dir = app_data_dir(&app)?;
+    books::import_choralbook(&data_dir, Path::new(&src_path))
+}
+
+// ============================================================================
+// Commandes IPC — Google Drive (optionnel)
+// ============================================================================
+
+#[tauri::command]
+async fn gdrive_connect(state: State<'_, AppState>) -> Result<(), String> {
+    state.gdrive.connect().await
+}
+
+#[tauri::command]
+async fn gdrive_disconnect(state: State<'_, AppState>) -> Result<(), String> {
+    state.gdrive.disconnect().await
+}
+
+#[tauri::command]
+async fn gdrive_list_folder(
+    state: State<'_, AppState>,
+    folder_id: Option<String>,
+) -> Result<Vec<DriveFileItem>, String> {
+    state.gdrive.list_folder(folder_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn gdrive_download_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_id: String,
+    dest_name: String,
+) -> Result<String, String> {
+    let data_dir = app_data_dir(&app)?;
+    state
+        .gdrive
+        .download_file(&file_id, &dest_name, &data_dir)
+        .await
+}
+
+#[tauri::command]
+async fn gdrive_push_book(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    folder_id: Option<String>,
+) -> Result<DriveFileItem, String> {
+    let data_dir = app_data_dir(&app)?;
+    state
+        .gdrive
+        .push_book(&book_id, folder_id.as_deref(), &data_dir)
+        .await
+}
+
+#[tauri::command]
+async fn gdrive_share_book(
+    state: State<'_, AppState>,
+    file_id: String,
+    role: DriveRole,
+    email: Option<String>,
+) -> Result<String, String> {
+    state
+        .gdrive
+        .share_book(&file_id, role, email.as_deref())
+        .await
+}
+
+// ============================================================================
+// Point d'entrée commun Desktop (macOS / Windows) + Mobile (Android)
+// ============================================================================
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .manage(AppState::new())
+        .setup(|app| {
+            // Recherche automatique d'un SoundFont .sf2 embarqué dans les ressources.
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                let candidates = [
+                    resource_dir.join("resources").join("soundfont"),
+                    resource_dir.join("soundfont"),
+                ];
+                for dir in candidates {
+                    if let Some(sf2_path) = find_first_soundfont(&dir) {
+                        let state = app.state::<AppState>();
+                        let _ = state.audio.load_soundfont(sf2_path);
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            import_pdf,
+            load_project,
+            save_project,
+            play_single_note,
+            play_starting_chord,
+            stop_note,
+            stop_all_notes,
+            transport_control,
+            set_mix,
+            set_bpm,
+            set_transposition,
+            list_books,
+            save_book,
+            export_choralbook,
+            import_choralbook,
+            gdrive_connect,
+            gdrive_disconnect,
+            gdrive_list_folder,
+            gdrive_download_file,
+            gdrive_push_book,
+            gdrive_share_book,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Erreur au démarrage de ChoralReader");
+}
