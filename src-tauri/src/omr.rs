@@ -58,6 +58,7 @@ pub struct RasterizedPage {
     pub dpi: u32,
     pub gray: Vec<u8>,
     pub staves: Vec<DetectedStaff>,
+    pub systems: Vec<Vec<usize>>,
     pub systems_detected: usize,
     pub preview_data_url: String,
 }
@@ -157,52 +158,59 @@ impl OmrBackend for LocalOnnxOmrBackend {
         let mut processed_staves = 0usize;
 
         for page in pages {
-            for staff_idx in 0..page.staves.len() {
-                processed_staves += 1;
-                let pct = 45 + ((processed_staves * 48) / total_staves.max(1)) as u8;
-                on_progress(OmrProgressEvent {
-                    stage: "recognizing".to_string(),
-                    page: page.page_number,
-                    total_pages: page_count,
-                    percent: pct.min(93),
-                    message: format!(
-                        "Page {}/{} — Lecture ONNX portée {}/{}…",
-                        page.page_number, page_count, processed_staves, total_staves
-                    ),
-                });
+            let page_systems: Vec<Vec<usize>> = if page.systems.is_empty() {
+                (0..page.staves.len()).map(|i| vec![i]).collect()
+            } else {
+                page.systems.clone()
+            };
 
-                let (x_min, y_min, x_max, y_max) = compute_staff_crop_bounds(
-                    &page.gray,
-                    page.width,
-                    page.height,
-                    &page.staves,
-                    staff_idx,
-                );
-
-                let tensor = prepare_staff_tensor(
-                    &page.gray,
-                    page.width,
-                    page.height,
-                    x_min,
-                    y_min,
-                    x_max,
-                    y_max,
-                );
-
-                let mut decoded = session.predict_staff(tensor)?;
-                let voice_idx = staff_idx % voice_count;
-                if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
-                    // Garantit une coupure de mesure propre entre deux systèmes successifs.
-                    part_symbols[voice_idx].push(DecodedSymbol {
-                        rhythm: "barline".to_string(),
-                        pitch: ".".to_string(),
-                        lift: ".".to_string(),
-                        position: ".".to_string(),
-                        articulation: ".".to_string(),
-                        slur: ".".to_string(),
+            for system in &page_systems {
+                for (slot_in_system, &staff_idx) in system.iter().enumerate() {
+                    processed_staves += 1;
+                    let pct = 45 + ((processed_staves * 48) / total_staves.max(1)) as u8;
+                    on_progress(OmrProgressEvent {
+                        stage: "recognizing".to_string(),
+                        page: page.page_number,
+                        total_pages: page_count,
+                        percent: pct.min(93),
+                        message: format!(
+                            "Page {}/{} — Lecture ONNX portée {}/{}…",
+                            page.page_number, page_count, processed_staves, total_staves
+                        ),
                     });
+
+                    let (x_min, y_min, x_max, y_max) = compute_staff_crop_bounds(
+                        &page.gray,
+                        page.width,
+                        page.height,
+                        &page.staves,
+                        staff_idx,
+                    );
+
+                    let tensor = prepare_staff_tensor(
+                        &page.gray,
+                        page.width,
+                        page.height,
+                        x_min,
+                        y_min,
+                        x_max,
+                        y_max,
+                    );
+
+                    let mut decoded = session.predict_staff(tensor)?;
+                    let voice_idx = slot_in_system.min(voice_count - 1);
+                    if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
+                        part_symbols[voice_idx].push(DecodedSymbol {
+                            rhythm: "barline".to_string(),
+                            pitch: ".".to_string(),
+                            lift: ".".to_string(),
+                            position: ".".to_string(),
+                            articulation: ".".to_string(),
+                            slur: ".".to_string(),
+                        });
+                    }
+                    part_symbols[voice_idx].append(&mut decoded);
                 }
-                part_symbols[voice_idx].append(&mut decoded);
             }
         }
 
@@ -490,7 +498,8 @@ where
 
         let threshold = compute_otsu_threshold(&gray);
         let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
-        let systems_detected = group_staves_into_systems(&staves);
+        let systems = group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
+        let systems_detected = systems.len();
         let preview_data_url = render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
 
         results.push(RasterizedPage {
@@ -500,6 +509,7 @@ where
             dpi: effective_dpi,
             gray,
             staves,
+            systems,
             systems_detected,
             preview_data_url,
         });
@@ -618,7 +628,7 @@ fn detect_five_line_staves(
             let y_top = slice[0];
             let y_bottom = slice[4];
             let (x_min, x_max) =
-                estimate_staff_horizontal_bounds(gray, width, height, y_top, y_bottom, threshold);
+                estimate_staff_horizontal_bounds(gray, width, height, slice, threshold);
             staves.push(DetectedStaff {
                 x_min,
                 x_max,
@@ -635,49 +645,115 @@ fn detect_five_line_staves(
     staves
 }
 
+/// Détecte précisément le début et la fin horizontaux des 5 lignes de portée
+/// (en exigeant qu'au moins 4 des 5 lignes soient encrées sur un segment continu),
+/// afin d'exclure les noms de pupitres (« Soprano », « Violin »…) et les accolades à gauche.
 fn estimate_staff_horizontal_bounds(
     gray: &[u8],
     width: usize,
     height: usize,
-    y_top: u32,
-    y_bottom: u32,
+    line_ys: &[u32],
     threshold: u8,
 ) -> (u32, u32) {
-    let y0 = (y_top as usize).min(height.saturating_sub(1));
-    let y1 = (y_bottom as usize).min(height.saturating_sub(1));
+    let mut has_staff_lines = vec![false; width];
+    for x in 0..width {
+        let mut lines_hit = 0usize;
+        for &ly in line_ys {
+            let y_center = ly as usize;
+            let y_lo = y_center.saturating_sub(2);
+            let y_hi = (y_center + 2).min(height.saturating_sub(1));
+            let mut dark_near_line = false;
+            for y in y_lo..=y_hi {
+                if gray[y * width + x] < threshold {
+                    dark_near_line = true;
+                    break;
+                }
+            }
+            if dark_near_line {
+                lines_hit += 1;
+            }
+        }
+        has_staff_lines[x] = lines_hit >= 4;
+    }
+
+    // Exige une fenêtre glissante continue (au moins 16 px consécutifs sur 20) pour ignorer
+    // les lettres isolées et les accolades verticales à gauche de la portée.
+    let win = 20usize.min(width);
     let mut x_min: Option<usize> = None;
     let mut x_max: usize = width.saturating_sub(1);
 
-    for x in 0..width {
-        let mut dark = 0usize;
-        for y in y0..=y1 {
-            if gray[y * width + x] < threshold {
-                dark += 1;
-            }
+    let mut count = has_staff_lines[..win].iter().filter(|&&b| b).count();
+    if count >= (win * 3) / 4 {
+        x_min = Some(0);
+    }
+    for x in 1..=width.saturating_sub(win) {
+        if has_staff_lines[x - 1] {
+            count -= 1;
         }
-        if dark >= 3 {
+        if has_staff_lines[x + win - 1] {
+            count += 1;
+        }
+        if count >= (win * 3) / 4 {
             if x_min.is_none() {
                 x_min = Some(x);
             }
-            x_max = x;
+            x_max = x + win;
         }
     }
 
-    (
-        x_min.unwrap_or(0) as u32,
-        (x_max + 1).min(width) as u32,
-    )
+    let start = x_min.unwrap_or(0) as u32;
+    let end = x_max.max(start as usize + 1).min(width) as u32;
+    (start, end)
 }
 
-fn group_staves_into_systems(staves: &[DetectedStaff]) -> usize {
+/// Regroupe les portées d'une page en systèmes choraux/d'ensemble :
+/// 1. Détecte d'abord la barre verticale gauche qui relie physiquement les portées d'un même système.
+/// 2. En l'absence de barre verticale continue (ex. partition sans barre de système), bascule sur
+///    la séparation par écarts verticaux.
+fn group_staves_into_systems(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    staves: &[DetectedStaff],
+    threshold: u8,
+) -> Vec<Vec<usize>> {
     if staves.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    if staves.len() <= 2 {
-        return 1;
+    if staves.len() == 1 {
+        return vec![vec![0]];
     }
 
-    let mut gaps: Vec<u32> = staves
+    // Teste si chaque paire de portées consécutives est reliée par une barre verticale gauche.
+    let mut barline_connected = Vec::with_capacity(staves.len() - 1);
+    let mut any_barline = false;
+
+    for pair in staves.windows(2) {
+        let upper = &pair[0];
+        let lower = &pair[1];
+        let connected = has_left_connecting_barline(gray, width, height, upper, lower, threshold);
+        if connected {
+            any_barline = true;
+        }
+        barline_connected.push(connected);
+    }
+
+    if any_barline {
+        let mut systems: Vec<Vec<usize>> = vec![vec![0]];
+        for (idx, &connected) in barline_connected.iter().enumerate() {
+            if connected {
+                if let Some(last) = systems.last_mut() {
+                    last.push(idx + 1);
+                }
+            } else {
+                systems.push(vec![idx + 1]);
+            }
+        }
+        return systems;
+    }
+
+    // Fallback par écarts verticaux si aucune barre verticale gauche n'a été détectée.
+    let gaps: Vec<u32> = staves
         .windows(2)
         .map(|pair| pair[1].y_top.saturating_sub(pair[0].y_bottom))
         .collect();
@@ -687,36 +763,75 @@ fn group_staves_into_systems(staves: &[DetectedStaff]) -> usize {
     let min_gap = sorted_gaps[0].max(1);
     let max_gap = *sorted_gaps.last().unwrap_or(&min_gap);
 
-    if (max_gap as f32) < (min_gap as f32) * 1.45 {
-        return 1;
+    if (max_gap as f32) < (min_gap as f32) * 1.35 {
+        return vec![(0..staves.len()).collect()];
     }
 
     let split_threshold = (min_gap + max_gap) / 2;
-    let mut systems = 1usize;
-    for gap in gaps.drain(..) {
+    let mut systems: Vec<Vec<usize>> = vec![vec![0]];
+    for (idx, &gap) in gaps.iter().enumerate() {
         if gap > split_threshold {
-            systems += 1;
+            systems.push(vec![idx + 1]);
+        } else if let Some(last) = systems.last_mut() {
+            last.push(idx + 1);
         }
     }
     systems
 }
 
+/// Vérifie la présence d'une barre verticale continue à l'extrémité gauche (`x_min`)
+/// entre le bas d'une portée et le haut de la suivante.
+fn has_left_connecting_barline(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    upper: &DetectedStaff,
+    lower: &DetectedStaff,
+    threshold: u8,
+) -> bool {
+    let y_start = (upper.y_bottom as usize).min(height.saturating_sub(1));
+    let y_end = (lower.y_top as usize).min(height.saturating_sub(1));
+    if y_end <= y_start + 4 {
+        return true;
+    }
+
+    let x_center = upper.x_min.min(lower.x_min) as usize;
+    let x_lo = x_center.saturating_sub(18);
+    let x_hi = (x_center + 18).min(width.saturating_sub(1));
+    let span_y = y_end - y_start;
+
+    for x in x_lo..=x_hi {
+        let mut dark_rows = 0usize;
+        for y in y_start..y_end {
+            // Tolérance de ±1 px en x pour une très légère inclinaison du scan.
+            let p0 = gray[y * width + x];
+            let p_left = if x > 0 { gray[y * width + x - 1] } else { 255 };
+            let p_right = if x + 1 < width { gray[y * width + x + 1] } else { 255 };
+            if p0.min(p_left).min(p_right) < threshold {
+                dark_rows += 1;
+            }
+        }
+        if (dark_rows as f32) / (span_y as f32) >= 0.80 {
+            return true;
+        }
+    }
+    false
+}
+
 fn estimate_voice_count(pages: &[RasterizedPage]) -> usize {
-    let mut estimates: Vec<usize> = Vec::new();
+    let mut system_sizes: Vec<usize> = Vec::new();
     for page in pages {
-        if !page.staves.is_empty() && page.systems_detected > 0 {
-            let voices =
-                ((page.staves.len() as f32) / (page.systems_detected as f32)).round() as usize;
-            if (1..=12).contains(&voices) {
-                estimates.push(voices);
+        for sys in &page.systems {
+            if (1..=12).contains(&sys.len()) {
+                system_sizes.push(sys.len());
             }
         }
     }
-    if estimates.is_empty() {
+    if system_sizes.is_empty() {
         return 4;
     }
-    estimates.sort_unstable();
-    estimates[estimates.len() / 2]
+    // Prend le nombre maximal de portées dans un système complet (les systèmes partiels cachent des voix au repos).
+    *system_sizes.iter().max().unwrap_or(&4)
 }
 
 fn build_choral_parts(voice_count: usize) -> Vec<PartConfig> {
@@ -826,10 +941,10 @@ pub fn compute_staff_crop_bounds(
 ) -> (u32, u32, u32, u32) {
     let staff = &staves[staff_idx];
     let unit = staff.unit_size();
-    let max_vertical_margin = 3.2 * unit;
+    let max_vertical_margin = 4.0 * unit;
 
-    let x_min = ((staff.x_min as f32) - 2.0 * unit).max(0.0) as u32;
-    let x_max = ((staff.x_max as f32) + 2.0 * unit).min(page_width as f32) as u32;
+    let x_min = ((staff.x_min as f32) - 1.2 * unit).max(0.0) as u32;
+    let x_max = ((staff.x_max as f32) + 1.5 * unit).min(page_width as f32) as u32;
 
     let above_seam = if staff_idx > 0 {
         find_inter_staff_seam_y(

@@ -560,36 +560,38 @@ impl HomrOnnxSession {
                 .run(SessionInputs::from(inputs))
                 .map_err(|err| format!("Inférence décodeur ONNX (step {step}) : {err}"))?;
 
-            let next_rhythm = argmax_last_step(&outputs["out_rhythms"])?;
-            let next_pitch = argmax_last_step(&outputs["out_pitchs"])?;
-            let next_lift = argmax_last_step(&outputs["out_lifts"])?;
-            let next_pos = argmax_last_step(&outputs["out_positions"])?;
-            let next_art = argmax_last_step(&outputs["out_articulations"])?;
-            let next_slur = argmax_last_step(&outputs["out_slurs"])?;
+            let next_rhythm = argmax_last_step(&outputs["out_rhythms"], 0)?;
+            let rhythm_str = HomrVocabulary::lookup(&self.vocab.rhythm, next_rhythm);
+            // Une note (`note_*`) a toujours une hauteur musicale réelle (indices >= 2, jamais `.` ni `_`).
+            let pitch_start_idx = if rhythm_str.starts_with("note_") { 2 } else { 0 };
+            let next_pitch = argmax_last_step(&outputs["out_pitchs"], pitch_start_idx)?;
+            let next_lift = argmax_last_step(&outputs["out_lifts"], 0)?;
+            let next_pos = argmax_last_step(&outputs["out_positions"], 0)?;
+            let next_art = argmax_last_step(&outputs["out_articulations"], 0)?;
+            let next_slur = argmax_last_step(&outputs["out_slurs"], 0)?;
 
             if next_rhythm as i64 == EOS_TOKEN {
                 break;
             }
 
+            let mut next_caches = Vec::with_capacity(NUM_KV_CACHES);
             for out_name in &kv_out_names {
                 let next_cache = outputs
                     .remove(out_name.as_str())
                     .ok_or_else(|| format!("Sortie KV-cache '{out_name}' manquante"))?;
-                kv_caches.push(next_cache);
+                next_caches.push(next_cache);
             }
+            kv_caches = next_caches;
 
             let position = HomrVocabulary::lookup(&self.vocab.position, next_pos);
-            // Sur une portée chorale simple (système ouvert), on ignore les tokens marqués "lower*".
-            if !position.starts_with("lower") {
-                symbols.push(DecodedSymbol {
-                    rhythm: HomrVocabulary::lookup(&self.vocab.rhythm, next_rhythm),
-                    pitch: HomrVocabulary::lookup(&self.vocab.pitch, next_pitch),
-                    lift: HomrVocabulary::lookup(&self.vocab.lift, next_lift),
-                    position,
-                    articulation: HomrVocabulary::lookup(&self.vocab.articulation, next_art),
-                    slur: HomrVocabulary::lookup(&self.vocab.slur, next_slur),
-                });
-            }
+            symbols.push(DecodedSymbol {
+                rhythm: rhythm_str,
+                pitch: HomrVocabulary::lookup(&self.vocab.pitch, next_pitch),
+                lift: HomrVocabulary::lookup(&self.vocab.lift, next_lift),
+                position,
+                articulation: HomrVocabulary::lookup(&self.vocab.articulation, next_art),
+                slur: HomrVocabulary::lookup(&self.vocab.slur, next_slur),
+            });
 
             cur_rhythm = next_rhythm as i64;
             cur_pitch = next_pitch as i64;
@@ -602,23 +604,24 @@ impl HomrOnnxSession {
     }
 }
 
-fn argmax_last_step(value: &DynValue) -> Result<usize, String> {
+fn argmax_last_step(value: &DynValue, start_idx: usize) -> Result<usize, String> {
     let (shape, data) = value
         .try_extract_tensor::<f32>()
         .map_err(|err| format!("Extraction logits ONNX : {err}"))?;
 
     if data.is_empty() || shape.is_empty() {
-        return Ok(0);
+        return Ok(start_idx);
     }
     let vocab_size = *shape.last().unwrap_or(&1) as usize;
     if vocab_size == 0 || data.len() < vocab_size {
-        return Ok(0);
+        return Ok(start_idx);
     }
 
     let last_slice = &data[data.len() - vocab_size..];
-    let mut best_idx = 0usize;
+    let first = start_idx.min(vocab_size.saturating_sub(1));
+    let mut best_idx = first;
     let mut best_val = f32::NEG_INFINITY;
-    for (idx, &val) in last_slice.iter().enumerate() {
+    for (idx, &val) in last_slice.iter().enumerate().skip(first) {
         if val > best_val {
             best_val = val;
             best_idx = idx;

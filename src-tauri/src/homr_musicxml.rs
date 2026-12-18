@@ -38,6 +38,11 @@ enum MeasureEvent {
         is_grace: bool,
         tuplet: Option<(u32, u32)>,
         accidental_display: Option<&'static str>,
+        beam: Option<&'static str>,
+        slur_start: bool,
+        slur_stop: bool,
+        tie_start: bool,
+        tie_stop: bool,
     },
     Rest {
         duration_ticks: u32,
@@ -319,42 +324,45 @@ fn parse_voice_symbols(
                 (written_octave + current_clef.octave_change + current_octave_shift).clamp(0, 8);
             let dur = parse_kern_duration(kern, current_time_sig);
 
-            let (alter, accidental_display) = match sym.lift.as_str() {
-                "#" => {
-                    measure_accidentals.insert((step, sounding_octave), 1);
-                    (1, Some("sharp"))
-                }
-                "##" => {
-                    measure_accidentals.insert((step, sounding_octave), 2);
-                    (2, Some("double-sharp"))
-                }
-                "b" => {
-                    measure_accidentals.insert((step, sounding_octave), -1);
-                    (-1, Some("flat"))
-                }
-                "bb" => {
-                    measure_accidentals.insert((step, sounding_octave), -2);
-                    (-2, Some("flat-flat"))
-                }
-                "N" => {
-                    measure_accidentals.insert((step, sounding_octave), 0);
-                    (0, Some("natural"))
-                }
-                _ => {
-                    let inherited = measure_accidentals
-                        .get(&(step, sounding_octave))
-                        .copied()
-                        .unwrap_or_else(|| key_signature_alter(current_key_fifths, step));
-                    (inherited, None)
-                }
+            // Dans `homr`, `lift` encode l'altération réelle sonnante (`#` = +1, `b` = -1, `_`/`N` = 0).
+            // On n'affiche `<accidental>` que lorsque cette altération diffère de l'état courant
+            // de l'armure ou d'une altération précédente dans la même mesure.
+            let expected_alter = measure_accidentals
+                .get(&(step, sounding_octave))
+                .copied()
+                .unwrap_or_else(|| key_signature_alter(current_key_fifths, step));
+
+            let actual_alter = match sym.lift.as_str() {
+                "#" => 1,
+                "##" => 2,
+                "b" => -1,
+                "bb" => -2,
+                "N" => 0,
+                _ => 0,
             };
+
+            let accidental_display = if actual_alter != expected_alter {
+                measure_accidentals.insert((step, sounding_octave), actual_alter);
+                match actual_alter {
+                    2 => Some("double-sharp"),
+                    1 => Some("sharp"),
+                    0 => Some("natural"),
+                    -1 => Some("flat"),
+                    -2 => Some("flat-flat"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let (slur_start, slur_stop, beam) = parse_slur_and_beam(&sym.slur);
 
             let is_chord = pending_chord && !current.events.is_empty();
             pending_chord = false;
 
             current.events.push(MeasureEvent::Note {
                 step,
-                alter,
+                alter: actual_alter,
                 octave: sounding_octave,
                 duration_ticks: dur.ticks,
                 note_type: dur.note_type,
@@ -363,6 +371,11 @@ fn parse_voice_symbols(
                 is_grace: dur.is_grace,
                 tuplet: dur.tuplet,
                 accidental_display,
+                beam,
+                slur_start,
+                slur_stop,
+                tie_start: false,
+                tie_stop: false,
             });
             note_count += 1;
             continue;
@@ -417,7 +430,94 @@ fn parse_voice_symbols(
         measures.push(current);
     }
 
+    convert_same_pitch_slurs_to_ties(&mut measures);
     (measures, note_count)
+}
+
+/// Décode le token combiné `slur` de `homr` (ex. `beamStart_slurStart`, `slurStart_slurStop`).
+fn parse_slur_and_beam(token: &str) -> (bool, bool, Option<&'static str>) {
+    if token.is_empty() || token == "." || token == "_" {
+        return (false, false, None);
+    }
+    let slur_start = token.contains("slurStart");
+    let slur_stop = token.contains("slurStop");
+    let beam = if token.contains("beamStart") {
+        Some("begin")
+    } else if token.contains("beamContinue") {
+        Some("continue")
+    } else if token.contains("beamStop") {
+        Some("end")
+    } else {
+        None
+    };
+    (slur_start, slur_stop, beam)
+}
+
+/// Passe inspirée de `homr/music_xml/passes.py::convert_ties` :
+/// `homr` prédit liaisons de phrasé et liaisons de prolongation avec les mêmes tokens
+/// `slurStart`/`slurStop`. Quand deux notes consécutives (y compris par-dessus une barre
+/// de mesure) ont la même hauteur (`step`, `alter`, `octave`), la liaison devient un `<tie>`.
+fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
+    let mut prev_note_loc: Option<(usize, usize, char, i8, i8)> = None;
+
+    for m_idx in 0..measures.len() {
+        let ev_len = measures[m_idx].events.len();
+        for e_idx in 0..ev_len {
+            let cur_info = match &measures[m_idx].events[e_idx] {
+                MeasureEvent::Note {
+                    step,
+                    alter,
+                    octave,
+                    slur_stop,
+                    slur_start,
+                    is_chord,
+                    ..
+                } => Some((*step, *alter, *octave, *slur_stop, *slur_start, *is_chord)),
+                MeasureEvent::Rest { .. } => {
+                    prev_note_loc = None;
+                    None
+                }
+            };
+
+            let Some((step, alter, octave, cur_slur_stop, cur_slur_start, is_chord)) = cur_info
+            else {
+                continue;
+            };
+
+            if !is_chord {
+                if let Some((pm, pe, p_step, p_alter, p_oct)) = prev_note_loc {
+                    if cur_slur_stop && p_step == step && p_alter == alter && p_oct == octave {
+                        if let MeasureEvent::Note {
+                            slur_start: prev_ss,
+                            tie_start: prev_ts,
+                            ..
+                        } = &mut measures[pm].events[pe]
+                        {
+                            if *prev_ss {
+                                *prev_ss = false;
+                                *prev_ts = true;
+                                if let MeasureEvent::Note {
+                                    slur_stop: cur_st,
+                                    tie_stop: cur_ts,
+                                    ..
+                                } = &mut measures[m_idx].events[e_idx]
+                                {
+                                    *cur_st = false;
+                                    *cur_ts = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                prev_note_loc = if cur_slur_start {
+                    Some((m_idx, e_idx, step, alter, octave))
+                } else {
+                    None
+                };
+            }
+        }
+    }
 }
 
 fn infer_beats_from_measure(measure: &ParsedMeasure, beat_type: u8) -> Option<u8> {
@@ -627,6 +727,11 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
             is_grace,
             tuplet,
             accidental_display,
+            beam,
+            slur_start,
+            slur_stop,
+            tie_start,
+            tie_stop,
         } => {
             xml.push_str("      <note>");
             if *is_grace {
@@ -645,6 +750,12 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
             if !*is_grace {
                 xml.push_str(&format!("<duration>{duration_ticks}</duration>"));
             }
+            if *tie_stop {
+                xml.push_str("<tie type=\"stop\"/>");
+            }
+            if *tie_start {
+                xml.push_str("<tie type=\"start\"/>");
+            }
             xml.push_str(&format!("<type>{note_type}</type>"));
             for _ in 0..*dots {
                 xml.push_str("<dot/>");
@@ -657,6 +768,25 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
                     "<time-modification><actual-notes>{actual}</actual-notes>\
                      <normal-notes>{normal}</normal-notes></time-modification>"
                 ));
+            }
+            if let Some(beam_state) = beam {
+                xml.push_str(&format!("<beam number=\"1\">{beam_state}</beam>"));
+            }
+            if *tie_stop || *tie_start || *slur_stop || *slur_start {
+                xml.push_str("<notations>");
+                if *tie_stop {
+                    xml.push_str("<tied type=\"stop\"/>");
+                }
+                if *tie_start {
+                    xml.push_str("<tied type=\"start\"/>");
+                }
+                if *slur_stop {
+                    xml.push_str("<slur type=\"stop\" number=\"1\"/>");
+                }
+                if *slur_start {
+                    xml.push_str("<slur type=\"start\" number=\"1\"/>");
+                }
+                xml.push_str("</notations>");
             }
             xml.push_str("</note>\n");
         }
@@ -730,9 +860,9 @@ mod tests {
             sym("clef_G2_8vb", ".", "."),
             sym("keySignature_1", ".", "."),
             sym("timeSignature/4", ".", "."),
-            sym("note_4", "F5", "_"), // F#4 sounding (key sig + 8vb)
-            sym("note_4", "G5", "_"), // G4 sounding
-            sym("note_2", "F5", "N"), // F natural 4 sounding
+            sym("note_4", "F5", "#"), // F#4 sonnant (conforme à l'armure 1#, pas d'accidental redondant)
+            sym("note_4", "G5", "_"), // G4 sonnant
+            sym("note_2", "F5", "N"), // F bécarre 4 (affiche <accidental>natural</accidental>)
             sym("barline", ".", "."),
         ];
 
@@ -741,8 +871,44 @@ mod tests {
         assert!(xml.contains("<fifths>1</fifths>"));
         assert!(xml.contains("<clef-octave-change>-1</clef-octave-change>"));
         assert!(xml.contains("<step>F</step><alter>1</alter><octave>4</octave>"));
+        assert!(!xml.contains("<accidental>sharp</accidental>"));
         assert!(xml.contains("<step>G</step><octave>4</octave>"));
         assert!(xml.contains("<step>F</step><octave>4</octave>"));
         assert!(xml.contains("<accidental>natural</accidental>"));
+    }
+
+    #[test]
+    fn converts_same_pitch_slur_to_tie_and_keeps_phrase_slur() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Soprano".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        let mut n1 = sym("note_2", "C5", "_");
+        n1.slur = "slurStart".to_string();
+        let mut n2 = sym("note_2", "C5", "_");
+        n2.slur = "slurStop".to_string();
+        let mut n3 = sym("note_4", "D5", "_");
+        n3.slur = "slurStart".to_string();
+        let mut n4 = sym("note_4", "E5", "_");
+        n4.slur = "slurStop".to_string();
+
+        let (xml, count) = build_musicxml_from_homr_parts(
+            "Liaisons",
+            &parts,
+            &[vec![sym("clef_G2", ".", "."), n1, sym("barline", ".", "."), n2, n3, n4]],
+            90,
+        );
+        assert_eq!(count, 4);
+        assert!(xml.contains("<tie type=\"start\"/>"));
+        assert!(xml.contains("<tie type=\"stop\"/>"));
+        assert!(xml.contains("<tied type=\"start\"/>"));
+        assert!(xml.contains("<tied type=\"stop\"/>"));
+        assert!(xml.contains("<slur type=\"start\" number=\"1\"/>"));
+        assert!(xml.contains("<slur type=\"stop\" number=\"1\"/>"));
     }
 }
