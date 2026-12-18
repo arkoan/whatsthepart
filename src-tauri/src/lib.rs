@@ -16,7 +16,7 @@ use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
     BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrImportResult, OmrStatus,
-    ProjectMeta, ProjectPayload, StartingChordNote, TransportAction, TransportState,
+    PartConfig, ProjectMeta, ProjectPayload, StartingChordNote, TransportAction, TransportState,
 };
 
 pub struct AppState {
@@ -206,6 +206,17 @@ fn transport_control(
 }
 
 #[tauri::command]
+fn sync_parts(
+    state: State<'_, AppState>,
+    parts: Vec<PartConfig>,
+    transposition_semitones: i8,
+) -> Result<(), String> {
+    state
+        .audio
+        .sync_project_parts(parts, transposition_semitones.clamp(-12, 12))
+}
+
+#[tauri::command]
 fn set_mix(
     state: State<'_, AppState>,
     part_id: String,
@@ -336,18 +347,28 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::new())
         .setup(|app| {
-            // Recherche automatique d'un SoundFont .sf2 embarqué dans les ressources.
+            // Recherche automatique d'un SoundFont .sf2 (ressources, app_data_dir ou dossier dev).
+            let mut candidates: Vec<PathBuf> = Vec::new();
             if let Ok(resource_dir) = app.path().resource_dir() {
-                let candidates = [
-                    resource_dir.join("resources").join("soundfont"),
-                    resource_dir.join("soundfont"),
-                ];
-                for dir in candidates {
-                    if let Some(sf2_path) = find_first_soundfont(&dir) {
-                        let state = app.state::<AppState>();
-                        let _ = state.audio.load_soundfont(sf2_path);
-                        break;
-                    }
+                candidates.push(resource_dir.join("resources").join("soundfont"));
+                candidates.push(resource_dir.join("soundfont"));
+            }
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                candidates.push(data_dir.join("soundfont"));
+            }
+            #[cfg(debug_assertions)]
+            {
+                candidates.push(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("resources")
+                        .join("soundfont"),
+                );
+            }
+            for dir in candidates {
+                if let Some(sf2_path) = find_first_soundfont(&dir) {
+                    let state = app.state::<AppState>();
+                    let _ = state.audio.load_soundfont(sf2_path);
+                    break;
                 }
             }
             Ok(())
@@ -363,6 +384,7 @@ pub fn run() {
             stop_note,
             stop_all_notes,
             transport_control,
+            sync_parts,
             set_mix,
             set_bpm,
             set_transposition,

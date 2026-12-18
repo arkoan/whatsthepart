@@ -76,15 +76,10 @@ export class TauriAdapter implements PlatformAdapter {
     parts: PartConfig[],
     transpositionSemitones: number,
   ): Promise<void> {
-    await this.setTransposition(transpositionSemitones);
-    for (const part of parts) {
-      await this.setMix(
-        part.part_id,
-        part.mix_mode,
-        part.octave_offset,
-        part.gm_program,
-      );
-    }
+    await invoke<void>("sync_parts", {
+      parts,
+      transpositionSemitones,
+    });
   }
 
   async playSingleNote(

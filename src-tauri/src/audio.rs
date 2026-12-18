@@ -1,3 +1,4 @@
+use std::f32::consts::TAU;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -25,6 +26,7 @@ const VELOCITY_CHORD_BACKGROUND: i32 = 74;
 
 const DEFAULT_CHORD_DURATION_MS: u32 = 1800;
 const RENDER_CHUNK_FRAMES: usize = 256;
+const MAX_FALLBACK_VOICES: usize = 64;
 
 /// Commandes envoyées vers le thread audio temps réel sans aucun verrou dans le callback.
 #[derive(Debug)]
@@ -64,7 +66,8 @@ struct MixerState {
     transposition_semitones: i8,
 }
 
-/// Moteur audio ChoralReader basé sur un thread dédié `cpal` + `rustysynth`.
+/// Moteur audio ChoralReader basé sur un thread dédié `cpal` + `rustysynth`
+/// (avec synthétiseur polyphonique Rust intégré en secours si aucun `.sf2` n'est chargé).
 pub struct AudioEngine {
     tx: Sender<AudioCommand>,
     mixer_state: Mutex<MixerState>,
@@ -270,8 +273,8 @@ impl AudioEngine {
                         duration_ms: Some(duration),
                     });
                 } else {
-                    // Fallback si la portée n'est pas encore enregistrée dans le mixer.
-                    let shifted = shift_midi_pitch(note.midi_pitch, 0, state.transposition_semitones);
+                    let shifted =
+                        shift_midi_pitch(note.midi_pitch, 0, state.transposition_semitones);
                     batch.push(AudioCommand::NoteOn {
                         channel: 0,
                         key: shifted,
@@ -361,12 +364,205 @@ fn compute_cc7_volume(mode: MixMode, has_solo: bool, has_focus: bool) -> i32 {
     }
 }
 
+// ============================================================================
+// Synthétiseur polyphonique Rust intégré (zéro allocation, actif sans .sf2)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FallbackVoice {
+    active: bool,
+    releasing: bool,
+    channel: usize,
+    key: i32,
+    program: u8,
+    velocity: f32,
+    phase: f32,
+    phase_inc: f32,
+    env: f32,
+    age_samples: u32,
+    fast_release: bool,
+}
+
+struct FallbackSynth {
+    sample_rate: f32,
+    voices: [FallbackVoice; MAX_FALLBACK_VOICES],
+    channel_volumes: [f32; 16],
+    channel_programs: [u8; 16],
+}
+
+impl FallbackSynth {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: (sample_rate.max(8000)) as f32,
+            voices: [FallbackVoice::default(); MAX_FALLBACK_VOICES],
+            channel_volumes: [VOLUME_NORMAL as f32 / 127.0; 16],
+            channel_programs: [0; 16],
+        }
+    }
+
+    fn note_on(&mut self, channel: i32, key: i32, velocity: i32) {
+        let ch = (channel.clamp(0, 15)) as usize;
+        let freq = 440.0 * 2.0_f32.powf((key as f32 - 69.0) / 12.0);
+        let phase_inc = TAU * freq / self.sample_rate;
+        let vel = (velocity.clamp(1, 127) as f32) / 127.0;
+        let program = self.channel_programs[ch];
+
+        // Réutilise la même note si déjà active sur ce canal, sinon slot libre, sinon voix la plus ancienne.
+        let slot_idx = self
+            .voices
+            .iter()
+            .position(|v| v.active && v.channel == ch && v.key == key)
+            .or_else(|| self.voices.iter().position(|v| !v.active))
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| v.age_samples)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+
+        self.voices[slot_idx] = FallbackVoice {
+            active: true,
+            releasing: false,
+            channel: ch,
+            key,
+            program,
+            velocity: vel,
+            phase: 0.0,
+            phase_inc,
+            env: 0.0,
+            age_samples: 0,
+            fast_release: false,
+        };
+    }
+
+    fn note_off(&mut self, channel: i32, key: i32) {
+        let ch = (channel.clamp(0, 15)) as usize;
+        for voice in &mut self.voices {
+            if voice.active && voice.channel == ch && voice.key == key {
+                voice.releasing = true;
+            }
+        }
+    }
+
+    fn note_off_all(&mut self, immediate: bool) {
+        for voice in &mut self.voices {
+            if voice.active {
+                voice.releasing = true;
+                voice.fast_release = immediate;
+            }
+        }
+    }
+
+    fn process_midi_message(&mut self, channel: i32, command: i32, data1: i32, data2: i32) {
+        let ch = (channel.clamp(0, 15)) as usize;
+        if command == MIDI_CC_COMMAND && data1 == MIDI_CC_VOLUME {
+            self.channel_volumes[ch] = (data2.clamp(0, 127) as f32) / 127.0;
+        } else if command == MIDI_PROGRAM_CHANGE {
+            self.channel_programs[ch] = data1.clamp(0, 127) as u8;
+        }
+    }
+
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        left.fill(0.0);
+        right.fill(0.0);
+
+        let sr = self.sample_rate;
+        let piano_decay = (-1.0 / (0.65 * sr)).exp();
+        let normal_release = (-1.0 / (0.14 * sr)).exp();
+        let fast_release = (-1.0 / (0.012 * sr)).exp();
+
+        for voice in &mut self.voices {
+            if !voice.active {
+                continue;
+            }
+
+            let ch_vol = self.channel_volumes[voice.channel];
+            let attack_sec = match voice.program {
+                52 | 53 => 0.042, // Chœur Aah / Voix Ooh
+                48 => 0.055,      // Cordes
+                _ => 0.012,       // Piano / Orgue
+            };
+            let attack_step = 1.0 / (attack_sec * sr).max(1.0);
+            let is_piano = voice.program == 0;
+
+            for i in 0..left.len() {
+                if !voice.active {
+                    break;
+                }
+
+                if voice.releasing {
+                    voice.env *= if voice.fast_release {
+                        fast_release
+                    } else {
+                        normal_release
+                    };
+                    if voice.env < 0.0005 {
+                        voice.active = false;
+                        break;
+                    }
+                } else if voice.age_samples < (attack_sec * sr) as u32 {
+                    voice.env = (voice.env + attack_step).min(1.0);
+                } else if is_piano {
+                    voice.env = 0.42 + (voice.env - 0.42) * piano_decay;
+                } else {
+                    voice.env = 0.85;
+                }
+
+                let p = voice.phase;
+                let wave = match voice.program {
+                    19 => {
+                        // Orgue doux
+                        0.58 * p.sin() + 0.28 * (2.0 * p).sin() + 0.14 * (4.0 * p).sin()
+                    }
+                    52 | 53 => {
+                        // Chœur chaleureux
+                        0.70 * p.sin() + 0.22 * (2.0 * p).sin() + 0.08 * (3.0 * p).sin()
+                    }
+                    48 => {
+                        // Cordes douces
+                        0.52 * p.sin()
+                            + 0.25 * (2.0 * p).sin()
+                            + 0.14 * (3.0 * p).sin()
+                            + 0.09 * (4.0 * p).sin()
+                    }
+                    _ => {
+                        // Piano doux (harmoniques plus présentes à l'attaque)
+                        let brightness = (1.0 - (voice.age_samples as f32 / (0.8 * sr))).clamp(0.2, 1.0);
+                        0.66 * p.sin()
+                            + (0.24 * brightness) * (2.0 * p).sin()
+                            + (0.10 * brightness) * (3.0 * p).sin()
+                    }
+                };
+
+                let sample = wave * voice.env * voice.velocity * ch_vol * 0.24;
+                left[i] += sample;
+                right[i] += sample;
+
+                voice.phase += voice.phase_inc;
+                if voice.phase >= TAU {
+                    voice.phase -= TAU;
+                }
+                voice.age_samples = voice.age_samples.saturating_add(1);
+            }
+        }
+
+        // Limiteur doux pour éviter toute saturation sur les accords choraux.
+        for i in 0..left.len() {
+            left[i] = left[i].tanh();
+            right[i] = right[i].tanh();
+        }
+    }
+}
+
 /// État possédé exclusivement par le callback temps réel `cpal` (zéro Mutex).
 struct AudioCallbackState {
     rx: Receiver<AudioCommand>,
     sample_rate: u32,
     channels: usize,
     synthesizer: Option<Synthesizer>,
+    fallback: FallbackSynth,
     scheduled_note_offs: Vec<ScheduledNoteOff>,
     left_chunk: [f32; RENDER_CHUNK_FRAMES],
     right_chunk: [f32; RENDER_CHUNK_FRAMES],
@@ -379,6 +575,7 @@ impl AudioCallbackState {
             sample_rate,
             channels: channels.max(1),
             synthesizer: None,
+            fallback: FallbackSynth::new(sample_rate),
             scheduled_note_offs: Vec::with_capacity(64),
             left_chunk: [0.0; RENDER_CHUNK_FRAMES],
             right_chunk: [0.0; RENDER_CHUNK_FRAMES],
@@ -390,13 +587,29 @@ impl AudioCallbackState {
             match cmd {
                 AudioCommand::LoadSoundFont(path) => {
                     match load_synthesizer(&path, self.sample_rate) {
-                        Ok(synth) => {
+                        Ok(mut synth) => {
+                            // Réapplique les volumes CC 7 et programmes GM déjà connus sur le SoundFont.
+                            for ch in 0..16 {
+                                let vol = (self.fallback.channel_volumes[ch] * 127.0).round() as i32;
+                                let prog = self.fallback.channel_programs[ch] as i32;
+                                synth.process_midi_message(ch as i32, MIDI_PROGRAM_CHANGE, prog, 0);
+                                synth.process_midi_message(
+                                    ch as i32,
+                                    MIDI_CC_COMMAND,
+                                    MIDI_CC_VOLUME,
+                                    vol,
+                                );
+                            }
                             self.synthesizer = Some(synth);
+                            self.fallback.note_off_all(true);
                             self.scheduled_note_offs.clear();
                             log::info!("SoundFont chargé : {}", path.display());
                         }
                         Err(err) => {
-                            log::error!("Impossible de charger le SoundFont {}: {err}", path.display());
+                            log::error!(
+                                "Impossible de charger le SoundFont {}: {err}",
+                                path.display()
+                            );
                         }
                     }
                 }
@@ -408,8 +621,10 @@ impl AudioCallbackState {
                 } => {
                     if let Some(synth) = self.synthesizer.as_mut() {
                         synth.note_on(channel, key, velocity);
+                    } else {
+                        self.fallback.note_on(channel, key, velocity);
                     }
-                    // Remplace une éventuelle expiration précédente pour la même note sur ce canal.
+
                     self.scheduled_note_offs
                         .retain(|entry| !(entry.channel == channel && entry.key == key));
 
@@ -426,6 +641,8 @@ impl AudioCallbackState {
                 AudioCommand::NoteOff { channel, key } => {
                     if let Some(synth) = self.synthesizer.as_mut() {
                         synth.note_off(channel, key);
+                    } else {
+                        self.fallback.note_off(channel, key);
                     }
                     self.scheduled_note_offs
                         .retain(|entry| !(entry.channel == channel && entry.key == key));
@@ -433,6 +650,8 @@ impl AudioCallbackState {
                 AudioCommand::NoteOffAll { immediate } => {
                     if let Some(synth) = self.synthesizer.as_mut() {
                         synth.note_off_all(immediate);
+                    } else {
+                        self.fallback.note_off_all(immediate);
                     }
                     self.scheduled_note_offs.clear();
                 }
@@ -442,6 +661,8 @@ impl AudioCallbackState {
                     data1,
                     data2,
                 } => {
+                    self.fallback
+                        .process_midi_message(channel, command, data1, data2);
                     if let Some(synth) = self.synthesizer.as_mut() {
                         synth.process_midi_message(channel, command, data1, data2);
                     }
@@ -459,6 +680,8 @@ impl AudioCallbackState {
                 let expired = self.scheduled_note_offs.swap_remove(idx);
                 if let Some(synth) = self.synthesizer.as_mut() {
                     synth.note_off(expired.channel, expired.key);
+                } else {
+                    self.fallback.note_off(expired.channel, expired.key);
                 }
             } else {
                 entry.remaining_samples -= elapsed;
@@ -485,8 +708,10 @@ impl AudioCallbackState {
                     &mut self.right_chunk[..chunk_frames],
                 );
             } else {
-                self.left_chunk[..chunk_frames].fill(0.0);
-                self.right_chunk[..chunk_frames].fill(0.0);
+                self.fallback.render(
+                    &mut self.left_chunk[..chunk_frames],
+                    &mut self.right_chunk[..chunk_frames],
+                );
             }
 
             for frame_idx in 0..chunk_frames {
@@ -565,7 +790,6 @@ fn run_audio_thread(rx: Receiver<AudioCommand>) {
                 log::error!("Impossible de démarrer le flux audio : {err}");
                 return;
             }
-            // Maintient le `cpal::Stream` vivant sur ce thread dédié tant que l'application tourne.
             loop {
                 thread::park();
             }
@@ -593,4 +817,39 @@ where
         err_fn,
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_synth_generates_audio_and_respects_cc7_mute() {
+        let (tx, rx) = mpsc::channel();
+        let mut cb = AudioCallbackState::new(rx, 44100, 2);
+
+        tx.send(AudioCommand::NoteOn {
+            channel: 0,
+            key: 69,
+            velocity: 100,
+            duration_ms: Some(100),
+        })
+        .unwrap();
+
+        let mut buf = vec![0.0_f32; 2048];
+        cb.render_buffer(&mut buf);
+        let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.05, "Le synthétiseur intégré doit produire du son (peak={peak})");
+
+        tx.send(AudioCommand::MidiMessage {
+            channel: 0,
+            command: MIDI_CC_COMMAND,
+            data1: MIDI_CC_VOLUME,
+            data2: 0,
+        })
+        .unwrap();
+        cb.render_buffer(&mut buf);
+        let muted_peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(muted_peak < 1e-6, "CC 7 = 0 doit couper le canal (peak={muted_peak})");
+    }
 }
