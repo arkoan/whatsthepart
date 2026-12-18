@@ -132,6 +132,16 @@ export interface OmrProgressEvent {
   message: string;
 }
 
+export interface OmrModelDownloadEvent {
+  model_name: string;
+  file_index: number;
+  total_files: number;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  percent: number;
+  message: string;
+}
+
 export interface OmrPageAnalysis {
   page_number: number;
   width: number;

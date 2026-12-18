@@ -6,6 +6,7 @@ import type {
   DriveRole,
   MixMode,
   OmrImportResult,
+  OmrModelDownloadEvent,
   OmrProgressEvent,
   OmrStatus,
   PartConfig,
@@ -200,6 +201,18 @@ export class WebAdapter implements PlatformAdapter {
       models: [],
       remote_endpoint: null,
     };
+  }
+
+  async omrDownloadModels(): Promise<OmrStatus> {
+    throw new Error(
+      "Le téléchargement des modèles ONNX locaux n'est disponible que sur l'application native.",
+    );
+  }
+
+  async onOmrModelDownload(
+    _listener: (event: OmrModelDownloadEvent) => void,
+  ): Promise<() => void> {
+    return () => {};
   }
 
   async importPdf(_path: string): Promise<OmrImportResult> {

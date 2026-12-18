@@ -5,6 +5,7 @@ import type {
   DriveRole,
   MixMode,
   OmrImportResult,
+  OmrModelDownloadEvent,
   OmrProgressEvent,
   OmrStatus,
   PartConfig,
@@ -23,6 +24,10 @@ export interface PlatformAdapter {
 
   // Projets & OMR portable
   omrGetStatus(): Promise<OmrStatus>;
+  omrDownloadModels(): Promise<OmrStatus>;
+  onOmrModelDownload(
+    listener: (event: OmrModelDownloadEvent) => void,
+  ): Promise<() => void>;
   importPdf(path: string): Promise<OmrImportResult>;
   onOmrProgress(
     listener: (event: OmrProgressEvent) => void,

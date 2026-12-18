@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   FileScan,
   Server,
   X,
@@ -11,6 +12,7 @@ import {
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type {
   OmrImportResult,
+  OmrModelDownloadEvent,
   OmrProgressEvent,
   OmrStatus,
 } from "../types/choral";
@@ -29,6 +31,9 @@ export function PdfImportModal({
   onOpenImportedScore,
 }: PdfImportModalProps) {
   const [status, setStatus] = useState<OmrStatus | null>(null);
+  const [isDownloadingModels, setIsDownloadingModels] = useState(false);
+  const [downloadProgress, setDownloadProgress] =
+    useState<OmrModelDownloadEvent | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<OmrProgressEvent | null>(null);
   const [result, setResult] = useState<OmrImportResult | null>(null);
@@ -47,19 +52,52 @@ export function PdfImportModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    let unlisten: (() => void) | null = null;
-    void adapter.onOmrProgress((evt) => {
-      setProgress(evt);
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    let unlistenScan: (() => void) | null = null;
+    let unlistenDownload: (() => void) | null = null;
+
+    void adapter
+      .onOmrProgress((evt) => {
+        setProgress(evt);
+      })
+      .then((fn) => {
+        unlistenScan = fn;
+      });
+
+    void adapter
+      .onOmrModelDownload((evt) => {
+        setDownloadProgress(evt);
+      })
+      .then((fn) => {
+        unlistenDownload = fn;
+      });
 
     return () => {
-      unlisten?.();
+      unlistenScan?.();
+      unlistenDownload?.();
     };
   }, [adapter, isOpen]);
 
   if (!isOpen) return null;
+
+  const isBusy = isScanning || isDownloadingModels;
+
+  const handleDownloadModels = async () => {
+    setError(null);
+    setDownloadProgress(null);
+    setIsDownloadingModels(true);
+    try {
+      const updated = await adapter.omrDownloadModels();
+      setStatus(updated);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Échec du téléchargement des modèles ONNX.",
+      );
+    } finally {
+      setIsDownloadingModels(false);
+    }
+  };
 
   const handleSelectAndScanPdf = async () => {
     setError(null);
@@ -102,7 +140,7 @@ export function PdfImportModal({
             type="button"
             className="icon-btn"
             onClick={onClose}
-            disabled={isScanning}
+            disabled={isBusy}
             aria-label="Fermer"
           >
             <X size={16} />
@@ -119,8 +157,8 @@ export function PdfImportModal({
               </div>
               <p>
                 Rastérisation PDF 300 DPI en Rust pur (<code>hayro</code>) +
-                détection des portées + inférence ONNX locale (<code>homr</code>
-                ), 100 % hors ligne sur macOS, Windows et Android.
+                inférence Transformer ONNX locale (<code>homr</code> /{" "}
+                <code>ort</code>), 100 % hors ligne après installation des poids.
               </p>
             </div>
 
@@ -132,8 +170,7 @@ export function PdfImportModal({
               </div>
               <p>
                 Architecture prête (<code>RemoteServerOmrBackend</code>) pour
-                décharger le calcul OMR des téléphones vers un serveur privé ou
-                dédié.
+                décharger le calcul OMR des téléphones vers un serveur privé.
               </p>
             </div>
           </div>
@@ -172,6 +209,9 @@ export function PdfImportModal({
                           <AlertTriangle size={12} />
                         )}
                         {m.name}
+                        {m.present && m.size_bytes
+                          ? ` (${(m.size_bytes / 1_048_576).toFixed(0)} Mo)`
+                          : " (manquant)"}
                       </span>
                     ))}
                   </div>
@@ -179,18 +219,47 @@ export function PdfImportModal({
               )}
 
               <div className="omr-actions-row">
+                {status && !status.local_models_ready && (
+                  <button
+                    type="button"
+                    className="btn-chord"
+                    disabled={isBusy}
+                    onClick={() => void handleDownloadModels()}
+                  >
+                    <Download size={16} />
+                    {isDownloadingModels
+                      ? "Téléchargement des modèles…"
+                      : "Télécharger les modèles OMR (~100 Mo, 1 seule fois)"}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   className="btn-transport-primary"
-                  disabled={isScanning}
+                  disabled={isBusy}
                   onClick={() => void handleSelectAndScanPdf()}
                 >
                   <FileScan size={16} />
                   {isScanning
-                    ? "Analyse en cours…"
+                    ? "Reconnaissance en cours…"
                     : "Choisir un PDF à scanner"}
                 </button>
               </div>
+
+              {downloadProgress && isDownloadingModels && (
+                <div className="omr-progress-box">
+                  <div className="omr-progress-meta">
+                    <span>{downloadProgress.message}</span>
+                    <strong>{downloadProgress.percent} %</strong>
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${downloadProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {progress && (
                 <div className="omr-progress-box">
@@ -229,7 +298,9 @@ export function PdfImportModal({
                         {result.detected_voices} voix estimées
                       </span>
                       <span className="meta-pill">
-                        {result.total_systems} système(s)
+                        {result.used_onnx_recognition
+                          ? "Notes reconnues (ONNX)"
+                          : "Squelette sans modèles ONNX"}
                       </span>
                     </div>
                   </div>
@@ -243,7 +314,10 @@ export function PdfImportModal({
 
                   <div className="omr-preview-grid">
                     {result.pages.map((page) => (
-                      <figure key={page.page_number} className="omr-preview-card">
+                      <figure
+                        key={page.page_number}
+                        className="omr-preview-card"
+                      >
                         <img
                           src={page.preview_data_url}
                           alt={`Aperçu page ${page.page_number}`}

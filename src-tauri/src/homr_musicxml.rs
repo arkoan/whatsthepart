@@ -1,0 +1,748 @@
+use std::collections::HashMap;
+
+use crate::homr_onnx::DecodedSymbol;
+use crate::models::PartConfig;
+
+/// 48 divisions par noire : divisible par 2, 3, 4, 6, 8, 12, 16, 24 et 48
+/// (couvre notes pointées, doubles-pointées et triolets sans arrondi).
+const DIVISIONS_PER_QUARTER: u32 = 48;
+const WHOLE_NOTE_TICKS: u32 = DIVISIONS_PER_QUARTER * 4; // 192
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClefInfo {
+    sign: char,
+    line: u8,
+    octave_change: i8,
+}
+
+impl Default for ClefInfo {
+    fn default() -> Self {
+        Self {
+            sign: 'G',
+            line: 2,
+            octave_change: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MeasureEvent {
+    Note {
+        step: char,
+        alter: i8,
+        octave: i8,
+        duration_ticks: u32,
+        note_type: &'static str,
+        dots: u8,
+        is_chord: bool,
+        is_grace: bool,
+        tuplet: Option<(u32, u32)>,
+        accidental_display: Option<&'static str>,
+    },
+    Rest {
+        duration_ticks: u32,
+        note_type: &'static str,
+        dots: u8,
+        is_measure_rest: bool,
+        tuplet: Option<(u32, u32)>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedMeasure {
+    clef_change: Option<ClefInfo>,
+    key_fifths: Option<i8>,
+    time_sig: Option<(u8, u8)>,
+    events: Vec<MeasureEvent>,
+    right_barline: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedDuration {
+    ticks: u32,
+    note_type: &'static str,
+    dots: u8,
+    is_grace: bool,
+    is_whole_measure: bool,
+    tuplet: Option<(u32, u32)>,
+}
+
+/// Reconstruit un document MusicXML 3.1 (`score-partwise`) en système ouvert chorale
+/// à partir des suites de symboles `homr` reconnues pour chaque voix (`part_symbols[part_idx]`).
+pub fn build_musicxml_from_homr_parts(
+    title: &str,
+    parts: &[PartConfig],
+    part_symbols: &[Vec<DecodedSymbol>],
+    default_bpm: u32,
+) -> (String, usize) {
+    let mut parsed_parts: Vec<Vec<ParsedMeasure>> = Vec::with_capacity(parts.len());
+    let mut total_notes_recognized = 0usize;
+
+    for (idx, part) in parts.iter().enumerate() {
+        let symbols = part_symbols
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let default_clef = infer_default_clef(part, idx, parts.len());
+        let (measures, note_count) = parse_voice_symbols(symbols, default_clef);
+        total_notes_recognized += note_count;
+        parsed_parts.push(measures);
+    }
+
+    let max_measures = parsed_parts
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let mut xml = String::with_capacity(8192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 3.1 Partwise//EN\" \
+         \"http://www.musicxml.org/dtds/partwise.dtd\">\n",
+    );
+    xml.push_str("<score-partwise version=\"3.1\">\n");
+    xml.push_str(&format!(
+        "  <work><work-title>{}</work-title></work>\n",
+        escape_xml(title)
+    ));
+    xml.push_str("  <part-list>\n");
+    xml.push_str(
+        "    <part-group type=\"start\" number=\"1\">\
+         <group-symbol>bracket</group-symbol><group-barline>yes</group-barline>\
+         </part-group>\n",
+    );
+    for part in parts {
+        xml.push_str(&format!(
+            "    <score-part id=\"{}\"><part-name>{}</part-name></score-part>\n",
+            escape_xml(&part.part_id),
+            escape_xml(&part.label)
+        ));
+    }
+    xml.push_str("    <part-group type=\"stop\" number=\"1\"/>\n");
+    xml.push_str("  </part-list>\n");
+
+    for (part_idx, part) in parts.iter().enumerate() {
+        let default_clef = infer_default_clef(part, part_idx, parts.len());
+        let measures = &parsed_parts[part_idx];
+
+        xml.push_str(&format!(
+            "  <part id=\"{}\">\n",
+            escape_xml(&part.part_id)
+        ));
+
+        for m_idx in 0..max_measures {
+            let measure_num = m_idx + 1;
+            xml.push_str(&format!("    <measure number=\"{measure_num}\">\n"));
+
+            let measure = measures.get(m_idx);
+            let need_attributes = m_idx == 0
+                || measure
+                    .map(|m| m.clef_change.is_some() || m.key_fifths.is_some() || m.time_sig.is_some())
+                    .unwrap_or(false);
+
+            if need_attributes {
+                xml.push_str("      <attributes>\n");
+                if m_idx == 0 {
+                    xml.push_str(&format!(
+                        "        <divisions>{DIVISIONS_PER_QUARTER}</divisions>\n"
+                    ));
+                    let fifths = measure.and_then(|m| m.key_fifths).unwrap_or(0);
+                    xml.push_str(&format!("        <key><fifths>{fifths}</fifths></key>\n"));
+                    let (beats, beat_type) = measure.and_then(|m| m.time_sig).unwrap_or((4, 4));
+                    xml.push_str(&format!(
+                        "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>\n"
+                    ));
+                    let clef = measure.and_then(|m| m.clef_change).unwrap_or(default_clef);
+                    write_clef_xml(&mut xml, clef);
+                } else if let Some(m) = measure {
+                    if let Some(fifths) = m.key_fifths {
+                        xml.push_str(&format!("        <key><fifths>{fifths}</fifths></key>\n"));
+                    }
+                    if let Some((beats, beat_type)) = m.time_sig {
+                        xml.push_str(&format!(
+                            "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>\n"
+                        ));
+                    }
+                    if let Some(clef) = m.clef_change {
+                        write_clef_xml(&mut xml, clef);
+                    }
+                }
+                xml.push_str("      </attributes>\n");
+            }
+
+            if m_idx == 0 && part_idx == 0 {
+                xml.push_str(&format!(
+                    "      <direction placement=\"above\"><direction-type><metronome>\
+                     <beat-unit>quarter</beat-unit><per-minute>{default_bpm}</per-minute>\
+                     </metronome></direction-type><sound tempo=\"{default_bpm}\"/></direction>\n"
+                ));
+            }
+
+            let has_events = measure.map(|m| !m.events.is_empty()).unwrap_or(false);
+            if let Some(m) = measure {
+                for ev in &m.events {
+                    write_event_xml(&mut xml, ev);
+                }
+            }
+            if !has_events {
+                xml.push_str(&format!(
+                    "      <note><rest measure=\"yes\"/><duration>{WHOLE_NOTE_TICKS}</duration><type>whole</type></note>\n"
+                ));
+            }
+
+            if let Some(bar_style) = measure.and_then(|m| m.right_barline) {
+                xml.push_str(&format!(
+                    "      <barline location=\"right\"><bar-style>{bar_style}</bar-style></barline>\n"
+                ));
+            } else if m_idx + 1 == max_measures {
+                xml.push_str(
+                    "      <barline location=\"right\"><bar-style>light-heavy</bar-style></barline>\n",
+                );
+            }
+
+            xml.push_str("    </measure>\n");
+        }
+
+        xml.push_str("  </part>\n");
+    }
+
+    xml.push_str("</score-partwise>\n");
+    (xml, total_notes_recognized)
+}
+
+fn parse_voice_symbols(
+    symbols: &[DecodedSymbol],
+    default_clef: ClefInfo,
+) -> (Vec<ParsedMeasure>, usize) {
+    let mut measures: Vec<ParsedMeasure> = Vec::new();
+    let mut current = ParsedMeasure::default();
+    let mut current_clef = default_clef;
+    let mut current_key_fifths: i8 = 0;
+    let mut current_octave_shift: i8 = 0;
+    let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
+    let mut pending_chord = false;
+    let mut note_count = 0usize;
+    let mut current_time_sig: (u8, u8) = (4, 4);
+    let mut pending_beat_type: Option<u8> = None;
+
+    for sym in symbols {
+        let tok = sym.rhythm.as_str();
+        if tok == "PAD" || tok == "BOS" || tok == "EOS" || tok == "." || tok == "_" {
+            continue;
+        }
+
+        if tok == "chord" {
+            pending_chord = true;
+            continue;
+        }
+
+        if let Some(clef) = parse_clef_token(tok) {
+            current_clef = clef;
+            current.clef_change = Some(clef);
+            continue;
+        }
+
+        if let Some(rest_key) = tok.strip_prefix("keySignature_") {
+            if let Ok(fifths) = rest_key.parse::<i8>() {
+                let clamped = fifths.clamp(-7, 7);
+                current_key_fifths = clamped;
+                current.key_fifths = Some(clamped);
+            }
+            continue;
+        }
+
+        if let Some(denom_str) = tok.strip_prefix("timeSignature/") {
+            if let Ok(denom) = denom_str.parse::<u8>() {
+                let valid_denom = match denom {
+                    1 | 2 | 4 | 8 | 16 => denom,
+                    _ => 4,
+                };
+                pending_beat_type = Some(valid_denom);
+                let default_beats = if valid_denom == 8 { 6 } else { 4 };
+                current_time_sig = (default_beats, valid_denom);
+                current.time_sig = Some(current_time_sig);
+            }
+            continue;
+        }
+
+        if tok == "octaveShift_8va" {
+            current_octave_shift = 1;
+            continue;
+        }
+        if tok == "octaveShift_8vb" {
+            current_octave_shift = -1;
+            continue;
+        }
+        if tok == "octaveShiftStop" {
+            current_octave_shift = 0;
+            continue;
+        }
+
+        if matches!(
+            tok,
+            "barline"
+                | "doublebarline"
+                | "bolddoublebarline"
+                | "repeatStart"
+                | "repeatEnd"
+                | "repeatEndStart"
+        ) {
+            if !current.events.is_empty() {
+                if let Some(denom) = pending_beat_type.take() {
+                    if let Some(inferred_beats) = infer_beats_from_measure(&current, denom) {
+                        current_time_sig = (inferred_beats, denom);
+                        current.time_sig = Some(current_time_sig);
+                    }
+                }
+                if tok == "doublebarline" {
+                    current.right_barline = Some("light-light");
+                } else if tok == "bolddoublebarline" {
+                    current.right_barline = Some("light-heavy");
+                }
+                measures.push(current);
+                current = ParsedMeasure::default();
+                measure_accidentals.clear();
+                pending_chord = false;
+            }
+            continue;
+        }
+
+        if let Some(kern) = tok.strip_prefix("note_") {
+            let Some((step, written_octave)) = parse_pitch_token(&sym.pitch) else {
+                pending_chord = false;
+                continue;
+            };
+
+            let sounding_octave =
+                (written_octave + current_clef.octave_change + current_octave_shift).clamp(0, 8);
+            let dur = parse_kern_duration(kern, current_time_sig);
+
+            let (alter, accidental_display) = match sym.lift.as_str() {
+                "#" => {
+                    measure_accidentals.insert((step, sounding_octave), 1);
+                    (1, Some("sharp"))
+                }
+                "##" => {
+                    measure_accidentals.insert((step, sounding_octave), 2);
+                    (2, Some("double-sharp"))
+                }
+                "b" => {
+                    measure_accidentals.insert((step, sounding_octave), -1);
+                    (-1, Some("flat"))
+                }
+                "bb" => {
+                    measure_accidentals.insert((step, sounding_octave), -2);
+                    (-2, Some("flat-flat"))
+                }
+                "N" => {
+                    measure_accidentals.insert((step, sounding_octave), 0);
+                    (0, Some("natural"))
+                }
+                _ => {
+                    let inherited = measure_accidentals
+                        .get(&(step, sounding_octave))
+                        .copied()
+                        .unwrap_or_else(|| key_signature_alter(current_key_fifths, step));
+                    (inherited, None)
+                }
+            };
+
+            let is_chord = pending_chord && !current.events.is_empty();
+            pending_chord = false;
+
+            current.events.push(MeasureEvent::Note {
+                step,
+                alter,
+                octave: sounding_octave,
+                duration_ticks: dur.ticks,
+                note_type: dur.note_type,
+                dots: dur.dots,
+                is_chord,
+                is_grace: dur.is_grace,
+                tuplet: dur.tuplet,
+                accidental_display,
+            });
+            note_count += 1;
+            continue;
+        }
+
+        if let Some(kern) = tok.strip_prefix("rest_") {
+            pending_chord = false;
+            if kern.ends_with('m') {
+                let count = kern
+                    .trim_end_matches('m')
+                    .parse::<usize>()
+                    .unwrap_or(2)
+                    .clamp(1, 8);
+                for _ in 0..count {
+                    if !current.events.is_empty() {
+                        measures.push(current);
+                        current = ParsedMeasure::default();
+                        measure_accidentals.clear();
+                    }
+                    let measure_ticks = measure_duration_ticks(current_time_sig);
+                    current.events.push(MeasureEvent::Rest {
+                        duration_ticks: measure_ticks,
+                        note_type: "whole",
+                        dots: 0,
+                        is_measure_rest: true,
+                        tuplet: None,
+                    });
+                    measures.push(current);
+                    current = ParsedMeasure::default();
+                    measure_accidentals.clear();
+                }
+                continue;
+            }
+
+            let dur = parse_kern_duration(kern, current_time_sig);
+            current.events.push(MeasureEvent::Rest {
+                duration_ticks: dur.ticks,
+                note_type: dur.note_type,
+                dots: dur.dots,
+                is_measure_rest: dur.is_whole_measure,
+                tuplet: dur.tuplet,
+            });
+        }
+    }
+
+    if !current.events.is_empty() || measures.is_empty() {
+        if let Some(denom) = pending_beat_type.take() {
+            if let Some(inferred_beats) = infer_beats_from_measure(&current, denom) {
+                current.time_sig = Some((inferred_beats, denom));
+            }
+        }
+        measures.push(current);
+    }
+
+    (measures, note_count)
+}
+
+fn infer_beats_from_measure(measure: &ParsedMeasure, beat_type: u8) -> Option<u8> {
+    let beat_ticks = WHOLE_NOTE_TICKS / (beat_type.max(1) as u32);
+    if beat_ticks == 0 {
+        return None;
+    }
+    let total_ticks: u32 = measure
+        .events
+        .iter()
+        .map(|ev| match ev {
+            MeasureEvent::Note {
+                duration_ticks,
+                is_chord,
+                is_grace,
+                ..
+            } => {
+                if *is_chord || *is_grace {
+                    0
+                } else {
+                    *duration_ticks
+                }
+            }
+            MeasureEvent::Rest { duration_ticks, .. } => *duration_ticks,
+        })
+        .sum();
+
+    if total_ticks == 0 {
+        return None;
+    }
+    let beats = ((total_ticks as f32) / (beat_ticks as f32)).round() as u32;
+    if (1..=12).contains(&beats) {
+        Some(beats as u8)
+    } else {
+        None
+    }
+}
+
+fn measure_duration_ticks((beats, beat_type): (u8, u8)) -> u32 {
+    let beat_ticks = WHOLE_NOTE_TICKS / (beat_type.max(1) as u32);
+    (beats.max(1) as u32) * beat_ticks.max(1)
+}
+
+fn parse_kern_duration(kern: &str, time_sig: (u8, u8)) -> ParsedDuration {
+    let is_grace = kern.contains('G');
+    let dots = kern.chars().filter(|&c| c == '.').count().min(2) as u8;
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let base: u32 = digits.parse().unwrap_or(4);
+
+    if base == 0 {
+        return ParsedDuration {
+            ticks: measure_duration_ticks(time_sig),
+            note_type: "whole",
+            dots,
+            is_grace,
+            is_whole_measure: true,
+            tuplet: None,
+        };
+    }
+
+    let is_pow2 = base.is_power_of_two();
+    let (normal_base, tuplet) = if is_pow2 {
+        (base, None)
+    } else {
+        let lower_pow2 = 1u32 << (31 - base.leading_zeros());
+        let g = gcd(base, lower_pow2);
+        (lower_pow2, Some((base / g, lower_pow2 / g)))
+    };
+
+    let note_type = match normal_base {
+        1 => "whole",
+        2 => "half",
+        4 => "quarter",
+        8 => "eighth",
+        16 => "16th",
+        32 => "32nd",
+        64 => "64th",
+        _ => "quarter",
+    };
+
+    let mut ticks = if is_grace {
+        0
+    } else {
+        ((WHOLE_NOTE_TICKS as f64) / (base as f64)).round().max(1.0) as u32
+    };
+
+    if !is_grace && dots > 0 {
+        let mut add = ticks / 2;
+        for _ in 0..dots {
+            ticks += add;
+            add /= 2;
+        }
+    }
+
+    ParsedDuration {
+        ticks,
+        note_type,
+        dots,
+        is_grace,
+        is_whole_measure: false,
+        tuplet,
+    }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
+}
+
+fn parse_pitch_token(token: &str) -> Option<(char, i8)> {
+    let mut chars = token.chars();
+    let step = chars.next()?;
+    if !matches!(step, 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G') {
+        return None;
+    }
+    let oct_str: String = chars.collect();
+    let octave = oct_str.parse::<i8>().ok()?;
+    Some((step, octave))
+}
+
+fn parse_clef_token(token: &str) -> Option<ClefInfo> {
+    let rest = token.strip_prefix("clef_")?;
+    let (base, octave_change) = if let Some(b) = rest.strip_suffix("_8vb") {
+        (b, -1)
+    } else if let Some(b) = rest.strip_suffix("_8va") {
+        (b, 1)
+    } else {
+        (rest, 0)
+    };
+
+    let mut chars = base.chars();
+    let sign = chars.next()?;
+    if !matches!(sign, 'G' | 'F' | 'C') {
+        return None;
+    }
+    let line = chars.as_str().parse::<u8>().ok()?;
+    Some(ClefInfo {
+        sign,
+        line,
+        octave_change,
+    })
+}
+
+fn key_signature_alter(fifths: i8, step: char) -> i8 {
+    const SHARPS_ORDER: [char; 7] = ['F', 'C', 'G', 'D', 'A', 'E', 'B'];
+    const FLATS_ORDER: [char; 7] = ['B', 'E', 'A', 'D', 'G', 'C', 'F'];
+
+    if fifths > 0 {
+        let count = (fifths as usize).min(7);
+        if SHARPS_ORDER[..count].contains(&step) {
+            return 1;
+        }
+    } else if fifths < 0 {
+        let count = ((-fifths) as usize).min(7);
+        if FLATS_ORDER[..count].contains(&step) {
+            return -1;
+        }
+    }
+    0
+}
+
+fn infer_default_clef(part: &PartConfig, idx: usize, total_parts: usize) -> ClefInfo {
+    let lower = part.label.to_ascii_lowercase();
+    if lower.contains("bass") || (total_parts >= 4 && idx == total_parts - 1) {
+        ClefInfo {
+            sign: 'F',
+            line: 4,
+            octave_change: 0,
+        }
+    } else if lower.contains("ténor") || lower.contains("tenor") {
+        ClefInfo {
+            sign: 'G',
+            line: 2,
+            octave_change: -1,
+        }
+    } else {
+        ClefInfo::default()
+    }
+}
+
+fn write_clef_xml(xml: &mut String, clef: ClefInfo) {
+    xml.push_str("        <clef>");
+    xml.push_str(&format!("<sign>{}</sign><line>{}</line>", clef.sign, clef.line));
+    if clef.octave_change != 0 {
+        xml.push_str(&format!(
+            "<clef-octave-change>{}</clef-octave-change>",
+            clef.octave_change
+        ));
+    }
+    xml.push_str("</clef>\n");
+}
+
+fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
+    match event {
+        MeasureEvent::Note {
+            step,
+            alter,
+            octave,
+            duration_ticks,
+            note_type,
+            dots,
+            is_chord,
+            is_grace,
+            tuplet,
+            accidental_display,
+        } => {
+            xml.push_str("      <note>");
+            if *is_grace {
+                xml.push_str("<grace/>");
+            }
+            if *is_chord {
+                xml.push_str("<chord/>");
+            }
+            xml.push_str("<pitch>");
+            xml.push_str(&format!("<step>{step}</step>"));
+            if *alter != 0 {
+                xml.push_str(&format!("<alter>{alter}</alter>"));
+            }
+            xml.push_str(&format!("<octave>{octave}</octave>"));
+            xml.push_str("</pitch>");
+            if !*is_grace {
+                xml.push_str(&format!("<duration>{duration_ticks}</duration>"));
+            }
+            xml.push_str(&format!("<type>{note_type}</type>"));
+            for _ in 0..*dots {
+                xml.push_str("<dot/>");
+            }
+            if let Some(acc) = accidental_display {
+                xml.push_str(&format!("<accidental>{acc}</accidental>"));
+            }
+            if let Some((actual, normal)) = tuplet {
+                xml.push_str(&format!(
+                    "<time-modification><actual-notes>{actual}</actual-notes>\
+                     <normal-notes>{normal}</normal-notes></time-modification>"
+                ));
+            }
+            xml.push_str("</note>\n");
+        }
+        MeasureEvent::Rest {
+            duration_ticks,
+            note_type,
+            dots,
+            is_measure_rest,
+            tuplet,
+        } => {
+            xml.push_str("      <note>");
+            if *is_measure_rest {
+                xml.push_str("<rest measure=\"yes\"/>");
+            } else {
+                xml.push_str("<rest/>");
+            }
+            xml.push_str(&format!(
+                "<duration>{duration_ticks}</duration><type>{note_type}</type>"
+            ));
+            for _ in 0..*dots {
+                xml.push_str("<dot/>");
+            }
+            if let Some((actual, normal)) = tuplet {
+                xml.push_str(&format!(
+                    "<time-modification><actual-notes>{actual}</actual-notes>\
+                     <normal-notes>{normal}</normal-notes></time-modification>"
+                ));
+            }
+            xml.push_str("</note>\n");
+        }
+    }
+}
+
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::MixMode;
+
+    fn sym(rhythm: &str, pitch: &str, lift: &str) -> DecodedSymbol {
+        DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: "upper".to_string(),
+            articulation: "_".to_string(),
+            slur: "_".to_string(),
+        }
+    }
+
+    #[test]
+    fn builds_valid_musicxml_with_key_signature_and_octave_clef() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Ténor".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        let tokens = vec![
+            sym("clef_G2_8vb", ".", "."),
+            sym("keySignature_1", ".", "."),
+            sym("timeSignature/4", ".", "."),
+            sym("note_4", "F5", "_"), // F#4 sounding (key sig + 8vb)
+            sym("note_4", "G5", "_"), // G4 sounding
+            sym("note_2", "F5", "N"), // F natural 4 sounding
+            sym("barline", ".", "."),
+        ];
+
+        let (xml, count) = build_musicxml_from_homr_parts("Test", &parts, &[tokens], 90);
+        assert_eq!(count, 3);
+        assert!(xml.contains("<fifths>1</fifths>"));
+        assert!(xml.contains("<clef-octave-change>-1</clef-octave-change>"));
+        assert!(xml.contains("<step>F</step><alter>1</alter><octave>4</octave>"));
+        assert!(xml.contains("<step>G</step><octave>4</octave>"));
+        assert!(xml.contains("<step>F</step><octave>4</octave>"));
+        assert!(xml.contains("<accidental>natural</accidental>"));
+    }
+}

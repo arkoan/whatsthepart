@@ -192,6 +192,17 @@ pub struct OmrProgressEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrModelDownloadEvent {
+    pub model_name: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: u8,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmrPageAnalysis {
     pub page_number: usize,
     pub width: u32,

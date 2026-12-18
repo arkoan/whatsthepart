@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod books;
 pub mod gdrive;
+pub mod homr_musicxml;
+pub mod homr_onnx;
 pub mod models;
 pub mod omr;
 
@@ -72,6 +74,20 @@ fn find_first_soundfont(dir: &Path) -> Option<PathBuf> {
 #[tauri::command]
 fn omr_get_status(app: AppHandle) -> Result<OmrStatus, String> {
     let data_dir = app_data_dir(&app)?;
+    Ok(omr::get_omr_status(&data_dir))
+}
+
+#[tauri::command]
+async fn omr_download_models(app: AppHandle) -> Result<OmrStatus, String> {
+    let data_dir = app_data_dir(&app)?;
+    let models_dir = omr::models_dir_for(&data_dir);
+    let app_handle = app.clone();
+
+    homr_onnx::download_homr_models(&models_dir, move |evt| {
+        let _ = app_handle.emit("omr-model-download", evt);
+    })
+    .await?;
+
     Ok(omr::get_omr_status(&data_dir))
 }
 
@@ -338,6 +354,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             omr_get_status,
+            omr_download_models,
             import_pdf,
             load_project,
             save_project,
