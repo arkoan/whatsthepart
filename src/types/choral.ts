@@ -106,6 +106,53 @@ export interface PlatformCapabilities {
   supportsFileSystemPaths: boolean;
 }
 
+export type OmrBackendKind = "local_onnx" | "remote_server";
+
+export interface OmrModelFileStatus {
+  name: string;
+  expected_path: string;
+  present: boolean;
+  size_bytes?: number | null;
+}
+
+export interface OmrStatus {
+  rasterizer: string;
+  active_backend: OmrBackendKind;
+  models_dir: string;
+  local_models_ready: boolean;
+  models: OmrModelFileStatus[];
+  remote_endpoint?: string | null;
+}
+
+export interface OmrProgressEvent {
+  stage: string;
+  page: number;
+  total_pages: number;
+  percent: number;
+  message: string;
+}
+
+export interface OmrPageAnalysis {
+  page_number: number;
+  width: number;
+  height: number;
+  dpi: number;
+  staves_detected: number;
+  systems_detected: number;
+  preview_data_url: string;
+}
+
+export interface OmrImportResult {
+  summary: ScoreSummary;
+  page_count: number;
+  detected_voices: number;
+  total_staves: number;
+  total_systems: number;
+  used_onnx_recognition: boolean;
+  pages: OmrPageAnalysis[];
+  warnings: string[];
+}
+
 export interface GmTimbreOption {
   program: number;
   label: string;

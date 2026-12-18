@@ -76,6 +76,16 @@ pub fn save_project(
     meta: &ProjectMeta,
     musicxml: Option<&str>,
 ) -> Result<(), String> {
+    save_project_with_source_pdf(path, meta, musicxml, None)
+}
+
+/// Variante permettant d'embarquer explicitement un `source.pdf` original dans le `.choral`.
+pub fn save_project_with_source_pdf(
+    path: &Path,
+    meta: &ProjectMeta,
+    musicxml: Option<&str>,
+    source_pdf: Option<&[u8]>,
+) -> Result<(), String> {
     let mut preserved_musicxml: Option<String> = None;
     let mut preserved_pdf: Option<Vec<u8>> = None;
 
@@ -85,7 +95,9 @@ pub fn save_project(
                 if musicxml.is_none() {
                     preserved_musicxml = read_zip_entry_to_string(&mut archive, "score.musicxml").ok();
                 }
-                preserved_pdf = read_zip_entry_to_bytes(&mut archive, "source.pdf").ok();
+                if source_pdf.is_none() {
+                    preserved_pdf = read_zip_entry_to_bytes(&mut archive, "source.pdf").ok();
+                }
             }
         }
     }
@@ -123,12 +135,13 @@ pub fn save_project(
         .write_all(final_musicxml.as_bytes())
         .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
 
-    if let Some(pdf_bytes) = preserved_pdf {
+    let final_pdf = source_pdf.or(preserved_pdf.as_deref());
+    if let Some(pdf_bytes) = final_pdf {
         writer
             .start_file("source.pdf", options)
             .map_err(|err| format!("Écriture source.pdf : {err}"))?;
         writer
-            .write_all(&pdf_bytes)
+            .write_all(pdf_bytes)
             .map_err(|err| format!("Écriture source.pdf : {err}"))?;
     }
 

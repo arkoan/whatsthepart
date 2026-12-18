@@ -8,13 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
-    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, ProjectMeta, ProjectPayload,
-    ScoreSummary, StartingChordNote, TransportAction, TransportState,
+    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrImportResult, OmrStatus,
+    ProjectMeta, ProjectPayload, StartingChordNote, TransportAction, TransportState,
 };
 
 pub struct AppState {
@@ -70,9 +70,24 @@ fn find_first_soundfont(dir: &Path) -> Option<PathBuf> {
 // ============================================================================
 
 #[tauri::command]
-async fn import_pdf(app: AppHandle, path: String) -> Result<ScoreSummary, String> {
+fn omr_get_status(app: AppHandle) -> Result<OmrStatus, String> {
     let data_dir = app_data_dir(&app)?;
-    omr::import_pdf(Path::new(&path), &data_dir).await
+    Ok(omr::get_omr_status(&data_dir))
+}
+
+#[tauri::command]
+async fn import_pdf(app: AppHandle, path: String) -> Result<OmrImportResult, String> {
+    let data_dir = app_data_dir(&app)?;
+    let app_handle = app.clone();
+    let pdf_path = PathBuf::from(path);
+
+    tokio::task::spawn_blocking(move || {
+        omr::import_pdf_portable(&pdf_path, &data_dir, |progress| {
+            let _ = app_handle.emit("omr-progress", progress);
+        })
+    })
+    .await
+    .map_err(|err| format!("Tâche OMR interrompue : {err}"))?
 }
 
 #[tauri::command]
@@ -322,6 +337,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            omr_get_status,
             import_pdf,
             load_project,
             save_project,

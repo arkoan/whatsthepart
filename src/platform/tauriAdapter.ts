@@ -1,15 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   BookPayload,
   BookSummary,
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrImportResult,
+  OmrProgressEvent,
+  OmrStatus,
   PartConfig,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
-  ScoreSummary,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -24,8 +27,20 @@ export class TauriAdapter implements PlatformAdapter {
     supportsFileSystemPaths: true,
   };
 
-  async importPdf(path: string): Promise<ScoreSummary> {
-    return invoke<ScoreSummary>("import_pdf", { path });
+  async omrGetStatus(): Promise<OmrStatus> {
+    return invoke<OmrStatus>("omr_get_status");
+  }
+
+  async importPdf(path: string): Promise<OmrImportResult> {
+    return invoke<OmrImportResult>("import_pdf", { path });
+  }
+
+  async onOmrProgress(
+    listener: (event: OmrProgressEvent) => void,
+  ): Promise<() => void> {
+    return listen<OmrProgressEvent>("omr-progress", (evt) => {
+      listener(evt.payload);
+    });
   }
 
   async loadProject(path: string): Promise<ProjectPayload> {

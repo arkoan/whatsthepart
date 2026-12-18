@@ -4,11 +4,13 @@ import type {
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrImportResult,
+  OmrProgressEvent,
+  OmrStatus,
   PartConfig,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
-  ScoreSummary,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -19,8 +21,12 @@ import { WebAdapter } from "./webAdapter";
 export interface PlatformAdapter {
   readonly capabilities: PlatformCapabilities;
 
-  // Projets & OMR
-  importPdf(path: string): Promise<ScoreSummary>;
+  // Projets & OMR portable
+  omrGetStatus(): Promise<OmrStatus>;
+  importPdf(path: string): Promise<OmrImportResult>;
+  onOmrProgress(
+    listener: (event: OmrProgressEvent) => void,
+  ): Promise<() => void>;
   loadProject(path: string): Promise<ProjectPayload>;
   saveProject(
     path: string,

@@ -5,11 +5,13 @@ import type {
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrImportResult,
+  OmrProgressEvent,
+  OmrStatus,
   PartConfig,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
-  ScoreSummary,
   StartingChordNote,
   TransportAction,
   TransportState,
@@ -189,10 +191,27 @@ export class WebAdapter implements PlatformAdapter {
     }
   }
 
-  async importPdf(_path: string): Promise<ScoreSummary> {
+  async omrGetStatus(): Promise<OmrStatus> {
+    return {
+      rasterizer: "Indisponible en Web PWA (natif Tauri requis)",
+      active_backend: "local_onnx",
+      models_dir: "(stockage natif uniquement)",
+      local_models_ready: false,
+      models: [],
+      remote_endpoint: null,
+    };
+  }
+
+  async importPdf(_path: string): Promise<OmrImportResult> {
     throw new Error(
-      "La conversion PDF → MusicXML (OMR local) est désactivée dans la version Web PWA. Importez un fichier .choral ou .choralbook préparé sur desktop/Android.",
+      "La conversion PDF → MusicXML (OMR local) est disponible sur l'application native macOS / Windows / Android. La délégation serveur optionnelle sera ajoutée ultérieurement.",
     );
+  }
+
+  async onOmrProgress(
+    _listener: (event: OmrProgressEvent) => void,
+  ): Promise<() => void> {
+    return () => {};
   }
 
   async loadProject(path: string): Promise<ProjectPayload> {

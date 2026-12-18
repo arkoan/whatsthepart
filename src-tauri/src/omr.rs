@@ -1,17 +1,200 @@
-use std::path::Path;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::models::ScoreSummary;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use image::imageops::FilterType;
+use image::{ImageFormat, Rgb, RgbImage};
 
-/// Pipeline OMR local (PDF → Images 300 DPI via PDFium/Poppler → MusicXML via ONNX Runtime ou Audiveris).
-///
-/// Stub propre pour le MVP : valide le fichier source et renvoie un message explicite
-/// en attendant le branchement du moteur OMR embarqué (`ort` + modèle `homr`/`oemer`).
-pub async fn import_pdf(path: &Path, _data_dir: &Path) -> Result<ScoreSummary, String> {
-    if !path.exists() {
-        return Err(format!("Fichier PDF introuvable : {}", path.display()));
+use crate::audio::AudioEngine;
+use crate::books::save_project_with_source_pdf;
+use crate::models::{
+    MixMode, OmrBackendKind, OmrImportResult, OmrModelFileStatus, OmrPageAnalysis,
+    OmrProgressEvent, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, CURRENT_SCHEMA_VERSION,
+};
+
+pub const TARGET_OMR_DPI: u32 = 300;
+const PDF_POINTS_PER_INCH: f32 = 72.0;
+const MAX_RASTER_DIM: f32 = 4200.0;
+const PREVIEW_MAX_WIDTH: u32 = 460;
+
+/// Modèles ONNX `homr` attendus dans `<app_data_dir>/models/homr/`.
+pub const REQUIRED_HOMR_MODELS: [&str; 3] = ["segnet.onnx", "encoder.onnx", "decoder.onnx"];
+
+#[derive(Debug, Clone)]
+pub struct DetectedStaff {
+    pub y_top: u32,
+    pub y_bottom: u32,
+    pub line_ys: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RasterizedPage {
+    pub page_number: usize,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub gray: Vec<u8>,
+    pub staves: Vec<DetectedStaff>,
+    pub systems_detected: usize,
+    pub preview_data_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OmrRecognitionOutput {
+    pub musicxml: String,
+    pub used_onnx_recognition: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Interface modulaire permettant de basculer sans friction entre :
+/// - `LocalOnnxOmrBackend` (100 % portable hors ligne, macOS / Windows / Android)
+/// - `RemoteServerOmrBackend` (délégation serveur optionnelle pour accélérer les mobiles)
+pub trait OmrBackend: Send + Sync {
+    fn kind(&self) -> OmrBackendKind;
+    fn recognize(
+        &self,
+        title: &str,
+        pages: &[RasterizedPage],
+        parts: &[PartConfig],
+    ) -> Result<OmrRecognitionOutput, String>;
+}
+
+pub struct LocalOnnxOmrBackend {
+    pub models_dir: PathBuf,
+}
+
+impl LocalOnnxOmrBackend {
+    pub fn new(models_dir: PathBuf) -> Self {
+        Self { models_dir }
     }
 
-    let is_pdf = path
+    pub fn are_models_present(&self) -> bool {
+        REQUIRED_HOMR_MODELS
+            .iter()
+            .all(|name| self.models_dir.join(name).is_file())
+    }
+}
+
+impl OmrBackend for LocalOnnxOmrBackend {
+    fn kind(&self) -> OmrBackendKind {
+        OmrBackendKind::LocalOnnx
+    }
+
+    fn recognize(
+        &self,
+        title: &str,
+        pages: &[RasterizedPage],
+        parts: &[PartConfig],
+    ) -> Result<OmrRecognitionOutput, String> {
+        let total_systems: usize = pages.iter().map(|p| p.systems_detected.max(1)).sum();
+        let estimated_measures = (total_systems * 4).clamp(4, 32);
+
+        if self.are_models_present() {
+            // Jalon 2 : inférence `ort` sur segnet.onnx + encoder.onnx + decoder.onnx
+            let musicxml = build_open_score_musicxml_scaffold(title, parts, estimated_measures);
+            return Ok(OmrRecognitionOutput {
+                musicxml,
+                used_onnx_recognition: false,
+                warnings: vec![
+                    "Modèles ONNX détectés localement. Le décodeur de tokens Transformer `homr` (Jalon 2) sera branché ici."
+                        .to_string(),
+                ],
+            });
+        }
+
+        let musicxml = build_open_score_musicxml_scaffold(title, parts, estimated_measures);
+        Ok(OmrRecognitionOutput {
+            musicxml,
+            used_onnx_recognition: false,
+            warnings: vec![format!(
+                "Rastérisation 300 DPI (hayro) et détection des portées réussies, mais les poids ONNX `homr` ({}) ne sont pas encore présents dans {}. Un squelette .choral (avec votre source.pdf intact) a été créé.",
+                REQUIRED_HOMR_MODELS.join(", "),
+                self.models_dir.display()
+            )],
+        })
+    }
+}
+
+/// Backend prêt pour une future sous-traitance serveur (pour décharger les téléphones/tablettes).
+pub struct RemoteServerOmrBackend {
+    pub endpoint_url: String,
+}
+
+impl OmrBackend for RemoteServerOmrBackend {
+    fn kind(&self) -> OmrBackendKind {
+        OmrBackendKind::RemoteServer
+    }
+
+    fn recognize(
+        &self,
+        _title: &str,
+        _pages: &[RasterizedPage],
+        _parts: &[PartConfig],
+    ) -> Result<OmrRecognitionOutput, String> {
+        Err(format!(
+            "Délégation OMR distante vers '{}' non encore activée.",
+            self.endpoint_url
+        ))
+    }
+}
+
+pub fn models_dir_for(data_dir: &Path) -> PathBuf {
+    data_dir.join("models").join("homr")
+}
+
+/// Retourne l'état du pipeline OMR local (rastériseur `hayro` + présence des poids ONNX `homr`).
+pub fn get_omr_status(data_dir: &Path) -> OmrStatus {
+    let models_dir = models_dir_for(data_dir);
+    let _ = fs::create_dir_all(&models_dir);
+
+    let models: Vec<OmrModelFileStatus> = REQUIRED_HOMR_MODELS
+        .iter()
+        .map(|name| {
+            let expected = models_dir.join(name);
+            let meta = fs::metadata(&expected).ok();
+            OmrModelFileStatus {
+                name: (*name).to_string(),
+                expected_path: expected.to_string_lossy().to_string(),
+                present: meta.as_ref().map(|m| m.is_file()).unwrap_or(false),
+                size_bytes: meta.map(|m| m.len()),
+            }
+        })
+        .collect();
+
+    let local_models_ready = models.iter().all(|m| m.present);
+
+    OmrStatus {
+        rasterizer: "hayro 0.10 (100 % Rust pur, 300 DPI)".to_string(),
+        active_backend: OmrBackendKind::LocalOnnx,
+        models_dir: models_dir.to_string_lossy().to_string(),
+        local_models_ready,
+        models,
+        remote_endpoint: None,
+    }
+}
+
+/// Exécute le pipeline portable complet PDF → images 300 DPI (`hayro`) → prétraitement
+/// → détection des portées/systèmes → backend OMR → empaquetage `.choral` (avec `source.pdf`).
+pub fn import_pdf_portable<F>(
+    pdf_path: &Path,
+    data_dir: &Path,
+    mut on_progress: F,
+) -> Result<OmrImportResult, String>
+where
+    F: FnMut(OmrProgressEvent),
+{
+    if !pdf_path.exists() {
+        return Err(format!("Fichier PDF introuvable : {}", pdf_path.display()));
+    }
+
+    let is_pdf = pdf_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("pdf"))
@@ -19,16 +202,604 @@ pub async fn import_pdf(path: &Path, _data_dir: &Path) -> Result<ScoreSummary, S
 
     if !is_pdf {
         return Err(format!(
-            "Format non supporté pour l'import OMR ({}). Un fichier .pdf est attendu.",
-            path.display()
+            "Format non supporté pour l'import PDF : {}",
+            pdf_path.display()
         ));
     }
 
-    Err(format!(
-        "Pipeline OMR PDF → MusicXML non encore branché pour '{}'. \
-         Importez un fichier .choral ou .musicxml en attendant l'intégration PDFium + ONNX Runtime.",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("partition.pdf")
+    let pdf_bytes = fs::read(pdf_path)
+        .map_err(|err| format!("Impossible de lire le PDF {}: {err}", pdf_path.display()))?;
+
+    let title = pdf_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Partition importée")
+        .to_string();
+
+    let rasterized_pages = rasterize_and_analyze_pdf_bytes(&pdf_bytes, &mut on_progress)?;
+    let page_count = rasterized_pages.len();
+
+    let total_staves: usize = rasterized_pages.iter().map(|p| p.staves.len()).sum();
+    let total_systems: usize = rasterized_pages.iter().map(|p| p.systems_detected).sum();
+    let detected_voices = estimate_voice_count(&rasterized_pages);
+    let parts = build_choral_parts(detected_voices);
+
+    on_progress(OmrProgressEvent {
+        stage: "recognizing".to_string(),
+        page: page_count,
+        total_pages: page_count,
+        percent: 84,
+        message: format!(
+            "Analyse OMR ({detected_voices} voix détectées sur {page_count} page(s))…"
+        ),
+    });
+
+    let backend = LocalOnnxOmrBackend::new(models_dir_for(data_dir));
+    let recognition = backend.recognize(&title, &rasterized_pages, &parts)?;
+
+    on_progress(OmrProgressEvent {
+        stage: "packaging".to_string(),
+        page: page_count,
+        total_pages: page_count,
+        percent: 94,
+        message: "Création de l'archive .choral (MusicXML + meta.json + source.pdf)…".to_string(),
+    });
+
+    let score_id = slugify(&title);
+    let scores_dir = data_dir.join("scores");
+    fs::create_dir_all(&scores_dir)
+        .map_err(|err| format!("Impossible de créer le dossier scores : {err}"))?;
+    let choral_path = scores_dir.join(format!("{score_id}.choral"));
+
+    let meta = ProjectMeta {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: title.clone(),
+        bpm: 90.0,
+        transposition_semitones: 0,
+        parts: parts.clone(),
+    };
+
+    save_project_with_source_pdf(
+        &choral_path,
+        &meta,
+        Some(&recognition.musicxml),
+        Some(&pdf_bytes),
+    )?;
+
+    let summary = ScoreSummary {
+        score_id,
+        title,
+        file_path: choral_path.to_string_lossy().to_string(),
+        part_count: parts.len(),
+        bpm: meta.bpm,
+    };
+
+    let pages_report: Vec<OmrPageAnalysis> = rasterized_pages
+        .into_iter()
+        .map(|p| OmrPageAnalysis {
+            page_number: p.page_number,
+            width: p.width,
+            height: p.height,
+            dpi: p.dpi,
+            staves_detected: p.staves.len(),
+            systems_detected: p.systems_detected,
+            preview_data_url: p.preview_data_url,
+        })
+        .collect();
+
+    on_progress(OmrProgressEvent {
+        stage: "done".to_string(),
+        page: page_count,
+        total_pages: page_count,
+        percent: 100,
+        message: "Import PDF terminé.".to_string(),
+    });
+
+    Ok(OmrImportResult {
+        summary,
+        page_count,
+        detected_voices,
+        total_staves,
+        total_systems,
+        used_onnx_recognition: recognition.used_onnx_recognition,
+        pages: pages_report,
+        warnings: recognition.warnings,
+    })
+}
+
+/// Rastérise chaque page d'un PDF à 300 DPI via `hayro` (100 % Rust pur),
+/// applique une binarisation Otsu et détecte les portées 5 lignes & systèmes ouverts.
+pub fn rasterize_and_analyze_pdf_bytes<F>(
+    pdf_bytes: &[u8],
+    on_progress: &mut F,
+) -> Result<Vec<RasterizedPage>, String>
+where
+    F: FnMut(OmrProgressEvent),
+{
+    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
+        .map_err(|err| format!("Impossible d'analyser la structure PDF : {err:?}"))?;
+
+    let pages = pdf.pages();
+    let total_pages = pages.len();
+    if total_pages == 0 {
+        return Err("Le fichier PDF ne contient aucune page.".to_string());
+    }
+
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+
+    let mut results = Vec::with_capacity(total_pages);
+
+    for (idx, page) in pages.iter().enumerate() {
+        let page_num = idx + 1;
+        let base_percent = ((idx as f32 / total_pages as f32) * 75.0) as u8;
+
+        on_progress(OmrProgressEvent {
+            stage: "rasterizing".to_string(),
+            page: page_num,
+            total_pages,
+            percent: base_percent.max(5),
+            message: format!(
+                "Page {page_num}/{total_pages} — Rastérisation 300 DPI (hayro)…"
+            ),
+        });
+
+        let (pt_w, pt_h) = page.render_dimensions();
+        let target_scale = TARGET_OMR_DPI as f32 / PDF_POINTS_PER_INCH;
+        let max_scale = (MAX_RASTER_DIM / pt_w.max(pt_h).max(1.0)).min(target_scale);
+        let scale = max_scale.max(1.0);
+        let effective_dpi = (scale * PDF_POINTS_PER_INCH).round() as u32;
+
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: WHITE,
+            },
+        );
+
+        let width = pixmap.width() as u32;
+        let height = pixmap.height() as u32;
+        let rgba_pixels = pixmap.data();
+
+        on_progress(OmrProgressEvent {
+            stage: "preprocessing".to_string(),
+            page: page_num,
+            total_pages,
+            percent: (base_percent + (35 / total_pages.max(1)) as u8).min(78),
+            message: format!(
+                "Page {page_num}/{total_pages} — Prétraitement & détection des portées ({width}×{height})…"
+            ),
+        });
+
+        let mut gray = Vec::with_capacity((width as usize) * (height as usize));
+        for px in rgba_pixels {
+            let luma = ((px.r as u32 * 77 + px.g as u32 * 150 + px.b as u32 * 29) >> 8) as u8;
+            gray.push(luma);
+        }
+
+        let threshold = compute_otsu_threshold(&gray);
+        let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
+        let systems_detected = group_staves_into_systems(&staves);
+        let preview_data_url = render_preview_data_url(&gray, width, height, &staves)?;
+
+        results.push(RasterizedPage {
+            page_number: page_num,
+            width,
+            height,
+            dpi: effective_dpi,
+            gray,
+            staves,
+            systems_detected,
+            preview_data_url,
+        });
+    }
+
+    Ok(results)
+}
+
+/// Seuil automatique d'Otsu pour séparer l'encre noire du fond papier.
+fn compute_otsu_threshold(gray: &[u8]) -> u8 {
+    if gray.is_empty() {
+        return 180;
+    }
+
+    let mut hist = [0u64; 256];
+    for &v in gray {
+        hist[v as usize] += 1;
+    }
+
+    let total = gray.len() as f64;
+    let mut sum_all = 0.0;
+    for (i, &count) in hist.iter().enumerate() {
+        sum_all += (i as f64) * (count as f64);
+    }
+
+    let mut sum_bg = 0.0;
+    let mut weight_bg = 0.0;
+    let mut best_var = -1.0;
+    let mut best_threshold = 180u8;
+
+    for (t, &count) in hist.iter().enumerate() {
+        weight_bg += count as f64;
+        if weight_bg == 0.0 {
+            continue;
+        }
+        let weight_fg = total - weight_bg;
+        if weight_fg == 0.0 {
+            break;
+        }
+
+        sum_bg += (t as f64) * (count as f64);
+        let mean_bg = sum_bg / weight_bg;
+        let mean_fg = (sum_all - sum_bg) / weight_fg;
+        let diff = mean_bg - mean_fg;
+        let between_var = weight_bg * weight_fg * diff * diff;
+
+        if between_var > best_var {
+            best_var = between_var;
+            best_threshold = t as u8;
+        }
+    }
+
+    best_threshold.clamp(90, 225)
+}
+
+/// Détection par projection horizontale des groupes de 5 lignes parallèles (portées musicales).
+fn detect_five_line_staves(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    threshold: u8,
+) -> Vec<DetectedStaff> {
+    if width < 32 || height < 32 {
+        return Vec::new();
+    }
+
+    let mut row_ink = vec![0usize; height];
+    for y in 0..height {
+        let row = &gray[y * width..(y + 1) * width];
+        let dark_count = row.iter().filter(|&&px| px < threshold).count();
+        row_ink[y] = dark_count;
+    }
+
+    // Une ligne de portée couvre généralement au moins 22 % de la largeur de page.
+    let min_line_pixels = (width as f32 * 0.22) as usize;
+    let mut line_centers: Vec<u32> = Vec::new();
+
+    let mut y = 0;
+    while y < height {
+        if row_ink[y] >= min_line_pixels {
+            let start = y;
+            let mut weighted_sum = 0usize;
+            let mut weight_total = 0usize;
+            while y < height && row_ink[y] >= min_line_pixels {
+                weighted_sum += y * row_ink[y];
+                weight_total += row_ink[y];
+                y += 1;
+            }
+            let thickness = y - start;
+            // Écarte les bandeaux noirs épais (titres / marges) qui ne sont pas des lignes de portée.
+            if thickness <= (height / 80).max(12) && weight_total > 0 {
+                line_centers.push((weighted_sum / weight_total) as u32);
+            }
+        } else {
+            y += 1;
+        }
+    }
+
+    // Regroupe les lignes consécutives en portées de 5 lignes régulièrement espacées.
+    let mut staves = Vec::new();
+    let mut i = 0;
+    while i + 4 < line_centers.len() {
+        let slice = &line_centers[i..i + 5];
+        let gaps = [
+            slice[1].saturating_sub(slice[0]) as f32,
+            slice[2].saturating_sub(slice[1]) as f32,
+            slice[3].saturating_sub(slice[2]) as f32,
+            slice[4].saturating_sub(slice[3]) as f32,
+        ];
+        let avg_gap = (gaps[0] + gaps[1] + gaps[2] + gaps[3]) / 4.0;
+        let is_valid_spacing = avg_gap >= 3.0
+            && avg_gap <= (height as f32 / 25.0).max(40.0)
+            && gaps.iter().all(|&g| (g - avg_gap).abs() <= avg_gap * 0.35 + 1.5);
+
+        if is_valid_spacing {
+            staves.push(DetectedStaff {
+                y_top: slice[0],
+                y_bottom: slice[4],
+                line_ys: slice.to_vec(),
+            });
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+
+    staves
+}
+
+/// Estime le nombre de systèmes choraux sur une page d'après les écarts verticaux entre portées.
+fn group_staves_into_systems(staves: &[DetectedStaff]) -> usize {
+    if staves.is_empty() {
+        return 0;
+    }
+    if staves.len() <= 2 {
+        return 1;
+    }
+
+    let mut gaps: Vec<u32> = staves
+        .windows(2)
+        .map(|pair| pair[1].y_top.saturating_sub(pair[0].y_bottom))
+        .collect();
+    let mut sorted_gaps = gaps.clone();
+    sorted_gaps.sort_unstable();
+
+    let min_gap = sorted_gaps[0].max(1);
+    let max_gap = *sorted_gaps.last().unwrap_or(&min_gap);
+
+    // Si l'écart max est significativement supérieur à l'écart intra-système, on coupe en systèmes.
+    if (max_gap as f32) < (min_gap as f32) * 1.45 {
+        return 1;
+    }
+
+    let split_threshold = ((min_gap + max_gap) / 2) as u32;
+    let mut systems = 1usize;
+    for gap in gaps.drain(..) {
+        if gap > split_threshold {
+            systems += 1;
+        }
+    }
+    systems
+}
+
+fn estimate_voice_count(pages: &[RasterizedPage]) -> usize {
+    let mut estimates: Vec<usize> = Vec::new();
+    for page in pages {
+        if !page.staves.is_empty() && page.systems_detected > 0 {
+            let voices = ((page.staves.len() as f32) / (page.systems_detected as f32)).round()
+                as usize;
+            if (1..=12).contains(&voices) {
+                estimates.push(voices);
+            }
+        }
+    }
+    if estimates.is_empty() {
+        return 4; // SATB par défaut en chorale
+    }
+    estimates.sort_unstable();
+    estimates[estimates.len() / 2]
+}
+
+fn build_choral_parts(voice_count: usize) -> Vec<PartConfig> {
+    let default_labels: &[&str] = match voice_count {
+        1 => &["Voix 1"],
+        2 => &["Voix 1 (Soprano)", "Voix 2 (Alto)"],
+        3 => &["Soprano", "Alto", "Baryton"],
+        4 => &["Soprano", "Alto", "Ténor", "Basse"],
+        _ => &[],
+    };
+
+    (0..voice_count)
+        .map(|idx| {
+            let label = default_labels
+                .get(idx)
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| format!("Voix {}", idx + 1));
+            PartConfig {
+                part_id: format!("P{}", idx + 1),
+                label,
+                midi_channel: AudioEngine::assign_midi_channel(idx),
+                gm_program: 0,
+                octave_offset: 0,
+                mix_mode: MixMode::Normal,
+            }
+        })
+        .collect()
+}
+
+fn render_preview_data_url(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    staves: &[DetectedStaff],
+) -> Result<String, String> {
+    let mut rgb = RgbImage::new(width, height);
+    for (idx, &luma) in gray.iter().enumerate() {
+        let x = (idx as u32) % width;
+        let y = (idx as u32) / width;
+        rgb.put_pixel(x, y, Rgb([luma, luma, luma]));
+    }
+
+    // Surligne discrètement en bleu ciel les bandes de portées détectées.
+    for staff in staves {
+        let band_top = staff.y_top.saturating_sub(4);
+        let band_bottom = (staff.y_bottom + 4).min(height.saturating_sub(1));
+        for y in band_top..=band_bottom {
+            let is_border = y == band_top || y == band_bottom;
+            for x in 0..width {
+                let px = rgb.get_pixel_mut(x, y);
+                if is_border {
+                    *px = Rgb([2, 132, 199]);
+                } else {
+                    px[0] = ((px[0] as u16 * 85 + 56 * 15) / 100) as u8;
+                    px[1] = ((px[1] as u16 * 85 + 189 * 15) / 100) as u8;
+                    px[2] = ((px[2] as u16 * 85 + 248 * 15) / 100) as u8;
+                }
+            }
+        }
+    }
+
+    let resized = if width > PREVIEW_MAX_WIDTH {
+        let new_h = ((height as f64) * (PREVIEW_MAX_WIDTH as f64) / (width as f64)).round() as u32;
+        image::imageops::resize(&rgb, PREVIEW_MAX_WIDTH, new_h.max(1), FilterType::Triangle)
+    } else {
+        rgb
+    };
+
+    let mut png_bytes = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|err| format!("Encodage aperçu PNG : {err}"))?;
+
+    Ok(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(png_bytes)
     ))
+}
+
+fn build_open_score_musicxml_scaffold(
+    title: &str,
+    parts: &[PartConfig],
+    measure_count: usize,
+) -> String {
+    let escaped_title = escape_xml(title);
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<score-partwise version=\"3.1\">\n");
+    xml.push_str(&format!("  <work><work-title>{escaped_title}</work-title></work>\n"));
+    xml.push_str("  <part-list>\n");
+    xml.push_str("    <part-group type=\"start\" number=\"1\"><group-symbol>bracket</group-symbol><group-barline>yes</group-barline></part-group>\n");
+    for part in parts {
+        xml.push_str(&format!(
+            "    <score-part id=\"{}\"><part-name>{}</part-name></score-part>\n",
+            escape_xml(&part.part_id),
+            escape_xml(&part.label)
+        ));
+    }
+    xml.push_str("    <part-group type=\"stop\" number=\"1\"/>\n");
+    xml.push_str("  </part-list>\n");
+
+    for (idx, part) in parts.iter().enumerate() {
+        let is_bass = part.label.to_ascii_lowercase().contains("bass")
+            || (parts.len() >= 4 && idx == parts.len() - 1);
+        let is_tenor = part.label.to_ascii_lowercase().contains("ténor")
+            || part.label.to_ascii_lowercase().contains("tenor");
+        let clef = if is_bass {
+            "<clef><sign>F</sign><line>4</line></clef>"
+        } else if is_tenor {
+            "<clef><sign>G</sign><line>2</line><clef-octave-change>-1</clef-octave-change></clef>"
+        } else {
+            "<clef><sign>G</sign><line>2</line></clef>"
+        };
+
+        xml.push_str(&format!("  <part id=\"{}\">\n", escape_xml(&part.part_id)));
+        for m in 1..=measure_count {
+            xml.push_str(&format!("    <measure number=\"{m}\">\n"));
+            if m == 1 {
+                xml.push_str(&format!(
+                    "      <attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time>{clef}</attributes>\n"
+                ));
+                if idx == 0 {
+                    xml.push_str("      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>90</per-minute></metronome></direction-type><sound tempo=\"90\"/></direction>\n");
+                }
+            }
+            xml.push_str("      <note><rest/><duration>4</duration><type>whole</type></note>\n");
+            if m == measure_count {
+                xml.push_str("      <barline location=\"right\"><bar-style>light-heavy</bar-style></barline>\n");
+            }
+            xml.push_str("    </measure>\n");
+        }
+        xml.push_str("  </part>\n");
+    }
+
+    xml.push_str("</score-partwise>\n");
+    xml
+}
+
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn slugify(input: &str) -> String {
+    let slug: String = input
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "partition-pdf".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Construit un PDF valide minimal contenant 4 portées chorales (5 lignes chacune)
+    /// pour vérifier de bout en bout la rastérisation `hayro` 300 DPI + détection des portées.
+    fn build_synthetic_satb_pdf() -> Vec<u8> {
+        let mut content = String::from("0 0 0 RG 0.8 w\n");
+        // 4 portées SATB (y = 700, 600, 500, 400), espacement de 6 pt entre lignes
+        for staff_idx in 0..4 {
+            let base_y = 700.0 - (staff_idx as f32) * 100.0;
+            for line in 0..5 {
+                let y = base_y - (line as f32) * 6.0;
+                content.push_str(&format!("60 {y:.1} m 535 {y:.1} l S\n"));
+            }
+        }
+
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n"
+                .to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                content.len(),
+                content
+            ),
+        ];
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for obj in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for &offset in &offsets[1..] {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn hayro_rasterizes_and_detects_four_satb_staves() {
+        let pdf_bytes = build_synthetic_satb_pdf();
+        let mut events = Vec::new();
+        let pages = rasterize_and_analyze_pdf_bytes(&pdf_bytes, &mut |evt| events.push(evt))
+            .expect("Rastérisation PDF hayro réussie");
+
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].width > 2000);
+        assert!(pages[0].height > 3000);
+        assert_eq!(pages[0].staves.len(), 4);
+        assert_eq!(pages[0].systems_detected, 1);
+        assert!(pages[0].preview_data_url.starts_with("data:image/png;base64,"));
+        assert!(!events.is_empty());
+    }
 }

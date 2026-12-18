@@ -2,6 +2,7 @@ import {
   Activity,
   BookOpen,
   Ear,
+  FileScan,
   FolderOpen,
   Music,
   Pause,
@@ -24,6 +25,7 @@ export interface TransportBarProps {
   canPrevScore: boolean;
   canNextScore: boolean;
   onToggleSidebar: () => void;
+  onOpenPdfModal: () => void;
   onOpenScoreNative: () => void;
   onOpenScoreFile: (file: File) => void;
   onPlayPause: () => void;
@@ -47,6 +49,7 @@ export function TransportBar({
   canPrevScore,
   canNextScore,
   onToggleSidebar,
+  onOpenPdfModal,
   onOpenScoreNative,
   onOpenScoreFile,
   onPlayPause,
@@ -77,6 +80,16 @@ export function TransportBar({
             {capabilities.runtime === "tauri" ? "Tauri Natif" : "Web PWA"}
           </span>
         </div>
+
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          onClick={onOpenPdfModal}
+          title="Importer et scanner une partition PDF (moteur OMR portable)"
+        >
+          <FileScan size={14} />
+          Importer PDF
+        </button>
 
         {capabilities.runtime === "tauri" ? (
           <button

@@ -155,3 +155,61 @@ pub enum DriveRole {
     Reader,
     Writer,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OmrBackendKind {
+    #[default]
+    LocalOnnx,
+    RemoteServer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrModelFileStatus {
+    pub name: String,
+    pub expected_path: String,
+    pub present: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrStatus {
+    pub rasterizer: String,
+    pub active_backend: OmrBackendKind,
+    pub models_dir: String,
+    pub local_models_ready: bool,
+    pub models: Vec<OmrModelFileStatus>,
+    pub remote_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrProgressEvent {
+    pub stage: String,
+    pub page: usize,
+    pub total_pages: usize,
+    pub percent: u8,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrPageAnalysis {
+    pub page_number: usize,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub staves_detected: usize,
+    pub systems_detected: usize,
+    pub preview_data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrImportResult {
+    pub summary: ScoreSummary,
+    pub page_count: usize,
+    pub detected_voices: usize,
+    pub total_staves: usize,
+    pub total_systems: usize,
+    pub used_onnx_recognition: bool,
+    pub pages: Vec<OmrPageAnalysis>,
+    pub warnings: Vec<String>,
+}

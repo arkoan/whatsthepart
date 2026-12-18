@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { BookSidebar } from "./components/BookSidebar";
 import { MixerPanel } from "./components/MixerPanel";
+import { PdfImportModal } from "./components/PdfImportModal";
 import { ScoreViewer } from "./components/ScoreViewer";
 import { TransportBar } from "./components/TransportBar";
 import { BUILTIN_DEMO_SCORES } from "./data/demoScores";
@@ -17,6 +18,7 @@ import type {
   BookPayload,
   MixMode,
   NoteEntry,
+  OmrImportResult,
   PartConfig,
   ProjectMeta,
   ProjectPayload,
@@ -81,6 +83,7 @@ export default function App() {
   const [touchMode, setTouchMode] = useState<TouchMode>("ear");
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
   const [isMixerCollapsed, setIsMixerCollapsed] = useState<boolean>(false);
+  const [isPdfModalOpen, setIsPdfModalOpen] = useState<boolean>(false);
   const [keepMyVoice, setKeepMyVoice] = useState<boolean>(true);
   const [preferredVoice, setPreferredVoice] = useState<{
     label: string;
@@ -382,6 +385,19 @@ export default function App() {
     }
   };
 
+  const handleOpenImportedPdf = async (importResult: OmrImportResult) => {
+    try {
+      const payload = await adapter.loadProject(importResult.summary.file_path);
+      await activateLoadedProject(importResult.summary.score_id, payload, true);
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'ouvrir l'archive .choral importée.",
+      );
+    }
+  };
+
   const handleOpenScoreNative = async () => {
     try {
       const selected = await openNativeDialog({
@@ -623,6 +639,7 @@ export default function App() {
             activeItemIndex >= 0 && activeItemIndex < orderedItems.length - 1
           }
           onToggleSidebar={() => setIsSidebarOpen((open) => !open)}
+          onOpenPdfModal={() => setIsPdfModalOpen(true)}
           onOpenScoreNative={() => void handleOpenScoreNative()}
           onOpenScoreFile={(file) => void handleOpenScoreFile(file)}
           onPlayPause={() => void handlePlayPause()}
@@ -680,6 +697,13 @@ export default function App() {
           </footer>
         )}
       </main>
+
+      <PdfImportModal
+        isOpen={isPdfModalOpen}
+        adapter={adapter}
+        onClose={() => setIsPdfModalOpen(false)}
+        onOpenImportedScore={(res) => void handleOpenImportedPdf(res)}
+      />
     </div>
   );
 }
