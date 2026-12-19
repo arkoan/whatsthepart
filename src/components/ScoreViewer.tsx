@@ -4,14 +4,18 @@ import {
   ChevronRight,
   Columns2,
   Eye,
+  FileImage,
   Layers,
   Moon,
+  Music,
+  RotateCcw,
   ScanLine,
   ScrollText,
   Sun,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { usePinchZoom } from "../hooks/usePinchZoom";
 import type {
   NoteEntry,
   PartConfig,
@@ -20,6 +24,10 @@ import type {
 } from "../types/choral";
 
 export type RasterViewMode = "score" | "overlay" | "split";
+
+const MIN_ZOOM = 50;
+const MAX_ZOOM = 300;
+const ZOOM_STEP = 15;
 
 export interface ScoreViewerProps {
   pages: string[];
@@ -54,9 +62,61 @@ interface CursorOverlay {
   height: number;
 }
 
+interface ZoomControlBarProps {
+  label: string;
+  zoom: number;
+  onChange: (next: number) => void;
+}
+
+function ZoomControlBar({ label, zoom, onChange }: ZoomControlBarProps) {
+  return (
+    <div className="stepper-control zoom-control" aria-label={label}>
+      <button
+        type="button"
+        disabled={zoom <= MIN_ZOOM}
+        onClick={() => onChange(Math.max(MIN_ZOOM, zoom - ZOOM_STEP))}
+        title={`${label} — Dézoomer`}
+        aria-label={`${label} : dézoomer`}
+      >
+        <ZoomOut size={14} />
+      </button>
+      <button
+        type="button"
+        className="zoom-reset-btn"
+        onClick={() => onChange(100)}
+        title="Cliquer pour revenir à 100 % (pincement trackpad pris en charge)"
+        aria-label={`Réinitialiser ${label} à 100 %`}
+      >
+        {zoom}%
+      </button>
+      <button
+        type="button"
+        disabled={zoom >= MAX_ZOOM}
+        onClick={() => onChange(Math.min(MAX_ZOOM, zoom + ZOOM_STEP))}
+        title={`${label} — Zoomer`}
+        aria-label={`${label} : zoomer`}
+      >
+        <ZoomIn size={14} />
+      </button>
+      {zoom !== 100 && (
+        <button
+          type="button"
+          className="zoom-reset-icon"
+          onClick={() => onChange(100)}
+          title="Réinitialiser le zoom à 100 %"
+          aria-label="Réinitialiser à 100 %"
+        >
+          <RotateCcw size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /**
  * Visionneuse de partition Verovio WASM (SVG interactif en système ouvert)
- * avec vue de comparaison Raster PDF (Superposé à opacité réglable ou Côte à côte).
+ * avec vue de comparaison Raster PDF (Superposé à opacité réglable ou Côte à côte),
+ * barres de zoom différenciées par vue et support du pincement trackpad/tactile.
  */
 export function ScoreViewer({
   pages,
@@ -74,7 +134,8 @@ export function ScoreViewer({
   onToggleRasterGuides,
   onNoteTap,
 }: ScoreViewerProps) {
-  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [verovioZoom, setVerovioZoom] = useState<number>(100);
+  const [rasterZoom, setRasterZoom] = useState<number>(100);
   const [darkStandMode, setDarkStandMode] = useState<boolean>(false);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [beatAnchors, setBeatAnchors] = useState<BeatAnchorRect[]>([]);
@@ -86,10 +147,14 @@ export function ScoreViewer({
   const [overlayScale, setOverlayScale] = useState<number>(100);
 
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const singleViewportRef = useRef<HTMLDivElement | null>(null);
+  const splitVerovioViewportRef = useRef<HTMLDivElement | null>(null);
+  const splitRasterViewportRef = useRef<HTMLDivElement | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const lastFlashedElRef = useRef<Element | null>(null);
 
   const hasSourcePdf = sourcePdfPages.length > 0;
+  const isSplitMode = rasterMode === "split" && hasSourcePdf;
 
   useEffect(() => {
     if (!hasSourcePdf && rasterMode !== "score") {
@@ -108,6 +173,44 @@ export function ScoreViewer({
   useEffect(() => {
     setCurrentPageIndex(0);
   }, [pages]);
+
+  const visiblePageIndices = continuousMode
+    ? pages.map((_, idx) => idx)
+    : pages.length > 0
+      ? [Math.min(currentPageIndex, pages.length - 1)]
+      : [];
+
+  const canRenderContent = !isLoading && !error && visiblePageIndices.length > 0;
+
+  // Pinch-to-zoom trackpad/tactile pour la vue simple ou superposée (Verovio)
+  usePinchZoom(singleViewportRef, {
+    zoom: verovioZoom,
+    onZoomChange: setVerovioZoom,
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    enabled: canRenderContent && !isSplitMode,
+    mountKey: `${rasterMode}-${pages.length}`,
+  });
+
+  // Pinch-to-zoom indépendant pour le volet Verovio en mode Côte à côte
+  usePinchZoom(splitVerovioViewportRef, {
+    zoom: verovioZoom,
+    onZoomChange: setVerovioZoom,
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    enabled: canRenderContent && isSplitMode,
+    mountKey: `split-verovio-${pages.length}`,
+  });
+
+  // Pinch-to-zoom indépendant pour le volet PDF original en mode Côte à côte
+  usePinchZoom(splitRasterViewportRef, {
+    zoom: rasterZoom,
+    onZoomChange: setRasterZoom,
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    enabled: canRenderContent && isSplitMode,
+    mountKey: `split-raster-${sourcePdfPages.length}`,
+  });
 
   // Applique les styles visuels de mixage sur les `<g class="staff">` Verovio.
   useEffect(() => {
@@ -188,7 +291,14 @@ export function ScoreViewer({
     });
 
     return () => cancelAnimationFrame(raf);
-  }, [pages, noteIndex, zoomPercent, continuousMode, currentPageIndex, rasterMode]);
+  }, [
+    pages,
+    noteIndex,
+    verovioZoom,
+    continuousMode,
+    currentPageIndex,
+    rasterMode,
+  ]);
 
   const cursorOverlay = useMemo<CursorOverlay | null>(() => {
     if (beatAnchors.length === 0) return null;
@@ -284,18 +394,106 @@ export function ScoreViewer({
     onNoteTap(entry);
   };
 
-  const visiblePageIndices = continuousMode
-    ? pages.map((_, idx) => idx)
-    : pages.length > 0
-      ? [Math.min(currentPageIndex, pages.length - 1)]
-      : [];
+  const renderVerovioSheets = () => (
+    <div
+      className="verovio-pages-stack"
+      style={{
+        width: `${verovioZoom}%`,
+        minWidth: `${verovioZoom}%`,
+      }}
+    >
+      {visiblePageIndices.map((pageIdx) => {
+        const svgMarkup = pages[pageIdx];
+        const showCursor =
+          cursorOverlay !== null && cursorOverlay.pageIndex === pageIdx;
+
+        return (
+          <div
+            key={pageIdx}
+            ref={(el) => {
+              pageRefs.current[pageIdx] = el;
+            }}
+            className={`verovio-page-sheet ${darkStandMode ? "dark-stand" : ""}`}
+            onPointerDown={handleSvgPointerDown}
+          >
+            <div
+              className="verovio-svg-host"
+              dangerouslySetInnerHTML={{ __html: svgMarkup }}
+            />
+
+            {rasterMode === "overlay" && hasSourcePdf && (
+              <div
+                className="raster-overlay-layer"
+                style={{
+                  opacity: overlayOpacity / 100,
+                  transform: `translateY(${overlayOffsetY}px) scale(${overlayScale / 100})`,
+                }}
+              >
+                {continuousMode ? (
+                  sourcePdfPages.map((pdfPage) => (
+                    <img
+                      key={pdfPage.page_number}
+                      src={pdfPage.image_data_url}
+                      alt={`Raster superposé page ${pdfPage.page_number}`}
+                    />
+                  ))
+                ) : sourcePdfPages[pageIdx] ? (
+                  <img
+                    src={sourcePdfPages[pageIdx].image_data_url}
+                    alt={`Raster superposé page ${pageIdx + 1}`}
+                  />
+                ) : null}
+              </div>
+            )}
+
+            {showCursor && cursorOverlay && (
+              <div
+                className="verovio-tempo-cursor"
+                style={{
+                  transform: `translate3d(${cursorOverlay.x}px, ${cursorOverlay.top}px, 0)`,
+                  height: `${cursorOverlay.height}px`,
+                }}
+              />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const renderPageStepper = () =>
+    !continuousMode && pages.length > 1 ? (
+      <div className="stepper-control" aria-label="Navigation par page">
+        <button
+          type="button"
+          disabled={currentPageIndex === 0}
+          onClick={() => setCurrentPageIndex((p) => Math.max(0, p - 1))}
+          aria-label="Page précédente"
+        >
+          <ChevronLeft size={14} />
+        </button>
+        <span className="stepper-label">
+          {currentPageIndex + 1} / {pages.length}
+        </span>
+        <button
+          type="button"
+          disabled={currentPageIndex >= pages.length - 1}
+          onClick={() =>
+            setCurrentPageIndex((p) => Math.min(pages.length - 1, p + 1))
+          }
+          aria-label="Page suivante"
+        >
+          <ChevronRight size={14} />
+        </button>
+      </div>
+    ) : null;
 
   return (
     <div className="score-viewer-shell">
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Mode Oreille — touchez une note sur la partition pour l'entendre."
+            ? "Mode Oreille — touchez une note pour l'entendre (pincement trackpad pour zoomer)."
             : "Mode Suivi / Recalage — 1er tap pour recaler le curseur, 2e tap pour ajuster le BPM."}
         </span>
 
@@ -327,13 +525,13 @@ export function ScoreViewer({
                   type="button"
                   className={`seg-btn ${rasterMode === "split" ? "active" : ""}`}
                   onClick={() => setRasterMode("split")}
-                  title="Afficher le raster PDF original à côté de Verovio"
+                  title="Afficher le raster PDF original à côté de Verovio avec zooms indépendants"
                 >
                   <Columns2 size={13} /> Côte à côte
                 </button>
               </div>
 
-              {rasterMode !== "score" && (
+              {rasterMode === "overlay" && (
                 <button
                   type="button"
                   className={`btn-secondary-sm ${showRasterGuides ? "active-pill" : ""}`}
@@ -370,59 +568,27 @@ export function ScoreViewer({
             </button>
           </div>
 
-          {!continuousMode && pages.length > 1 && (
-            <div className="stepper-control" aria-label="Navigation par page">
+          {!isSplitMode && (
+            <>
+              {renderPageStepper()}
+
+              <ZoomControlBar
+                label="Zoom partition Verovio"
+                zoom={verovioZoom}
+                onChange={setVerovioZoom}
+              />
+
               <button
                 type="button"
-                disabled={currentPageIndex === 0}
-                onClick={() => setCurrentPageIndex((p) => Math.max(0, p - 1))}
-                aria-label="Page précédente"
+                className="icon-btn"
+                onClick={() => setDarkStandMode((d) => !d)}
+                title="Basculer le mode pupitre sombre"
+                aria-label="Mode pupitre sombre"
               >
-                <ChevronLeft size={14} />
+                {darkStandMode ? <Sun size={15} /> : <Moon size={15} />}
               </button>
-              <span className="stepper-label">
-                {currentPageIndex + 1} / {pages.length}
-              </span>
-              <button
-                type="button"
-                disabled={currentPageIndex >= pages.length - 1}
-                onClick={() =>
-                  setCurrentPageIndex((p) => Math.min(pages.length - 1, p + 1))
-                }
-                aria-label="Page suivante"
-              >
-                <ChevronRight size={14} />
-              </button>
-            </div>
+            </>
           )}
-
-          <div className="stepper-control" aria-label="Zoom partition">
-            <button
-              type="button"
-              onClick={() => setZoomPercent((z) => Math.max(60, z - 10))}
-              aria-label="Dézoomer"
-            >
-              <ZoomOut size={14} />
-            </button>
-            <span className="stepper-label">{zoomPercent}%</span>
-            <button
-              type="button"
-              onClick={() => setZoomPercent((z) => Math.min(180, z + 10))}
-              aria-label="Zoomer"
-            >
-              <ZoomIn size={14} />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setDarkStandMode((d) => !d)}
-            title="Basculer le mode pupitre sombre"
-            aria-label="Mode pupitre sombre"
-          >
-            {darkStandMode ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
 
           {verovioVersion && (
             <span className="verovio-badge">
@@ -434,8 +600,12 @@ export function ScoreViewer({
 
       {hasSourcePdf && rasterMode === "overlay" && (
         <div className="raster-overlay-toolbar">
+          <span className="pane-toolbar-title">
+            <FileImage size={13} /> Calque PDF
+          </span>
+
           <label className="slider-control">
-            <span>Opacité raster : {overlayOpacity} %</span>
+            <span>Opacité : {overlayOpacity} %</span>
             <input
               type="range"
               min={10}
@@ -457,11 +627,11 @@ export function ScoreViewer({
           </label>
 
           <label className="slider-control">
-            <span>Échelle raster : {overlayScale} %</span>
+            <span>Échelle PDF : {overlayScale} %</span>
             <input
               type="range"
-              min={70}
-              max={130}
+              min={60}
+              max={150}
               value={overlayScale}
               onChange={(e) => setOverlayScale(Number(e.target.value))}
             />
@@ -481,30 +651,65 @@ export function ScoreViewer({
         </div>
       )}
 
-      <div className="score-scroll-area">
-        {isLoading && (
+      {isLoading && (
+        <div className="score-scroll-area">
           <div className="score-state-card">
             Gravure de la partition avec Verovio WASM…
           </div>
-        )}
+        </div>
+      )}
 
-        {error && !isLoading && (
+      {error && !isLoading && (
+        <div className="score-scroll-area">
           <div className="score-state-card error">{error}</div>
-        )}
+        </div>
+      )}
 
-        {!isLoading && !error && visiblePageIndices.length > 0 && (
-          <div
-            className={
-              rasterMode === "split" && hasSourcePdf
-                ? "score-split-grid"
-                : "score-single-flow"
-            }
-          >
-            {rasterMode === "split" && hasSourcePdf && (
-              <div className="raster-column">
-                <div className="column-caption">
-                  Raster PDF original ({sourcePdfPages.length} page(s))
-                </div>
+      {canRenderContent && !isSplitMode && (
+        <div ref={singleViewportRef} className="score-scroll-area">
+          <div className="score-single-flow">{renderVerovioSheets()}</div>
+        </div>
+      )}
+
+      {canRenderContent && isSplitMode && (
+        <div className="score-split-grid">
+          <section className="viewer-pane" aria-label="Vue PDF original">
+            <div className="pane-toolbar">
+              <div className="pane-toolbar-left">
+                <span className="pane-toolbar-title">
+                  <FileImage size={14} /> PDF original ({sourcePdfPages.length}{" "}
+                  p.)
+                </span>
+                <button
+                  type="button"
+                  className={`btn-secondary-sm ${showRasterGuides ? "active-pill" : ""}`}
+                  onClick={() => onToggleRasterGuides(!showRasterGuides)}
+                  title="Afficher les portées détectées (bleu) et les lignes de coupe ONNX (ambre)"
+                >
+                  <ScanLine size={13} />
+                  Repères OMR
+                </button>
+              </div>
+              <div className="pane-toolbar-right">
+                <ZoomControlBar
+                  label="Zoom PDF original"
+                  zoom={rasterZoom}
+                  onChange={setRasterZoom}
+                />
+              </div>
+            </div>
+
+            <div
+              ref={splitRasterViewportRef}
+              className="pane-scroll-viewport"
+            >
+              <div
+                className="raster-column"
+                style={{
+                  width: `${rasterZoom}%`,
+                  minWidth: `${rasterZoom}%`,
+                }}
+              >
                 {sourcePdfPages.map((pdfPage) => (
                   <figure key={pdfPage.page_number} className="raster-page-card">
                     <img
@@ -515,87 +720,44 @@ export function ScoreViewer({
                   </figure>
                 ))}
               </div>
-            )}
+            </div>
+          </section>
+
+          <section className="viewer-pane" aria-label="Vue partition Verovio">
+            <div className="pane-toolbar">
+              <div className="pane-toolbar-left">
+                <span className="pane-toolbar-title">
+                  <Music size={14} /> Partition Verovio
+                </span>
+                {renderPageStepper()}
+              </div>
+              <div className="pane-toolbar-right">
+                <ZoomControlBar
+                  label="Zoom partition Verovio"
+                  zoom={verovioZoom}
+                  onChange={setVerovioZoom}
+                />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setDarkStandMode((d) => !d)}
+                  title="Basculer le mode pupitre sombre"
+                  aria-label="Mode pupitre sombre"
+                >
+                  {darkStandMode ? <Sun size={15} /> : <Moon size={15} />}
+                </button>
+              </div>
+            </div>
 
             <div
-              className="verovio-pages-stack"
-              style={
-                rasterMode === "split"
-                  ? undefined
-                  : {
-                      width: `${zoomPercent}%`,
-                      maxWidth: `${Math.max(100, zoomPercent)}%`,
-                    }
-              }
+              ref={splitVerovioViewportRef}
+              className="pane-scroll-viewport"
             >
-              {rasterMode === "split" && hasSourcePdf && (
-                <div className="column-caption">
-                  Partition reconnue (Verovio interactif)
-                </div>
-              )}
-
-              {visiblePageIndices.map((pageIdx) => {
-                const svgMarkup = pages[pageIdx];
-                const showCursor =
-                  cursorOverlay !== null && cursorOverlay.pageIndex === pageIdx;
-
-                return (
-                  <div
-                    key={pageIdx}
-                    ref={(el) => {
-                      pageRefs.current[pageIdx] = el;
-                    }}
-                    className={`verovio-page-sheet ${
-                      darkStandMode ? "dark-stand" : ""
-                    }`}
-                    onPointerDown={handleSvgPointerDown}
-                  >
-                    <div
-                      className="verovio-svg-host"
-                      dangerouslySetInnerHTML={{ __html: svgMarkup }}
-                    />
-
-                    {rasterMode === "overlay" && hasSourcePdf && (
-                      <div
-                        className="raster-overlay-layer"
-                        style={{
-                          opacity: overlayOpacity / 100,
-                          transform: `translateY(${overlayOffsetY}px) scale(${overlayScale / 100})`,
-                        }}
-                      >
-                        {continuousMode ? (
-                          sourcePdfPages.map((pdfPage) => (
-                            <img
-                              key={pdfPage.page_number}
-                              src={pdfPage.image_data_url}
-                              alt={`Raster superposé page ${pdfPage.page_number}`}
-                            />
-                          ))
-                        ) : sourcePdfPages[pageIdx] ? (
-                          <img
-                            src={sourcePdfPages[pageIdx].image_data_url}
-                            alt={`Raster superposé page ${pageIdx + 1}`}
-                          />
-                        ) : null}
-                      </div>
-                    )}
-
-                    {showCursor && cursorOverlay && (
-                      <div
-                        className="verovio-tempo-cursor"
-                        style={{
-                          transform: `translate3d(${cursorOverlay.x}px, ${cursorOverlay.top}px, 0)`,
-                          height: `${cursorOverlay.height}px`,
-                        }}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+              {renderVerovioSheets()}
             </div>
-          </div>
-        )}
-      </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
