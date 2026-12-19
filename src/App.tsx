@@ -617,12 +617,7 @@ export default function App() {
           );
         }
       } else {
-        // En mode Oreille : joue la note et place le marqueur de départ dessus.
-        tempo.seekToBeat(note.beatPosition);
-        await adapter.transportControl({
-          type: "seek_beat",
-          beat: note.beatPosition,
-        });
+        // En mode Oreille : simple clic joue uniquement la note (double-clic ou poignée rouge pour déplacer la barre).
         await adapter.playSingleNote(note.partId, note.midiPitch, 850);
       }
     },

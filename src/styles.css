@@ -816,25 +816,25 @@ select {
   display: flex;
   flex-direction: column;
   align-items: center;
-  pointer-events: auto;
-  cursor: ew-resize;
-  touch-action: none;
+  pointer-events: none;
   user-select: none;
   z-index: 12;
   will-change: transform;
 }
 
 .verovio-tempo-cursor .cursor-grab-handle {
-  width: 14px;
-  height: 12px;
-  margin-top: -10px;
-  border-radius: 4px 4px 7px 7px;
+  width: 16px;
+  height: 16px;
+  margin-top: -12px;
+  border-radius: 50%;
   background: #ef4444;
-  border: 1.5px solid #ffffff;
-  box-shadow: 0 2px 6px rgba(239, 68, 68, 0.55);
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 7px rgba(239, 68, 68, 0.55);
   flex-shrink: 0;
+  pointer-events: auto;
+  touch-action: none;
   cursor: grab;
-  transition: transform 0.12s ease, background-color 0.12s ease;
+  transition: transform 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .verovio-tempo-cursor .cursor-line {
@@ -843,28 +843,21 @@ select {
   border-radius: 2px;
   background: rgba(239, 68, 68, 0.88);
   box-shadow: 0 0 8px rgba(239, 68, 68, 0.45);
+  pointer-events: none;
   transition: width 0.12s ease, background-color 0.12s ease;
 }
 
-.verovio-tempo-cursor:hover .cursor-grab-handle {
-  transform: scale(1.16);
+.verovio-tempo-cursor .cursor-grab-handle:hover {
+  transform: scale(1.18);
   background: #dc2626;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25), 0 2px 8px rgba(239, 68, 68, 0.65);
 }
 
-.verovio-tempo-cursor:hover .cursor-line {
-  width: 4px;
-  background: rgba(239, 68, 68, 0.98);
-}
-
-.verovio-tempo-cursor.dragging,
 .verovio-tempo-cursor.dragging .cursor-grab-handle {
   cursor: grabbing;
-}
-
-.verovio-tempo-cursor.dragging .cursor-grab-handle {
   transform: scale(1.25);
   background: #b91c1c;
-  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.28);
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.3);
 }
 
 .verovio-tempo-cursor.dragging .cursor-line {

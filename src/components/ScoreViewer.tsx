@@ -582,7 +582,7 @@ export function ScoreViewer({
   };
 
   const handleCursorPointerDown = (
-    event: React.PointerEvent<HTMLDivElement>,
+    event: React.PointerEvent<HTMLSpanElement>,
   ) => {
     event.stopPropagation();
     event.preventDefault();
@@ -597,7 +597,7 @@ export function ScoreViewer({
   };
 
   const handleCursorPointerMove = (
-    event: React.PointerEvent<HTMLDivElement>,
+    event: React.PointerEvent<HTMLSpanElement>,
   ) => {
     if (!isDraggingCursorRef.current) return;
     event.preventDefault();
@@ -607,7 +607,7 @@ export function ScoreViewer({
     }
   };
 
-  const handleCursorPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+  const handleCursorPointerUp = (event: React.PointerEvent<HTMLSpanElement>) => {
     if (!isDraggingCursorRef.current) return;
     event.stopPropagation();
     const beat = resolveBeatFromClientPoint(event.clientX, event.clientY);
@@ -628,34 +628,47 @@ export function ScoreViewer({
 
   const handleSvgPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     const target = event.target as Element | null;
-    if (target?.closest(".verovio-tempo-cursor")) return;
+    if (target?.closest(".cursor-grab-handle")) return;
+
+    const noteGroup = target?.closest("g.note");
+    if (!noteGroup) return;
+
+    const noteId = noteGroup.getAttribute("id");
+    if (!noteId) return;
+
+    const entry = noteIndex.get(noteId);
+    if (!entry) return;
+
+    if (lastFlashedElRef.current) {
+      lastFlashedElRef.current.classList.remove("choral-note-flash");
+    }
+    noteGroup.classList.add("choral-note-flash");
+    lastFlashedElRef.current = noteGroup;
+
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    flashTimerRef.current = window.setTimeout(() => {
+      noteGroup.classList.remove("choral-note-flash");
+    }, 340);
+
+    onNoteTap(entry);
+  };
+
+  const handleSvgDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as Element | null;
+    if (target?.closest(".cursor-grab-handle")) return;
 
     const noteGroup = target?.closest("g.note");
     if (noteGroup) {
       const noteId = noteGroup.getAttribute("id");
-      if (!noteId) return;
-
-      const entry = noteIndex.get(noteId);
-      if (!entry) return;
-
-      if (lastFlashedElRef.current) {
-        lastFlashedElRef.current.classList.remove("choral-note-flash");
+      const entry = noteId ? noteIndex.get(noteId) : undefined;
+      if (entry) {
+        onSeekBeat(entry.beatPosition);
+        return;
       }
-      noteGroup.classList.add("choral-note-flash");
-      lastFlashedElRef.current = noteGroup;
-
-      if (flashTimerRef.current !== null) {
-        window.clearTimeout(flashTimerRef.current);
-      }
-      flashTimerRef.current = window.setTimeout(() => {
-        noteGroup.classList.remove("choral-note-flash");
-      }, 340);
-
-      onNoteTap(entry);
-      return;
     }
 
-    // Clic sur une mesure / portée (hors tête de note) : place directement le marqueur vertical à cet endroit.
     if (target?.closest("g.measure, g.system, svg")) {
       const beat = resolveBeatFromClientPoint(event.clientX, event.clientY);
       if (beat !== null) {
@@ -685,6 +698,7 @@ export function ScoreViewer({
             }}
             className={`verovio-page-sheet ${darkStandMode ? "dark-stand" : ""}`}
             onPointerDown={handleSvgPointerDown}
+            onDoubleClick={handleSvgDoubleClick}
           >
             <div
               className="verovio-svg-host"
@@ -724,16 +738,18 @@ export function ScoreViewer({
                   transform: `translate3d(${cursorOverlay.x}px, ${cursorOverlay.top}px, 0)`,
                   height: `${cursorOverlay.height}px`,
                 }}
-                role="slider"
-                aria-label="Position du marqueur de lecture"
-                aria-valuenow={Math.round(currentBeat * 10) / 10}
-                title="Glissez ce marqueur (ou cliquez sur une mesure) pour déplacer la tête de lecture"
-                onPointerDown={handleCursorPointerDown}
-                onPointerMove={handleCursorPointerMove}
-                onPointerUp={handleCursorPointerUp}
-                onPointerCancel={handleCursorPointerUp}
               >
-                <span className="cursor-grab-handle" />
+                <span
+                  className="cursor-grab-handle"
+                  role="slider"
+                  aria-label="Poignée du marqueur de lecture"
+                  aria-valuenow={Math.round(currentBeat * 10) / 10}
+                  title="Glissez cette poignée rouge (ou double-cliquez sur la partition) pour déplacer la lecture"
+                  onPointerDown={handleCursorPointerDown}
+                  onPointerMove={handleCursorPointerMove}
+                  onPointerUp={handleCursorPointerUp}
+                  onPointerCancel={handleCursorPointerUp}
+                />
                 <span className="cursor-line" />
               </div>
             )}
@@ -775,8 +791,8 @@ export function ScoreViewer({
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Mode Oreille — cliquez une note pour l'entendre, cliquez une mesure ou glissez le marqueur rouge pour déplacer la lecture."
-            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, ou glissez le marqueur rouge."}
+            ? "Mode Oreille — cliquez une note pour l'entendre, double-cliquez ou glissez la poignée rouge pour déplacer le marqueur."
+            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, ou glissez la poignée rouge."}
         </span>
 
         <div className="viewer-controls">
