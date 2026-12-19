@@ -133,7 +133,7 @@ export async function renderMusicXmlWithVerovio(
       for (const id of entry.off) {
         const start = onsetBeatById.get(id);
         if (start !== undefined && beat >= start) {
-          durationBeatById.set(id, Math.max(0.125, beat - start));
+          durationBeatById.set(id, Math.max(0.0625, beat - start));
         }
       }
     }
@@ -206,7 +206,7 @@ export async function renderMusicXmlWithVerovio(
           }
 
           const finalBeat = beatPosition ?? 0;
-          const finalDuration = Math.max(0.25, durationBeats ?? 1);
+          const finalDuration = Math.max(0.0625, durationBeats ?? 1);
           if (finalBeat + finalDuration > maxBeat) {
             maxBeat = finalBeat + finalDuration;
           }

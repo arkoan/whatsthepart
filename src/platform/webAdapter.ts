@@ -782,7 +782,7 @@ function parseWebMeasureFromXml(
     return { clef, keyFifths, timeBeats, timeBeatType, events };
   }
 
-  let divisions = 8;
+  let divisions = 48;
   const measures = Array.from(partEl.querySelectorAll(":scope > measure"));
   for (let i = 0; i < measures.length; i += 1) {
     const mEl = measures[i];
@@ -807,10 +807,11 @@ function parseWebMeasureFromXml(
     if (mNum === measureNumber) {
       const notes = Array.from(mEl.querySelectorAll(":scope > note"));
       for (const nEl of notes) {
+        if (nEl.querySelector(":scope > grace")) continue;
         const isRest = Boolean(nEl.querySelector(":scope > rest"));
         const isChord = Boolean(nEl.querySelector(":scope > chord"));
         const rawDur = Number(nEl.querySelector(":scope > duration")?.textContent) || divisions;
-        const durationTicks = Math.max(1, Math.round((rawDur * 8) / divisions));
+        const durationTicks = Math.max(1, Math.round((rawDur * 48) / divisions));
         const noteType = nEl.querySelector(":scope > type")?.textContent?.trim() || "quarter";
         const dots = nEl.querySelectorAll(":scope > dot").length;
         const step = nEl.querySelector(":scope > pitch > step")?.textContent?.trim() || "C";
@@ -819,6 +820,11 @@ function parseWebMeasureFromXml(
         const ties = Array.from(nEl.querySelectorAll(":scope > tie")).map((t) =>
           t.getAttribute("type"),
         );
+        const actualTxt = nEl.querySelector(":scope > time-modification > actual-notes")?.textContent;
+        const normalTxt = nEl.querySelector(":scope > time-modification > normal-notes")?.textContent;
+        const tAct = actualTxt ? Number(actualTxt) : null;
+        const tNorm = normalTxt ? Number(normalTxt) : null;
+        const validTup = tAct && tNorm && tAct > 0 && tNorm > 0 && tAct !== tNorm;
         events.push({
           is_rest: isRest,
           is_chord: isChord,
@@ -830,6 +836,8 @@ function parseWebMeasureFromXml(
           dots,
           tie_start: ties.includes("start"),
           tie_stop: ties.includes("stop"),
+          tuplet_actual: validTup ? tAct : null,
+          tuplet_normal: validTup ? tNorm : null,
         });
       }
       break;
@@ -849,21 +857,56 @@ function replaceWebMeasureInXml(
   if (!partEl) {
     throw new Error(`Pupitre ${partId} introuvable dans le MusicXML.`);
   }
-  let divisions = 8;
+  let divisions = 48;
   const measures = Array.from(partEl.querySelectorAll(":scope > measure"));
-  let targetMeasure: Element | null = null;
+  let targetIdx = -1;
   for (let i = 0; i < measures.length; i += 1) {
     const mEl = measures[i];
     const divTxt = mEl.querySelector("attributes > divisions")?.textContent;
     if (divTxt && Number(divTxt) > 0) divisions = Number(divTxt);
     const mNum = Number(mEl.getAttribute("number")) || i + 1;
     if (mNum === measureNumber) {
-      targetMeasure = mEl;
+      targetIdx = i;
       break;
     }
   }
-  if (!targetMeasure) {
+  if (targetIdx < 0) {
     throw new Error(`Mesure ${measureNumber} introuvable pour ${partId}.`);
+  }
+  const targetMeasure = measures[targetIdx];
+
+  const hasTuplet = events.some(
+    (ev) =>
+      ev.tuplet_actual &&
+      ev.tuplet_normal &&
+      ev.tuplet_actual > 0 &&
+      ev.tuplet_normal > 0 &&
+      ev.tuplet_actual !== ev.tuplet_normal,
+  );
+  const needDivUpscale = hasTuplet && divisions % 3 !== 0;
+  const effectiveDiv = needDivUpscale ? 48 : divisions;
+
+  if (needDivUpscale) {
+    let attrEl = targetMeasure.querySelector(":scope > attributes");
+    if (!attrEl) {
+      attrEl = doc.createElement("attributes");
+      targetMeasure.insertBefore(attrEl, targetMeasure.firstChild);
+    }
+    let divEl = attrEl.querySelector(":scope > divisions");
+    if (!divEl) {
+      divEl = doc.createElement("divisions");
+      attrEl.insertBefore(divEl, attrEl.firstChild);
+    }
+    divEl.textContent = String(effectiveDiv);
+
+    const nextMeasure = measures[targetIdx + 1];
+    if (nextMeasure && !nextMeasure.querySelector(":scope > attributes > divisions")) {
+      const restoreAttr = doc.createElement("attributes");
+      const restoreDiv = doc.createElement("divisions");
+      restoreDiv.textContent = String(divisions);
+      restoreAttr.appendChild(restoreDiv);
+      nextMeasure.insertBefore(restoreAttr, nextMeasure.firstChild);
+    }
   }
 
   for (const child of Array.from(targetMeasure.children)) {
@@ -872,8 +915,64 @@ function replaceWebMeasureInXml(
     }
   }
 
+  // Calcule les bornes <tuplet type="start|stop"/> pour séparer les triolets consécutifs.
+  const tupletStart = new Set<number>();
+  const tupletStop = new Set<number>();
+  let idx = 0;
+  while (idx < events.length) {
+    const ev = events[idx];
+    const isTup = Boolean(
+      ev.tuplet_actual &&
+        ev.tuplet_normal &&
+        ev.tuplet_actual > 0 &&
+        ev.tuplet_normal > 0 &&
+        ev.tuplet_actual !== ev.tuplet_normal,
+    );
+    if (!isTup) {
+      idx += 1;
+      continue;
+    }
+    const runStart = idx;
+    let runEnd = idx + 1;
+    while (
+      runEnd < events.length &&
+      events[runEnd].tuplet_actual === ev.tuplet_actual &&
+      events[runEnd].tuplet_normal === ev.tuplet_normal
+    ) {
+      runEnd += 1;
+    }
+    let cur = runStart;
+    while (cur < runEnd) {
+      let subEnd = runEnd;
+      if (ev.tuplet_actual === 3 && ev.tuplet_normal === 2) {
+        let sum = 0;
+        let maxEv = 0;
+        for (let k = cur; k < runEnd; k += 1) {
+          const t = events[k].is_chord && !events[k].is_rest ? 0 : events[k].duration_ticks;
+          sum += t;
+          maxEv = Math.max(maxEv, t);
+          if (
+            k - cur + 1 >= 2 &&
+            ((sum === 24 && maxEv <= 16) ||
+              (sum === 48 && maxEv <= 32) ||
+              (sum === 96 && maxEv <= 64) ||
+              sum === 192)
+          ) {
+            subEnd = k + 1;
+            break;
+          }
+        }
+      }
+      tupletStart.add(cur);
+      tupletStop.add(subEnd - 1);
+      cur = subEnd;
+    }
+    idx = runEnd;
+  }
+
   const barline = targetMeasure.querySelector(":scope > barline");
-  for (const ev of events) {
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
     const noteEl = doc.createElement("note");
     if (ev.is_chord && !ev.is_rest) {
       noteEl.appendChild(doc.createElement("chord"));
@@ -896,7 +995,9 @@ function replaceWebMeasureInXml(
       noteEl.appendChild(pitchEl);
     }
     const durEl = doc.createElement("duration");
-    durEl.textContent = String(Math.max(1, Math.round((ev.duration_ticks * divisions) / 8)));
+    durEl.textContent = String(
+      Math.max(1, Math.round((ev.duration_ticks * effectiveDiv) / 48)),
+    );
     noteEl.appendChild(durEl);
 
     if (!ev.is_rest) {
@@ -924,17 +1025,47 @@ function replaceWebMeasureInXml(
       noteEl.appendChild(doc.createElement("dot"));
     }
 
-    if (!ev.is_rest && (ev.tie_start || ev.tie_stop)) {
+    if (
+      ev.tuplet_actual &&
+      ev.tuplet_normal &&
+      ev.tuplet_actual > 0 &&
+      ev.tuplet_normal > 0 &&
+      ev.tuplet_actual !== ev.tuplet_normal
+    ) {
+      const tm = doc.createElement("time-modification");
+      const act = doc.createElement("actual-notes");
+      act.textContent = String(ev.tuplet_actual);
+      const norm = doc.createElement("normal-notes");
+      norm.textContent = String(ev.tuplet_normal);
+      tm.appendChild(act);
+      tm.appendChild(norm);
+      noteEl.appendChild(tm);
+    }
+
+    const hasTieNotations = !ev.is_rest && (ev.tie_start || ev.tie_stop);
+    const hasTupNotations = tupletStart.has(i) || tupletStop.has(i);
+    if (hasTieNotations || hasTupNotations) {
       const notations = doc.createElement("notations");
-      if (ev.tie_stop) {
+      if (!ev.is_rest && ev.tie_stop) {
         const t = doc.createElement("tied");
         t.setAttribute("type", "stop");
         notations.appendChild(t);
       }
-      if (ev.tie_start) {
+      if (!ev.is_rest && ev.tie_start) {
         const t = doc.createElement("tied");
         t.setAttribute("type", "start");
         notations.appendChild(t);
+      }
+      if (tupletStart.has(i)) {
+        const tp = doc.createElement("tuplet");
+        tp.setAttribute("type", "start");
+        tp.setAttribute("bracket", "yes");
+        notations.appendChild(tp);
+      }
+      if (tupletStop.has(i)) {
+        const tp = doc.createElement("tuplet");
+        tp.setAttribute("type", "stop");
+        notations.appendChild(tp);
       }
       noteEl.appendChild(notations);
     }

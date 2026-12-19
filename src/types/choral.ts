@@ -239,6 +239,8 @@ export interface EditableMeasureEvent {
   dots: number;
   tie_start: boolean;
   tie_stop: boolean;
+  tuplet_actual?: number | null;
+  tuplet_normal?: number | null;
 }
 
 export interface OmrReanalyzeCandidate {

@@ -349,6 +349,10 @@ pub struct EditableMeasureEvent {
     pub dots: u8,
     pub tie_start: bool,
     pub tie_stop: bool,
+    #[serde(default)]
+    pub tuplet_actual: Option<u8>,
+    #[serde(default)]
+    pub tuplet_normal: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

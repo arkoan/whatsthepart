@@ -195,8 +195,9 @@ pub fn build_musicxml_from_homr_parts(
 
             let has_events = measure.map(|m| !m.events.is_empty()).unwrap_or(false);
             if let Some(m) = measure {
-                for ev in &m.events {
-                    write_event_xml(&mut xml, ev);
+                let tuplet_flags = compute_tuplet_boundaries(&m.events);
+                for (ev, (t_start, t_stop, t_bracket)) in m.events.iter().zip(tuplet_flags) {
+                    write_event_xml(&mut xml, ev, t_start, t_stop, t_bracket);
                 }
             }
             if !has_events {
@@ -503,7 +504,7 @@ fn enforce_time_signature_integrity(
 
         for voice in parsed_parts.iter_mut() {
             if let Some(measure) = voice.get_mut(m_idx) {
-                repair_measure_duration(measure, target_ticks);
+                repair_measure_duration(measure, target_ticks, active_time_sig);
             }
         }
     }
@@ -729,10 +730,341 @@ fn set_group_duration(
     }
 }
 
-fn repair_measure_duration(measure: &mut ParsedMeasure, target_ticks: u32) {
+fn set_group_triplet(
+    events: &mut [MeasureEvent],
+    range: (usize, usize),
+    new_ticks: u32,
+    new_type: &'static str,
+    beam_state: Option<&'static str>,
+) {
+    for (offset, ev) in events[range.0..range.1].iter_mut().enumerate() {
+        match ev {
+            MeasureEvent::Note {
+                duration_ticks,
+                note_type,
+                dots,
+                tuplet,
+                beam,
+                ..
+            } => {
+                *duration_ticks = new_ticks;
+                *note_type = new_type;
+                *dots = 0;
+                *tuplet = Some((3, 2));
+                if offset == 0 && beam_state.is_some() {
+                    *beam = beam_state;
+                }
+            }
+            MeasureEvent::Rest {
+                duration_ticks,
+                note_type,
+                dots,
+                is_measure_rest,
+                tuplet,
+            } => {
+                *duration_ticks = new_ticks;
+                *note_type = new_type;
+                *dots = 0;
+                *is_measure_rest = false;
+                *tuplet = Some((3, 2));
+            }
+        }
+    }
+}
+
+fn group_tuplet(events: &[MeasureEvent], range: (usize, usize)) -> Option<(u32, u32)> {
+    match &events[range.0] {
+        MeasureEvent::Note { tuplet, .. } => *tuplet,
+        MeasureEvent::Rest { tuplet, .. } => *tuplet,
+    }
+}
+
+fn group_note_type_and_dots(events: &[MeasureEvent], range: (usize, usize)) -> (&'static str, u8) {
+    match &events[range.0] {
+        MeasureEvent::Note {
+            note_type, dots, ..
+        } => (*note_type, *dots),
+        MeasureEvent::Rest {
+            note_type, dots, ..
+        } => (*note_type, *dots),
+    }
+}
+
+fn group_beam(events: &[MeasureEvent], range: (usize, usize)) -> Option<&'static str> {
+    match &events[range.0] {
+        MeasureEvent::Note { beam, .. } => *beam,
+        MeasureEvent::Rest { .. } => None,
+    }
+}
+
+/// Passe 0A : répare les triolets partiellement annotés par `homr` (ex. `note_12, note_8, note_8`
+/// où le modèle a vu le triolet sur 1 ou 2 notes seulement, ou un unique `note_12` isolé créant
+/// un déficit de 8 ticks).
+fn recover_partial_tuplets(measure: &mut ParsedMeasure, target_ticks: u32) -> bool {
+    let actual = measure_events_ticks(&measure.events);
+    if actual == target_ticks {
+        return false;
+    }
+
+    let groups = event_group_ranges(&measure.events);
+    let has_any_triplet = groups
+        .iter()
+        .any(|&r| group_tuplet(&measure.events, r) == Some((3, 2)));
+    if !has_any_triplet {
+        return false;
+    }
+
+    // Cas 1 : dépassement — une ou deux notes normales adjacentes à un(e) note/silence en triolet
+    // devraient elles aussi appartenir au triolet (ex. 16+24+24 -> excédent 16 ; 16+16+24 -> excédent 8).
+    if actual > target_ticks {
+        let excess = actual - target_ticks;
+        // (normal_ticks, triplet_ticks, saving_per_note, note_type)
+        let specs: [(u32, u32, u32, &'static str); 3] = [
+            (48, 32, 16, "quarter"),
+            (24, 16, 8, "eighth"),
+            (12, 8, 4, "16th"),
+        ];
+
+        for &(norm_t, trip_t, saving, ntype) in &specs {
+            if excess == 0 || excess % saving != 0 {
+                continue;
+            }
+            let needed = (excess / saving) as usize;
+            if needed == 0 || needed > 2 {
+                continue;
+            }
+            for win_start in 0..groups.len().saturating_sub(2) {
+                let mut trip_count = 0usize;
+                let mut norm_positions: Vec<usize> = Vec::new();
+                let mut valid = true;
+                for offset in 0..3 {
+                    let r = groups[win_start + offset];
+                    let (nt, dots) = group_note_type_and_dots(&measure.events, r);
+                    let gt = group_duration_ticks(&measure.events, r);
+                    let tup = group_tuplet(&measure.events, r);
+                    if nt == ntype && dots == 0 && tup == Some((3, 2)) && gt == trip_t {
+                        trip_count += 1;
+                    } else if nt == ntype && dots == 0 && tup.is_none() && gt == norm_t {
+                        norm_positions.push(win_start + offset);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && trip_count >= 1 && norm_positions.len() == needed {
+                    let beam_this = matches!(ntype, "eighth" | "16th")
+                        && (0..3).all(|o| {
+                            matches!(measure.events[groups[win_start + o].0], MeasureEvent::Note { .. })
+                        });
+                    for offset in 0..3 {
+                        let r = groups[win_start + offset];
+                        let b = if beam_this {
+                            Some(match offset {
+                                0 => "begin",
+                                2 => "end",
+                                _ => "continue",
+                            })
+                        } else {
+                            None
+                        };
+                        set_group_triplet(&mut measure.events, r, trip_t, ntype, b);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Cas 2 : déficit — un unique événement marqué `tuplet=(3,2)` isolé qui, remis en durée normale,
+    // complète exactement la mesure (ex. 16 -> 24 comble un déficit de 8 ticks).
+    if actual < target_ticks {
+        let shortfall = target_ticks - actual;
+        let trip_indices: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(gi, &r)| {
+                if group_tuplet(&measure.events, r) == Some((3, 2)) {
+                    Some(gi)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if trip_indices.len() == 1 {
+            let gi = trip_indices[0];
+            let r = groups[gi];
+            let (nt, dots) = group_note_type_and_dots(&measure.events, r);
+            let gt = group_duration_ticks(&measure.events, r);
+            let restored = match (nt, dots, gt) {
+                ("eighth", 0, 16) => Some((24u32, "eighth")),
+                ("quarter", 0, 32) => Some((48u32, "quarter")),
+                ("16th", 0, 8) => Some((12u32, "16th")),
+                _ => None,
+            };
+            if let Some((norm_t, norm_type)) = restored {
+                if norm_t - gt == shortfall {
+                    set_group_duration(&mut measure.events, r, norm_t, norm_type, 0);
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Passe 0B : lorsqu'une mesure en signature simple déborde et contient un groupe de 3 figures
+/// égales (en priorité 3 croches/doubles ligaturées ensemble `begin -> continue -> end`),
+/// reconvertit ce groupe en triolet `3:2` au lieu de supprimer ou tronquer des notes.
+fn recover_untagged_triplets_on_overflow(
+    measure: &mut ParsedMeasure,
+    target_ticks: u32,
+    time_sig: (u8, u8),
+    beamed_only: bool,
+) -> bool {
+    let mut changed = false;
+    let is_compound = time_sig.1 == 8 && matches!(time_sig.0, 6 | 9 | 12);
+
+    loop {
+        let actual = measure_events_ticks(&measure.events);
+        if actual <= target_ticks {
+            break;
+        }
+        let excess = actual - target_ticks;
+        let groups = event_group_ranges(&measure.events);
+        if groups.len() < 3 {
+            break;
+        }
+
+        // Calcule la position cumulée en ticks de chaque groupe (pour vérifier l'alignement sur les temps).
+        let mut offsets = Vec::with_capacity(groups.len());
+        let mut cursor = 0u32;
+        for &r in &groups {
+            offsets.push(cursor);
+            cursor += group_duration_ticks(&measure.events, r);
+        }
+
+        // (normal_ticks, triplet_ticks, saving_for_3, note_type, beam_eligible, allow_in_compound)
+        let specs: [(u32, u32, u32, &'static str, bool, bool); 3] = [
+            (24, 16, 24, "eighth", true, false),
+            (12, 8, 12, "16th", true, true),
+            (48, 32, 48, "quarter", false, false),
+        ];
+
+        let mut best_window: Option<(usize, u32, &'static str, bool, i32)> = None;
+
+        for &(norm_t, trip_t, saving, ntype, beam_eligible, allow_in_compound) in &specs {
+            if is_compound && !allow_in_compound {
+                continue;
+            }
+            if beamed_only && !beam_eligible {
+                continue;
+            }
+            if excess < saving {
+                continue;
+            }
+            // Ne propose ce calibre de triolet que si l'excédent restant est exact ou multiple de ce triolet
+            // (ex. 1 triolet = 24t, 2 triolets = 48t).
+            if excess % saving != 0 {
+                continue;
+            }
+
+            let beat_unit = norm_t * 2; // 1 triolet de croches occupe 1 noire (48t), 1 triolet de noires occupe 1 blanche (96t).
+
+            for i in 0..=groups.len() - 3 {
+                let r0 = groups[i];
+                let r1 = groups[i + 1];
+                let r2 = groups[i + 2];
+
+                let ok_triple = [r0, r1, r2].iter().all(|&r| {
+                    let (nt, dots) = group_note_type_and_dots(&measure.events, r);
+                    nt == ntype
+                        && dots == 0
+                        && group_tuplet(&measure.events, r).is_none()
+                        && group_duration_ticks(&measure.events, r) == norm_t
+                });
+                if !ok_triple {
+                    continue;
+                }
+
+                let is_exact_3_beam = beam_eligible
+                    && group_beam(&measure.events, r0) == Some("begin")
+                    && group_beam(&measure.events, r1) == Some("continue")
+                    && group_beam(&measure.events, r2) == Some("end");
+
+                if beamed_only && !is_exact_3_beam {
+                    continue;
+                }
+
+                // Sans ligature explicite de 3, exige que le triolet commence sur un temps propre
+                // (et que ses 3 événements soient des notes, ou au moins 2 notes).
+                let note_count = [r0, r1, r2]
+                    .iter()
+                    .filter(|&&r| matches!(measure.events[r.0], MeasureEvent::Note { .. }))
+                    .count();
+                if note_count < 2 {
+                    continue;
+                }
+                let on_beat = offsets[i] % beat_unit == 0;
+                if !is_exact_3_beam && !on_beat {
+                    continue;
+                }
+
+                // Priorité aux triolets de 3 notes ligaturées ensemble sur le temps.
+                let mut score = 0i32;
+                if is_exact_3_beam {
+                    score += 50;
+                }
+                if on_beat {
+                    score += 20;
+                }
+                if note_count == 3 {
+                    score += 10;
+                }
+                if ntype == "eighth" {
+                    score += 8;
+                } else if ntype == "16th" {
+                    score += 5;
+                }
+                if best_window.map(|b| score > b.4).unwrap_or(true) {
+                    best_window = Some((i, trip_t, ntype, beam_eligible && note_count == 3, score));
+                }
+            }
+        }
+
+        let Some((win_start, trip_t, ntype, should_beam, _)) = best_window else {
+            break;
+        };
+
+        for offset in 0..3 {
+            let r = groups[win_start + offset];
+            let b = if should_beam {
+                Some(match offset {
+                    0 => "begin",
+                    2 => "end",
+                    _ => "continue",
+                })
+            } else {
+                None
+            };
+            set_group_triplet(&mut measure.events, r, trip_t, ntype, b);
+        }
+        changed = true;
+    }
+
+    changed
+}
+
+fn repair_measure_duration(measure: &mut ParsedMeasure, target_ticks: u32, time_sig: (u8, u8)) {
     if target_ticks == 0 {
         return;
     }
+
+    // Passe 0A : complète un triolet partiellement étiqueté (ou nettoie un triolet orphelin isolé).
+    let _ = recover_partial_tuplets(measure, target_ticks);
+
+    // Passe 0B (priorité haute) : 3 croches/doubles explicitement ligaturées en groupe de 3 sur mesure en dépassement.
+    let _ = recover_untagged_triplets_on_overflow(measure, target_ticks, time_sig, true);
 
     // 1. Traitement des mesures en dépassement (ex. 4.5 temps dans un 4/4).
     let actual = measure_events_ticks(&measure.events);
@@ -794,6 +1126,16 @@ fn repair_measure_duration(measure: &mut ParsedMeasure, target_ticks: u32) {
             if let Some(g_idx) = drop_group {
                 let range = groups[g_idx];
                 measure.events.drain(range.0..range.1);
+                repaired = true;
+            }
+        }
+
+        // Passe 1B-bis : détecte un triolet non ligaturé (ex. 3 noires en triolet ou 3 croches détachées
+        // sur un temps propre) avant de raccourcir/rogner des notes.
+        if !repaired {
+            if recover_untagged_triplets_on_overflow(measure, target_ticks, time_sig, false)
+                && measure_events_ticks(&measure.events) == target_ticks
+            {
                 repaired = true;
             }
         }
@@ -1484,7 +1826,83 @@ fn write_clef_xml(xml: &mut String, clef: ClefInfo) {
     xml.push_str("</clef>\n");
 }
 
-fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
+/// Calcule les bornes `<tuplet type="start|stop" bracket="yes|no"/>` pour chaque événement d'une
+/// mesure afin que Verovio grave systématiquement le chiffre `3` (et le crochet si nécessaire)
+/// et sépare proprement les triolets consécutifs (ex. 2 triolets de croches à la suite).
+fn compute_tuplet_boundaries(events: &[MeasureEvent]) -> Vec<(bool, bool, bool)> {
+    let mut flags = vec![(false, false, false); events.len()];
+    let groups = event_group_ranges(events);
+    let mut g_idx = 0usize;
+
+    while g_idx < groups.len() {
+        let Some((actual, normal)) = group_tuplet(events, groups[g_idx]) else {
+            g_idx += 1;
+            continue;
+        };
+
+        // Rassemble la séquence contiguë partageant le même ratio de n-olet.
+        let run_start = g_idx;
+        let mut run_end = g_idx + 1;
+        while run_end < groups.len() && group_tuplet(events, groups[run_end]) == Some((actual, normal))
+        {
+            run_end += 1;
+        }
+
+        // Découpe la séquence en groupes complets (ex. 48 ticks pour un triolet de croches, 96 pour un triolet de noires).
+        let mut cur = run_start;
+        while cur < run_end {
+            let mut sub_end = run_end;
+            if actual == 3 && normal == 2 {
+                // Cherche le plus petit préfixe (>= 2 événements) formant une unité métrique complète :
+                // 24t (triolet de doubles), 48t (triolet de croches ou noire+croche), 96t (triolet de noires), 192t (blanches).
+                let mut sum = 0u32;
+                let mut max_ev = 0u32;
+                for k in cur..run_end {
+                    let t = group_duration_ticks(events, groups[k]);
+                    sum += t;
+                    max_ev = max_ev.max(t);
+                    let len = k - cur + 1;
+                    if len >= 2
+                        && ((sum == 24 && max_ev <= 16)
+                            || (sum == 48 && max_ev <= 32)
+                            || (sum == 96 && max_ev <= 64)
+                            || sum == 192)
+                    {
+                        sub_end = k + 1;
+                        break;
+                    }
+                }
+            }
+
+            if sub_end > cur {
+                let first_ev_idx = groups[cur].0;
+                let last_ev_idx = groups[sub_end - 1].0;
+                let has_rest_or_unbeamed = (cur..sub_end).any(|k| match &events[groups[k].0] {
+                    MeasureEvent::Rest { .. } => true,
+                    MeasureEvent::Note {
+                        note_type, beam, ..
+                    } => !matches!(*note_type, "eighth" | "16th" | "32nd" | "64th") || beam.is_none(),
+                });
+                flags[first_ev_idx].0 = true;
+                flags[first_ev_idx].2 = has_rest_or_unbeamed;
+                flags[last_ev_idx].1 = true;
+            }
+            cur = sub_end;
+        }
+
+        g_idx = run_end;
+    }
+
+    flags
+}
+
+fn write_event_xml(
+    xml: &mut String,
+    event: &MeasureEvent,
+    tuplet_start: bool,
+    tuplet_stop: bool,
+    tuplet_bracket: bool,
+) {
     match event {
         MeasureEvent::Note {
             step,
@@ -1543,7 +1961,7 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
             if let Some(beam_state) = beam {
                 xml.push_str(&format!("<beam number=\"1\">{beam_state}</beam>"));
             }
-            if *tie_stop || *tie_start || *slur_stop || *slur_start {
+            if *tie_stop || *tie_start || *slur_stop || *slur_start || tuplet_start || tuplet_stop {
                 xml.push_str("<notations>");
                 if *tie_stop {
                     xml.push_str("<tied type=\"stop\"/>");
@@ -1556,6 +1974,15 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
                 }
                 if *slur_start {
                     xml.push_str("<slur type=\"start\" number=\"1\"/>");
+                }
+                if tuplet_start {
+                    xml.push_str(&format!(
+                        "<tuplet type=\"start\" bracket=\"{}\"/>",
+                        if tuplet_bracket { "yes" } else { "no" }
+                    ));
+                }
+                if tuplet_stop {
+                    xml.push_str("<tuplet type=\"stop\"/>");
                 }
                 xml.push_str("</notations>");
             }
@@ -1585,6 +2012,16 @@ fn write_event_xml(xml: &mut String, event: &MeasureEvent) {
                     "<time-modification><actual-notes>{actual}</actual-notes>\
                      <normal-notes>{normal}</normal-notes></time-modification>"
                 ));
+            }
+            if tuplet_start || tuplet_stop {
+                xml.push_str("<notations>");
+                if tuplet_start {
+                    xml.push_str("<tuplet type=\"start\" bracket=\"yes\"/>");
+                }
+                if tuplet_stop {
+                    xml.push_str("<tuplet type=\"stop\"/>");
+                }
+                xml.push_str("</notations>");
             }
             xml.push_str("</note>\n");
         }
@@ -1782,6 +2219,19 @@ pub fn extract_editable_measure_from_musicxml(
         let tie_stop =
             n_xml.contains("<tie type=\"stop\"") || n_xml.contains("<tied type=\"stop\"");
 
+        let (tuplet_actual, tuplet_normal) =
+            if let Some((tms, tme)) = find_xml_tag_range(n_xml, "time-modification", 0) {
+                let tm = &n_xml[tms..tme];
+                let act = xml_inner_text(tm, "actual-notes").and_then(|s| s.parse::<u8>().ok());
+                let norm = xml_inner_text(tm, "normal-notes").and_then(|s| s.parse::<u8>().ok());
+                match (act, norm) {
+                    (Some(a), Some(n)) if a > 0 && n > 0 && a != n => (Some(a), Some(n)),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+
         events.push(EditableMeasureEvent {
             is_rest,
             is_chord,
@@ -1793,6 +2243,8 @@ pub fn extract_editable_measure_from_musicxml(
             dots,
             tie_start,
             tie_stop,
+            tuplet_actual,
+            tuplet_normal,
         });
     }
 
@@ -1877,6 +2329,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots: 0,
                 tie_start: false,
                 tie_stop: false,
+                tuplet_actual: None,
+                tuplet_normal: None,
             }],
             false,
         );
@@ -1884,7 +2338,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
 
     let raw_ticks = measure_events_ticks(&measure.events);
     let naturally_exact = raw_ticks == target_ticks;
-    repair_measure_duration(&mut measure, target_ticks);
+    repair_measure_duration(&mut measure, target_ticks, time_sig);
 
     let mut single = vec![measure];
     convert_same_pitch_slurs_to_ties(&mut single);
@@ -1902,6 +2356,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 note_type,
                 dots,
                 is_chord,
+                tuplet,
                 tie_start,
                 tie_stop,
                 ..
@@ -1916,11 +2371,14 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots,
                 tie_start,
                 tie_stop,
+                tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
+                tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
             },
             MeasureEvent::Rest {
                 duration_ticks,
                 note_type,
                 dots,
+                tuplet,
                 ..
             } => EditableMeasureEvent {
                 is_rest: true,
@@ -1933,6 +2391,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots,
                 tie_start: false,
                 tie_stop: false,
+                tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
+                tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
             },
         })
         .collect();
@@ -1993,37 +2453,80 @@ pub fn replace_measure_in_musicxml(
     let mut rebuilt = String::new();
     rebuilt.push_str(open_tag);
     rebuilt.push('\n');
-    for attr in preserved_attributes {
-        rebuilt.push_str("      ");
-        rebuilt.push_str(attr.trim());
-        rebuilt.push('\n');
+
+    let has_tuplet = new_events.iter().any(|ev| {
+        matches!(
+            (ev.tuplet_actual, ev.tuplet_normal),
+            (Some(a), Some(n)) if a > 0 && n > 0 && a != n
+        )
+    });
+    let need_div_upscale = has_tuplet && ctx.divisions % 3 != 0;
+    let effective_divisions = if need_div_upscale {
+        DIVISIONS_PER_QUARTER
+    } else {
+        ctx.divisions
+    };
+
+    if preserved_attributes.is_empty() {
+        if need_div_upscale {
+            rebuilt.push_str(&format!(
+                "      <attributes><divisions>{effective_divisions}</divisions></attributes>\n"
+            ));
+        }
+    } else {
+        let mut div_injected = false;
+        for attr in preserved_attributes {
+            let mut block = attr.trim().to_string();
+            if need_div_upscale && !div_injected {
+                if let Some((ds, de)) = find_xml_tag_range(&block, "divisions", 0) {
+                    block.replace_range(ds..de, &format!("<divisions>{effective_divisions}</divisions>"));
+                } else if let Some(gt) = block.find('>') {
+                    block.insert_str(gt + 1, &format!("<divisions>{effective_divisions}</divisions>"));
+                }
+                div_injected = true;
+            }
+            rebuilt.push_str("      ");
+            rebuilt.push_str(&block);
+            rebuilt.push('\n');
+        }
     }
 
     let target_ticks = measure_duration_ticks((ctx.time_beats, ctx.time_beat_type));
     let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
 
     if new_events.is_empty() {
-        let dur_scaled = ((target_ticks as u64 * ctx.divisions as u64)
+        let dur_scaled = ((target_ticks as u64 * effective_divisions as u64)
             / DIVISIONS_PER_QUARTER as u64)
             .max(1);
         rebuilt.push_str(&format!(
             "      <note><rest measure=\"yes\"/><duration>{dur_scaled}</duration><voice>1</voice><type>whole</type></note>\n"
         ));
     } else {
+        let mut measure_events: Vec<MeasureEvent> = Vec::with_capacity(new_events.len());
         for ev in new_events {
-            let dur_scaled = ((ev.duration_ticks as u64 * ctx.divisions as u64
-                + (DIVISIONS_PER_QUARTER as u64 / 2))
-                / DIVISIONS_PER_QUARTER as u64)
-                .max(1);
-            let dots_xml = "<dot/>".repeat(ev.dots.min(2) as usize);
-
+            let tuplet = match (ev.tuplet_actual, ev.tuplet_normal) {
+                (Some(a), Some(n)) if a > 0 && n > 0 && a != n => Some((a as u32, n as u32)),
+                _ => None,
+            };
+            let note_type: &'static str = match ev.note_type.as_str() {
+                "whole" => "whole",
+                "half" => "half",
+                "quarter" => "quarter",
+                "eighth" => "eighth",
+                "16th" => "16th",
+                "32nd" => "32nd",
+                "64th" => "64th",
+                _ => "quarter",
+            };
             if ev.is_rest {
                 let is_whole_m = new_events.len() == 1 && ev.duration_ticks >= target_ticks;
-                rebuilt.push_str(&format!(
-                    "      <note><rest{}/><duration>{dur_scaled}</duration><voice>1</voice><type>{}</type>{dots_xml}</note>\n",
-                    if is_whole_m { " measure=\"yes\"" } else { "" },
-                    ev.note_type
-                ));
+                measure_events.push(MeasureEvent::Rest {
+                    duration_ticks: ev.duration_ticks.max(1),
+                    note_type,
+                    dots: ev.dots.min(2),
+                    is_measure_rest: is_whole_m,
+                    tuplet,
+                });
                 continue;
             }
 
@@ -2041,47 +2544,103 @@ pub fn replace_measure_in_musicxml(
                 .get(&(step_char, octave))
                 .copied()
                 .unwrap_or_else(|| key_signature_alter(ctx.key_fifths, step_char));
-            let acc_xml = if alter != expected_alter {
+            let accidental_display = if alter != expected_alter {
                 measure_accidentals.insert((step_char, octave), alter);
-                let name = match alter {
+                Some(match alter {
                     2 => "double-sharp",
                     1 => "sharp",
                     0 => "natural",
                     -1 => "flat",
                     -2 => "flat-flat",
                     _ => "natural",
-                };
-                format!("<accidental>{name}</accidental>")
+                })
             } else {
-                String::new()
+                None
             };
 
-            let chord_xml = if ev.is_chord { "<chord/>" } else { "" };
-            let alter_xml = if alter != 0 {
-                format!("<alter>{alter}</alter>")
-            } else {
-                String::new()
-            };
-            let tie_stop_xml = if ev.tie_stop { "<tie type=\"stop\"/>" } else { "" };
-            let tie_start_xml = if ev.tie_start { "<tie type=\"start\"/>" } else { "" };
+            measure_events.push(MeasureEvent::Note {
+                step: step_char,
+                alter,
+                octave,
+                duration_ticks: ev.duration_ticks.max(1),
+                note_type,
+                dots: ev.dots.min(2),
+                is_chord: ev.is_chord,
+                is_grace: false,
+                tuplet,
+                accidental_display,
+                beam: None,
+                slur_start: false,
+                slur_stop: false,
+                tie_start: ev.tie_start,
+                tie_stop: ev.tie_stop,
+            });
+        }
 
-            let mut notations = String::new();
-            if ev.tie_stop {
-                notations.push_str("<tied type=\"stop\"/>");
+        // Calcule les bornes de triolets (avant mise à l'échelle des ticks vers `effective_divisions`)
+        // et ligature proprement les groupes de croches/doubles en triolet.
+        let tuplet_flags = compute_tuplet_boundaries(&measure_events);
+        {
+            let mut beam_run: Vec<usize> = Vec::new();
+            let flush_beam_run = |evs: &mut [MeasureEvent], run: &mut Vec<usize>| {
+                if run.len() >= 2 {
+                    let last = run.len() - 1;
+                    for (pos, &idx) in run.iter().enumerate() {
+                        if let MeasureEvent::Note { beam, .. } = &mut evs[idx] {
+                            *beam = Some(if pos == 0 {
+                                "begin"
+                            } else if pos == last {
+                                "end"
+                            } else {
+                                "continue"
+                            });
+                        }
+                    }
+                }
+                run.clear();
+            };
+            for (idx, (t_start, t_stop, _)) in tuplet_flags.iter().enumerate() {
+                let beamable_tuplet = matches!(
+                    measure_events[idx],
+                    MeasureEvent::Note {
+                        note_type: "eighth" | "16th" | "32nd",
+                        tuplet: Some(_),
+                        is_chord: false,
+                        ..
+                    }
+                );
+                if *t_start {
+                    flush_beam_run(&mut measure_events, &mut beam_run);
+                }
+                if beamable_tuplet {
+                    beam_run.push(idx);
+                } else if !matches!(measure_events[idx], MeasureEvent::Note { is_chord: true, .. }) {
+                    flush_beam_run(&mut measure_events, &mut beam_run);
+                }
+                if *t_stop {
+                    flush_beam_run(&mut measure_events, &mut beam_run);
+                }
             }
-            if ev.tie_start {
-                notations.push_str("<tied type=\"start\"/>");
-            }
-            let notations_xml = if notations.is_empty() {
-                String::new()
-            } else {
-                format!("<notations>{notations}</notations>")
-            };
+            flush_beam_run(&mut measure_events, &mut beam_run);
+        }
 
-            rebuilt.push_str(&format!(
-                "      <note>{chord_xml}<pitch><step>{step_char}</step>{alter_xml}<octave>{octave}</octave></pitch><duration>{dur_scaled}</duration>{tie_stop_xml}{tie_start_xml}<voice>1</voice><type>{}</type>{dots_xml}{acc_xml}{notations_xml}</note>\n",
-                ev.note_type
-            ));
+        // Met à l'échelle `duration_ticks` vers `effective_divisions` si différent de 48.
+        if effective_divisions != DIVISIONS_PER_QUARTER {
+            for ev in &mut measure_events {
+                match ev {
+                    MeasureEvent::Note { duration_ticks, .. }
+                    | MeasureEvent::Rest { duration_ticks, .. } => {
+                        *duration_ticks = ((*duration_ticks as u64 * effective_divisions as u64
+                            + (DIVISIONS_PER_QUARTER as u64 / 2))
+                            / DIVISIONS_PER_QUARTER as u64)
+                            .max(1) as u32;
+                    }
+                }
+            }
+        }
+
+        for (ev, (t_start, t_stop, t_bracket)) in measure_events.iter().zip(tuplet_flags) {
+            write_event_xml(&mut rebuilt, ev, t_start, t_stop, t_bracket);
         }
     }
 
@@ -2092,10 +2651,29 @@ pub fn replace_measure_in_musicxml(
     }
     rebuilt.push_str("    </measure>");
 
+    let mut tail = xml[abs_me..].to_string();
+    if need_div_upscale {
+        // Si la mesure suivante dans le même `<part>` ne redéclare pas `<divisions>`,
+        // restaure l'ancien `<divisions>` afin de ne pas décaler le reste du morceau.
+        let part_end_rel = pe.saturating_sub(abs_me);
+        if let Some((nms, nme)) = find_xml_tag_range(&tail[..part_end_rel], "measure", 0) {
+            let next_m_slice = &tail[nms..nme];
+            if !next_m_slice.contains("<divisions>") {
+                if let Some(gt) = next_m_slice.find('>') {
+                    let insert_at = nms + gt + 1;
+                    tail.insert_str(
+                        insert_at,
+                        &format!("\n      <attributes><divisions>{}</divisions></attributes>", ctx.divisions),
+                    );
+                }
+            }
+        }
+    }
+
     let mut out = String::with_capacity(xml.len() + rebuilt.len());
     out.push_str(&xml[..abs_ms]);
     out.push_str(&rebuilt);
-    out.push_str(&xml[abs_me..]);
+    out.push_str(&tail);
     Ok(out)
 }
 
@@ -2356,11 +2934,153 @@ mod tests {
             dots: 0,
             tie_start: false,
             tie_stop: true,
+            tuplet_actual: None,
+            tuplet_normal: None,
         }];
         let updated = replace_measure_in_musicxml(xml, "P1", 2, &fixed).expect("replace M2");
         assert!(updated.contains("<step>A</step><octave>4</octave>")); // M1 intacte
         assert!(updated.contains("<step>C</step><alter>1</alter><octave>4</octave>"));
         assert!(!updated.contains("<accidental>sharp</accidental>")); // C# est dans l'armure 3#!
         assert!(updated.contains("<bar-style>light-heavy</bar-style>")); // barre finale préservée
+    }
+
+    #[test]
+    fn emits_tuplet_notations_and_splits_consecutive_triplets() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Soprano".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        let mut tokens = vec![
+            sym("clef_G2", ".", "."),
+            sym("keySignature_0", ".", "."),
+            sym("timeSignature/4", ".", "."),
+        ];
+        // Deux triolets de croches consécutifs + une blanche = 4 temps exacts.
+        for &(pitch, sl) in &[
+            ("G4", "beamStart"),
+            ("A4", "beamContinue"),
+            ("B4", "beamStop"),
+            ("C5", "beamStart"),
+            ("B4", "beamContinue"),
+            ("A4", "beamStop"),
+        ] {
+            let mut s = sym("note_12", pitch, "_");
+            s.slur = sl.to_string();
+            tokens.push(s);
+        }
+        tokens.push(sym("note_2", "G4", "_"));
+        tokens.push(sym("barline", ".", "."));
+
+        let (xml, _) = build_musicxml_from_homr_parts("Triplets", &parts, &[tokens], 100);
+        assert_eq!(xml.matches("<actual-notes>3</actual-notes>").count(), 6);
+        assert_eq!(xml.matches("<tuplet type=\"start\"").count(), 2);
+        assert_eq!(xml.matches("<tuplet type=\"stop\"/>").count(), 2);
+    }
+
+    #[test]
+    fn recovers_untagged_beamed_eighth_triplet_and_partial_triplet() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Soprano".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        // Mesure 1 : `homr` a manqué le chiffre `3` et émis 3 croches ligaturées (`note_8`) -> 4.5 temps en 4/4.
+        // Mesure 2 : `homr` n'a vu le triolet que sur la première note (`note_12, note_8, note_8`).
+        let mk_b = |r: &str, p: &str, b: &str| {
+            let mut s = sym(r, p, "_");
+            s.slur = b.to_string();
+            s
+        };
+        let tokens = vec![
+            sym("clef_G2", ".", "."),
+            sym("keySignature_0", ".", "."),
+            sym("timeSignature/4", ".", "."),
+            sym("note_4", "C4", "_"),
+            sym("note_4", "D4", "_"),
+            sym("note_4", "E4", "_"),
+            mk_b("note_8", "F4", "beamStart"),
+            mk_b("note_8", "G4", "beamContinue"),
+            mk_b("note_8", "A4", "beamStop"),
+            sym("barline", ".", "."),
+            mk_b("note_12", "G4", "beamStart"),
+            mk_b("note_8", "F4", "beamContinue"),
+            mk_b("note_8", "E4", "beamStop"),
+            sym("note_2.", "D4", "_"),
+            sym("barline", ".", "."),
+        ];
+
+        let (xml, _) = build_musicxml_from_homr_parts("TripletRecovery", &parts, &[tokens], 100);
+        // Les 6 notes des deux triolets doivent toutes être converties en `duration=16` + `<actual-notes>3</actual-notes>`.
+        assert_eq!(xml.matches("<duration>16</duration>").count(), 6, "xml={xml}");
+        assert_eq!(xml.matches("<actual-notes>3</actual-notes>").count(), 6, "xml={xml}");
+        assert_eq!(xml.matches("<tuplet type=\"start\"").count(), 2, "xml={xml}");
+        assert_eq!(xml.matches("<tuplet type=\"stop\"/>").count(), 2, "xml={xml}");
+    }
+
+    #[test]
+    fn extract_and_replace_measure_preserves_triplets_and_upscales_divisions() {
+        let xml = r#"<score-partwise version="3.1">
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let trip = |step: &str| EditableMeasureEvent {
+            is_rest: false,
+            is_chord: false,
+            step: step.to_string(),
+            alter: 0,
+            octave: 4,
+            duration_ticks: 16,
+            note_type: "eighth".to_string(),
+            dots: 0,
+            tie_start: false,
+            tie_stop: false,
+            tuplet_actual: Some(3),
+            tuplet_normal: Some(2),
+        };
+        let half = EditableMeasureEvent {
+            is_rest: false,
+            is_chord: false,
+            step: "G".to_string(),
+            alter: 0,
+            octave: 4,
+            duration_ticks: 144,
+            note_type: "half".to_string(),
+            dots: 1,
+            tie_start: false,
+            tie_stop: false,
+            tuplet_actual: None,
+            tuplet_normal: None,
+        };
+
+        let updated = replace_measure_in_musicxml(xml, "P1", 1, &[trip("E"), trip("F"), trip("G"), half])
+            .expect("replace M1 with triplet");
+        assert!(updated.contains("<divisions>48</divisions>"), "M1 doit passer à divisions=48");
+        assert!(updated.contains("<divisions>4</divisions>"), "M2 doit restaurer divisions=4");
+        assert_eq!(updated.matches("<actual-notes>3</actual-notes>").count(), 3);
+        assert_eq!(updated.matches("<tuplet type=\"start\"").count(), 1);
+        assert_eq!(updated.matches("<tuplet type=\"stop\"/>").count(), 1);
+
+        let reextracted = extract_editable_measure_from_musicxml(&updated, "P1", 1).expect("re-extract M1");
+        assert_eq!(reextracted.events.len(), 4);
+        assert_eq!(reextracted.events[0].tuplet_actual, Some(3));
+        assert_eq!(reextracted.events[0].duration_ticks, 16);
+        assert_eq!(reextracted.events[3].tuplet_actual, None);
     }
 }

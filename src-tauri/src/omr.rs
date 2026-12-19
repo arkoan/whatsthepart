@@ -1420,8 +1420,13 @@ fn summarize_editable_events(events: &[EditableMeasureEvent]) -> String {
                 _ => "32",
             };
             let dot = if ev.dots > 0 { "." } else { "" };
+            let tup = match (ev.tuplet_actual, ev.tuplet_normal) {
+                (Some(3), Some(2)) => "³".to_string(),
+                (Some(a), Some(n)) if a > 0 && n > 0 && a != n => format!("({a}:{n})"),
+                _ => String::new(),
+            };
             if ev.is_rest {
-                format!("Silence({dur_glyph}{dot})")
+                format!("Silence({dur_glyph}{dot}{tup})")
             } else {
                 let alt = match ev.alter {
                     2 => "##",
@@ -1431,7 +1436,7 @@ fn summarize_editable_events(events: &[EditableMeasureEvent]) -> String {
                     _ => "",
                 };
                 let ch = if ev.is_chord { "+" } else { "" };
-                format!("{ch}{}{alt}{}({dur_glyph}{dot})", ev.step, ev.octave)
+                format!("{ch}{}{alt}{}({dur_glyph}{dot}{tup})", ev.step, ev.octave)
             }
         })
         .collect::<Vec<_>>()
@@ -4220,9 +4225,12 @@ fn symbol_duration_ticks(rhythm: &str, expected_measure_ticks: u32) -> u32 {
 
 fn ticks_to_filled_rhythm(ticks: u32) -> Option<&'static str> {
     match ticks {
+        8 => Some("note_24"),
         12 => Some("note_16"),
+        16 => Some("note_12"),
         18 => Some("note_16."),
         24 => Some("note_8"),
+        32 => Some("note_6"),
         36 => Some("note_8."),
         48 => Some("note_4"),
         72 => Some("note_4."),
@@ -5199,6 +5207,66 @@ fn align_measure_noteheads_from_pixels(
                 if dot_candidates.len() == 1 {
                     let idx = dot_candidates[0];
                     symbols[idx].rhythm.push('.');
+                }
+            } else if sm.measure_ticks > target_ticks && n_filled >= 3 {
+                // Vérification d'un triolet manqué par `homr` lorsque K == N (toutes les têtes existent réellement
+                // dans le PDF mais la somme dépasse la mesure d'un multiple de 24t / 12t / 48t).
+                let mut excess = sm.measure_ticks - target_ticks;
+                let specs: [(&str, &str, u32); 3] = [
+                    ("note_8", "note_12", 24),
+                    ("note_16", "note_24", 12),
+                    ("note_4", "note_6", 48),
+                ];
+                let mut used = vec![false; n_filled];
+                for &(src_tok, dst_tok, saving) in &specs {
+                    while excess >= saving && excess % saving == 0 {
+                        let mut best_pos: Option<(usize, i32)> = None;
+                        for pos in 0..=n_filled - 3 {
+                            if used[pos] || used[pos + 1] || used[pos + 2] {
+                                continue;
+                            }
+                            let i0 = sm.filled_indices[pos];
+                            let i1 = sm.filled_indices[pos + 1];
+                            let i2 = sm.filled_indices[pos + 2];
+                            if symbols[i0].rhythm != src_tok
+                                || symbols[i1].rhythm != src_tok
+                                || symbols[i2].rhythm != src_tok
+                            {
+                                continue;
+                            }
+                            // Exige que les 3 notes soient contiguës dans la séquence (pas séparées par d'autres figures).
+                            if i1 != i0 + 1 || i2 != i1 + 1 {
+                                continue;
+                            }
+                            let mut score = 0i32;
+                            if symbols[i0].slur.contains("beamStart")
+                                && symbols[i1].slur.contains("beamContinue")
+                                && symbols[i2].slur.contains("beamStop")
+                            {
+                                score += 60;
+                            }
+                            // Régularité horizontale des 3 têtes dans le PDF (un triolet a des espacements très réguliers).
+                            let dx1 = (filled_heads[pos + 1].0 - filled_heads[pos].0).abs();
+                            let dx2 = (filled_heads[pos + 2].0 - filled_heads[pos + 1].0).abs();
+                            let max_dx = dx1.max(dx2).max(1.0);
+                            if (dx1 - dx2).abs() / max_dx <= 0.35 && max_dx <= 5.5 * unit {
+                                score += 20;
+                            }
+                            if score >= 20 && best_pos.map(|(_, bs)| score > bs).unwrap_or(true) {
+                                best_pos = Some((pos, score));
+                            }
+                        }
+                        if let Some((pos, _)) = best_pos {
+                            for k in 0..3 {
+                                let idx = sm.filled_indices[pos + k];
+                                symbols[idx].rhythm = dst_tok.to_string();
+                                used[pos + k] = true;
+                            }
+                            excess -= saving;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         } else if k_filled > 0

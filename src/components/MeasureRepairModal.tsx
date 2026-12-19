@@ -74,17 +74,21 @@ const STEP_FRENCH: Record<string, string> = {
 const SHARP_ORDER = ["F", "C", "G", "D", "A", "E", "B"];
 const FLAT_ORDER = ["B", "E", "A", "D", "G", "C", "F"];
 
+const DIVISIONS_PER_QUARTER = 48;
+const WHOLE_NOTE_TICKS = DIVISIONS_PER_QUARTER * 4; // 192
+
 const DURATION_CHOICES: {
   noteType: string;
   baseTicks: number;
   symbol: string;
   label: string;
 }[] = [
-  { noteType: "whole", baseTicks: 32, symbol: "𝅝", label: "Ronde" },
-  { noteType: "half", baseTicks: 16, symbol: "𝅗𝅥", label: "Blanche" },
-  { noteType: "quarter", baseTicks: 8, symbol: "♩", label: "Noire" },
-  { noteType: "eighth", baseTicks: 4, symbol: "♪", label: "Croche" },
-  { noteType: "16th", baseTicks: 2, symbol: "♬", label: "Double-croche" },
+  { noteType: "whole", baseTicks: 192, symbol: "𝅝", label: "Ronde" },
+  { noteType: "half", baseTicks: 96, symbol: "𝅗𝅥", label: "Blanche" },
+  { noteType: "quarter", baseTicks: 48, symbol: "♩", label: "Noire" },
+  { noteType: "eighth", baseTicks: 24, symbol: "♪", label: "Croche" },
+  { noteType: "16th", baseTicks: 12, symbol: "♬", label: "Double-croche" },
+  { noteType: "32nd", baseTicks: 6, symbol: "𝅘𝅥𝅯", label: "Triple-croche" },
 ];
 
 function defaultAlterForKey(step: string, keyFifths: number): number {
@@ -131,12 +135,24 @@ function formatKeyLabel(fifths: number): string {
   return `${Math.abs(fifths)} ♭`;
 }
 
-function computeDurationTicks(noteType: string, dots: number): number {
+function computeDurationTicks(
+  noteType: string,
+  dots: number,
+  tupletActual?: number | null,
+  tupletNormal?: number | null,
+): number {
   const found = DURATION_CHOICES.find((d) => d.noteType === noteType);
-  const base = found ? found.baseTicks : 8;
-  if (dots >= 2) return Math.round((base * 7) / 4);
-  if (dots === 1) return Math.round((base * 3) / 2);
-  return base;
+  let ticks = found ? found.baseTicks : DIVISIONS_PER_QUARTER;
+  if (dots >= 2) ticks = Math.round((ticks * 7) / 4);
+  else if (dots === 1) ticks = Math.round((ticks * 3) / 2);
+  if (tupletActual && tupletNormal && tupletActual > 0 && tupletNormal > 0 && tupletActual !== tupletNormal) {
+    ticks = Math.max(1, Math.round((ticks * tupletNormal) / tupletActual));
+  }
+  return ticks;
+}
+
+function isTripletEvent(ev: EditableMeasureEvent): boolean {
+  return ev.tuplet_actual === 3 && ev.tuplet_normal === 2;
 }
 
 function cloneEvents(events: EditableMeasureEvent[]): EditableMeasureEvent[] {
@@ -251,7 +267,7 @@ export function MeasureRepairModal({
   const expectedTicks = useMemo(() => {
     const beats = result?.time_beats ?? 4;
     const beatType = result?.time_beat_type ?? 4;
-    return Math.max(1, Math.round((beats * 32) / Math.max(1, beatType)));
+    return Math.max(1, Math.round((beats * WHOLE_NOTE_TICKS) / Math.max(1, beatType)));
   }, [result]);
 
   const currentTicks = useMemo(
@@ -265,7 +281,7 @@ export function MeasureRepairModal({
 
   const beatScale = useMemo(() => {
     const beatType = result?.time_beat_type ?? 4;
-    return 32 / Math.max(1, beatType);
+    return WHOLE_NOTE_TICKS / Math.max(1, beatType);
   }, [result]);
 
   const currentBeatsDisplay = (currentTicks / beatScale).toFixed(2).replace(/\.00$/, "");
@@ -285,7 +301,7 @@ export function MeasureRepairModal({
     if (draftEvents.length === 0) return;
 
     const quarterMs = (60 / Math.max(30, Math.min(220, bpm))) * 1000;
-    const tickMs = quarterMs / 8;
+    const tickMs = quarterMs / DIVISIONS_PER_QUARTER;
     setIsPlayingPreview(true);
 
     let cursorMs = 0;
@@ -412,11 +428,11 @@ export function MeasureRepairModal({
       draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
     const remaining = Math.max(0, expectedTicks - currentTicks);
     const defaultType =
-      remaining === 16
+      remaining === 96
         ? "half"
-        : remaining === 4
+        : remaining === 24
           ? "eighth"
-          : remaining === 2
+          : remaining === 12
             ? "16th"
             : "quarter";
     const newEv: EditableMeasureEvent = {
@@ -425,11 +441,13 @@ export function MeasureRepairModal({
       step: basePitch.step,
       alter: basePitch.alter,
       octave: basePitch.octave,
-      duration_ticks: computeDurationTicks(defaultType, 0),
+      duration_ticks: computeDurationTicks(defaultType, 0, null, null),
       note_type: defaultType,
       dots: 0,
       tie_start: false,
       tie_stop: false,
+      tuplet_actual: null,
+      tuplet_normal: null,
     };
     setDraftEvents((prev) => {
       const next = cloneEvents(prev);
@@ -443,26 +461,54 @@ export function MeasureRepairModal({
     if (!isRest) previewSingleNote(newEv);
   };
 
+  const addTripletGroup = () => {
+    const keyFifths = result?.key_fifths ?? 0;
+    const clef = result?.clef ?? "clef_G2";
+    const basePitch =
+      draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
+    const group: EditableMeasureEvent[] = [0, 1, 2].map(() => ({
+      is_rest: false,
+      is_chord: false,
+      step: basePitch.step,
+      alter: basePitch.alter,
+      octave: basePitch.octave,
+      duration_ticks: 16, // croche de triolet (3 × 16 = 48 = 1 noire)
+      note_type: "eighth",
+      dots: 0,
+      tie_start: false,
+      tie_stop: false,
+      tuplet_actual: 3,
+      tuplet_normal: 2,
+    }));
+    setDraftEvents((prev) => [...prev, ...group]);
+    previewSingleNote(group[0]);
+  };
+
   const fillRemainingWithRest = () => {
     let rem = expectedTicks - currentTicks;
     if (rem <= 0) return;
     const additions: EditableMeasureEvent[] = [];
-    const table: [number, string, number][] = [
-      [32, "whole", 0],
-      [24, "half", 1],
-      [16, "half", 0],
-      [12, "quarter", 1],
-      [8, "quarter", 0],
-      [6, "eighth", 1],
-      [4, "eighth", 0],
-      [2, "16th", 0],
+    const table: [number, string, number, number | null, number | null][] = [
+      [192, "whole", 0, null, null],
+      [144, "half", 1, null, null],
+      [96, "half", 0, null, null],
+      [72, "quarter", 1, null, null],
+      [48, "quarter", 0, null, null],
+      [36, "eighth", 1, null, null],
+      [32, "quarter", 0, 3, 2],
+      [24, "eighth", 0, null, null],
+      [18, "16th", 1, null, null],
+      [16, "eighth", 0, 3, 2],
+      [12, "16th", 0, null, null],
+      [8, "16th", 0, 3, 2],
+      [6, "32nd", 0, null, null],
     ];
-    for (const [ticks, noteType, dots] of table) {
+    for (const [ticks, noteType, dots, ta, tn] of table) {
       while (rem >= ticks) {
         additions.push({
           is_rest: true,
           is_chord: false,
-          step: "C",
+          step: "R",
           alter: 0,
           octave: 4,
           duration_ticks: ticks,
@@ -470,6 +516,8 @@ export function MeasureRepairModal({
           dots,
           tie_start: false,
           tie_stop: false,
+          tuplet_actual: ta,
+          tuplet_normal: tn,
         });
         rem -= ticks;
       }
@@ -808,6 +856,15 @@ export function MeasureRepairModal({
                 <button
                   type="button"
                   className="secondary-btn"
+                  onClick={addTripletGroup}
+                  title="Insère un triolet de 3 croches (1 temps)"
+                >
+                  <Plus size={14} />
+                  <span>Triolet</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
                   onClick={() => addEvent(true)}
                 >
                   <Plus size={14} />
@@ -930,6 +987,8 @@ export function MeasureRepairModal({
                             duration_ticks: computeDurationTicks(
                               nextType,
                               cur.dots,
+                              cur.tuplet_actual,
+                              cur.tuplet_normal,
                             ),
                           }));
                         }}
@@ -954,6 +1013,8 @@ export function MeasureRepairModal({
                               duration_ticks: computeDurationTicks(
                                 cur.note_type,
                                 nextDots,
+                                cur.tuplet_actual,
+                                cur.tuplet_normal,
                               ),
                             };
                           })
@@ -961,6 +1022,34 @@ export function MeasureRepairModal({
                         title="Pointée (×1,5)"
                       >
                         •
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`repair-mini-btn ${isTripletEvent(ev) ? "active" : ""}`}
+                        onClick={() =>
+                          updateEvent(idx, (cur) => {
+                            const enable = !isTripletEvent(cur);
+                            const ta = enable ? 3 : null;
+                            const tn = enable ? 2 : null;
+                            const nextDots = enable ? 0 : cur.dots;
+                            return {
+                              ...cur,
+                              dots: nextDots,
+                              tuplet_actual: ta,
+                              tuplet_normal: tn,
+                              duration_ticks: computeDurationTicks(
+                                cur.note_type,
+                                nextDots,
+                                ta,
+                                tn,
+                              ),
+                            };
+                          })
+                        }
+                        title="Triolet (3 pour 2)"
+                      >
+                        ³
                       </button>
 
                       {!ev.is_rest && (
