@@ -2229,17 +2229,30 @@ fn group_staves_into_systems(
                 systems.push(vec![idx + 1]);
             }
         }
-        // Répare une éventuelle coupure isolée de la barre gauche sur scan (ex. `[0], [1,2,3,4]`
-        // alors que l'écart vertical `0->1` est identique aux écarts internes `1->2->3->4`).
+        // Répare toute coupure de la barre verticale gauche sur un scan (ex. `[0], [1,2,3,4]`
+        // ou `[0,1], [2,3,4]` alors que l'écart vertical entre les deux blocs est strictement
+        // identique aux écarts internes d'un système, bien inférieur à l'écart inter-systèmes).
         let mut intra_gaps: Vec<u32> = Vec::new();
         for sys in &systems {
             for pair in sys.windows(2) {
                 intra_gaps.push(staves[pair[1]].y_top.saturating_sub(staves[pair[0]].y_bottom));
             }
         }
+        let max_all_gap = staves
+            .windows(2)
+            .map(|p| p[1].y_top.saturating_sub(p[0].y_bottom))
+            .max()
+            .unwrap_or(0);
         if !intra_gaps.is_empty() && systems.len() >= 2 {
             intra_gaps.sort_unstable();
             let median_intra = intra_gaps[intra_gaps.len() / 2].max(1);
+            let inter_mid = if (max_all_gap as f32) > (median_intra as f32) * 1.65 {
+                (median_intra + max_all_gap) / 2
+            } else {
+                ((median_intra as f32) * 1.45).round() as u32
+            };
+            let max_merge_gap = (((median_intra as f32) * 1.45).round() as u32).min(inter_mid);
+
             let mut merged: Vec<Vec<usize>> = Vec::with_capacity(systems.len());
             for sys in systems {
                 let should_merge = if let Some(prev) = merged.last() {
@@ -2253,12 +2266,9 @@ fn group_staves_into_systems(
                     let min_w = (staves[prev_last].x_max.saturating_sub(staves[prev_last].x_min))
                         .min(staves[cur_first].x_max.saturating_sub(staves[cur_first].x_min))
                         .max(1);
-                    let x_overlaps = overlap_hi > overlap_lo && (overlap_hi - overlap_lo) * 2 >= min_w;
-                    // Ne fusionne que si l'écart est typique d'un inter-portée interne ET si
-                    // au moins un des deux blocs est fragmentaire (ex. 1 portée détachée).
-                    gap <= ((median_intra as f32) * 1.45).round() as u32
-                        && x_overlaps
-                        && (prev.len() == 1 || sys.len() == 1)
+                    let x_overlaps =
+                        overlap_hi > overlap_lo && (overlap_hi - overlap_lo) * 100 >= min_w * 35;
+                    gap <= max_merge_gap && x_overlaps
                 } else {
                     false
                 };
@@ -6635,5 +6645,43 @@ mod tests {
         let bars = detect_internal_barlines_on_staff(&gray, w as u32, h as u32, &staff);
         assert_eq!(bars.len(), 1, "Expected only 1 internal barline, got {bars:?}");
         assert!((bars[0] as i32 - 450).abs() <= 2);
+    }
+
+    #[test]
+    fn group_staves_into_systems_merges_two_plus_three_split_on_broken_scan_barline() {
+        // Reproduit la page 3 / page 11 de *Human* : 10 portées (2 systèmes de 5 voix),
+        // avec une barre gauche continue partout SAUF une coupure de scan entre portée 1 et portée 2.
+        let w = 600usize;
+        let h = 1200usize;
+        let mut gray = vec![255u8; w * h];
+
+        let staff_tops: [u32; 10] = [50, 140, 230, 320, 410, 650, 740, 830, 920, 1010];
+        let mut staves = Vec::new();
+        for &yt in &staff_tops {
+            let line_ys = vec![yt, yt + 10, yt + 20, yt + 30, yt + 40];
+            for &ly in &line_ys {
+                for x in 50..550 {
+                    gray[(ly as usize) * w + x] = 20;
+                }
+            }
+            staves.push(DetectedStaff {
+                x_min: 50,
+                x_max: 550,
+                y_top: yt,
+                y_bottom: yt + 40,
+                line_ys,
+            });
+        }
+
+        // Barre verticale gauche reliant (0-1), (2-3-4) et (5-6-7-8-9), mais coupée entre 1 et 2.
+        for &(y0, y1) in &[(50usize, 180usize), (230, 450), (650, 1050)] {
+            for y in y0..=y1 {
+                gray[y * w + 50] = 15;
+                gray[y * w + 51] = 15;
+            }
+        }
+
+        let systems = group_staves_into_systems(&gray, w, h, &staves, 160);
+        assert_eq!(systems, vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9]]);
     }
 }
