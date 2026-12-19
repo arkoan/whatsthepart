@@ -1040,6 +1040,16 @@ fn rasterize_single_pdf_page<'a>(
     let systems =
         group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
     align_system_staff_horizontal_bounds(&mut staves, &systems, width);
+    if straighten_systems_in_page(
+        &mut gray,
+        width as usize,
+        height as usize,
+        &mut staves,
+        &systems,
+        threshold,
+    ) {
+        align_system_staff_horizontal_bounds(&mut staves, &systems, width);
+    }
     let systems_detected = systems.len();
     let preview_data_url =
         render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
@@ -1435,6 +1445,494 @@ fn deskew_gray_page_if_needed(
 
     *gray = rotated;
     true
+}
+
+/// Redresse individuellement chaque système (« ligne » regroupant toutes ses voix) pour corriger :
+/// 1. une inclinaison différentielle entre le haut et le bas d'une page scannée,
+/// 2. une courbure ou ondulation locale (reliure de livre ouvert, page gondolée) via un
+///    dé-gauchissement vertical doux guidé simultanément par toutes les lignes de portée du système.
+///
+/// Ne modifie aucun pixel sur les PDF vectoriels droits (`|angle| < 0.08°` et ondulation `< 1.5 px`).
+/// Conserve un alignement vertical rigoureux entre toutes les voix d'un même système.
+fn straighten_systems_in_page(
+    gray: &mut [u8],
+    width: usize,
+    height: usize,
+    staves: &mut [DetectedStaff],
+    systems: &[Vec<usize>],
+    threshold: u8,
+) -> bool {
+    if width < 200 || height < 100 || staves.is_empty() || systems.is_empty() {
+        return false;
+    }
+
+    // Calcule des bandes verticales strictement disjointes `[band_y0 .. band_y1)` pour chaque système.
+    let sys_spans: Vec<(usize, usize, f32)> = systems
+        .iter()
+        .map(|sys| {
+            let y_top = sys
+                .iter()
+                .map(|&i| staves[i].y_top as usize)
+                .min()
+                .unwrap_or(0);
+            let y_bot = sys
+                .iter()
+                .map(|&i| staves[i].y_bottom as usize)
+                .max()
+                .unwrap_or(0);
+            let avg_unit = sys.iter().map(|&i| staves[i].unit_size()).sum::<f32>()
+                / (sys.len().max(1) as f32);
+            (y_top, y_bot, avg_unit.max(8.0))
+        })
+        .collect();
+
+    let mut any_changed = false;
+
+    for (s_idx, sys) in systems.iter().enumerate() {
+        if sys.is_empty() {
+            continue;
+        }
+        let (sys_top, sys_bot, unit) = sys_spans[s_idx];
+        let pad = (unit * 4.2).round() as usize;
+        let band_y0 = if s_idx == 0 {
+            sys_top.saturating_sub(pad)
+        } else {
+            let prev_bot = sys_spans[s_idx - 1].1;
+            ((prev_bot + sys_top) / 2).min(sys_top.saturating_sub(4))
+        };
+        let band_y1 = if s_idx + 1 == systems.len() {
+            (sys_bot + pad).min(height)
+        } else {
+            let next_top = sys_spans[s_idx + 1].0;
+            ((sys_bot + next_top) / 2).max((sys_bot + 4).min(height))
+        };
+        if band_y1 <= band_y0 + 24 {
+            continue;
+        }
+
+        let sys_x_min = sys
+            .iter()
+            .map(|&i| staves[i].x_min as usize)
+            .min()
+            .unwrap_or(0)
+            .min(width.saturating_sub(1));
+        let sys_x_max = sys
+            .iter()
+            .map(|&i| staves[i].x_max as usize)
+            .max()
+            .unwrap_or(width)
+            .min(width);
+        if sys_x_max <= sys_x_min + 80 {
+            continue;
+        }
+
+        let mut band_changed = false;
+
+        // Étape A : redressement fin d'inclinaison propre à cette bande de système.
+        if deskew_system_band_if_needed(
+            gray,
+            width,
+            height,
+            band_y0,
+            band_y1,
+            sys_x_min,
+            sys_x_max,
+            threshold,
+        ) {
+            band_changed = true;
+            refine_system_staff_lines(gray, width, height, staves, sys, sys_x_min, sys_x_max, threshold);
+        }
+
+        // Étape B : dé-gauchissement vertical doux (courbure de reliure / page gondolée).
+        if dewarp_system_band_vertical_if_needed(
+            gray,
+            width,
+            height,
+            band_y0,
+            band_y1,
+            sys_x_min,
+            sys_x_max,
+            staves,
+            sys,
+            threshold,
+        ) {
+            band_changed = true;
+            refine_system_staff_lines(gray, width, height, staves, sys, sys_x_min, sys_x_max, threshold);
+        }
+
+        if band_changed {
+            for &si in sys {
+                let (nx0, nx1) = estimate_staff_horizontal_bounds(
+                    gray,
+                    width,
+                    height,
+                    &staves[si].line_ys,
+                    threshold,
+                );
+                staves[si].x_min = nx0;
+                staves[si].x_max = nx1;
+            }
+            any_changed = true;
+        }
+    }
+
+    any_changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deskew_system_band_if_needed(
+    gray: &mut [u8],
+    width: usize,
+    height: usize,
+    band_y0: usize,
+    band_y1: usize,
+    x_min: usize,
+    x_max: usize,
+    threshold: u8,
+) -> bool {
+    let band_h = band_y1 - band_y0;
+    let cx = ((x_min + x_max) as f32) * 0.5;
+    let cy = ((band_y0 + band_y1) as f32) * 0.5;
+    let clear_dy = (height / 500).clamp(3, 6);
+
+    let collect = |step_x: usize, step_y: usize| -> Vec<(f32, f32)> {
+        let mut pts = Vec::with_capacity(12_000);
+        let y_start = (band_y0 + clear_dy).min(band_y1);
+        let y_end = band_y1.saturating_sub(clear_dy);
+        let mut y = y_start;
+        while y < y_end {
+            let row = y * width;
+            let row_up = (y - clear_dy) * width;
+            let row_dn = (y + clear_dy) * width;
+            let mut x = x_min;
+            while x < x_max {
+                if gray[row + x] < threshold
+                    && (gray[row_up + x] >= threshold || gray[row_dn + x] >= threshold)
+                {
+                    pts.push((x as f32 - cx, y as f32 - cy));
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        pts
+    };
+
+    let coarse_pts = collect(3, 1);
+    if coarse_pts.len() < 250 {
+        return false;
+    }
+
+    let proj_variance = |pts: &[(f32, f32)], angle_deg: f32| -> f64 {
+        let slope = angle_deg.to_radians().tan();
+        let pad = ((x_max - x_min) as f32 * 0.05).ceil() as i32 + 4;
+        let bins = (band_h as i32 + 2 * pad) as usize;
+        let mut hist = vec![0u32; bins];
+        let offset = (band_h as f32) * 0.5 + (pad as f32);
+        for &(dx, dy) in pts {
+            let yp = (dy - dx * slope + offset).round() as isize;
+            if yp >= 0 && (yp as usize) < bins {
+                hist[yp as usize] += 1;
+            }
+        }
+        hist.iter().map(|&c| (c as f64) * (c as f64)).sum()
+    };
+
+    let zero_coarse = proj_variance(&coarse_pts, 0.0);
+    let mut best_coarse_ang = 0.0_f32;
+    let mut best_coarse = zero_coarse;
+    for step in -10i32..=10 {
+        let ang = (step as f32) * 0.20;
+        let v = proj_variance(&coarse_pts, ang);
+        if v > best_coarse {
+            best_coarse = v;
+            best_coarse_ang = ang;
+        }
+    }
+
+    let fine_pts = collect(2, 1);
+    let zero_fine = proj_variance(&fine_pts, 0.0);
+    let mut best_ang = best_coarse_ang;
+    let mut best_fine = proj_variance(&fine_pts, best_coarse_ang);
+    for step in -8i32..=8 {
+        let ang = best_coarse_ang + (step as f32) * 0.03;
+        let v = proj_variance(&fine_pts, ang);
+        if v > best_fine {
+            best_fine = v;
+            best_ang = ang;
+        }
+    }
+
+    if best_ang.abs() < 0.08 || best_fine < zero_fine * 1.06 {
+        return false;
+    }
+
+    let rad = best_ang.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let w_max = (width - 1) as f32;
+    let h_max = (height - 1) as f32;
+    let mut out_band = vec![255u8; band_h * width];
+
+    for by in 0..band_h {
+        let y = band_y0 + by;
+        let dy = y as f32 - cy;
+        let base_sx = cx - dy * sin_a;
+        let base_sy = cy + dy * cos_a;
+        let dst_row = by * width;
+        for x in 0..width {
+            let dx = x as f32 - cx;
+            let sx = base_sx + dx * cos_a;
+            let sy = base_sy + dx * sin_a;
+            if sx < 0.0 || sy < 0.0 || sx >= w_max || sy >= h_max {
+                continue;
+            }
+            let x0 = sx as usize;
+            let y0 = sy as usize;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let r0 = y0 * width;
+            let r1 = r0 + width;
+            let v00 = gray[r0 + x0] as f32;
+            let v10 = gray[r0 + x0 + 1] as f32;
+            let v01 = gray[r1 + x0] as f32;
+            let v11 = gray[r1 + x0 + 1] as f32;
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            out_band[dst_row + x] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    gray[band_y0 * width..band_y1 * width].copy_from_slice(&out_band);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dewarp_system_band_vertical_if_needed(
+    gray: &mut [u8],
+    width: usize,
+    height: usize,
+    band_y0: usize,
+    band_y1: usize,
+    x_min: usize,
+    x_max: usize,
+    staves: &[DetectedStaff],
+    sys: &[usize],
+    threshold: u8,
+) -> bool {
+    let ref_ys: Vec<usize> = sys
+        .iter()
+        .flat_map(|&si| staves[si].line_ys.iter().map(|&y| y as usize))
+        .collect();
+    if ref_ys.len() < 5 {
+        return false;
+    }
+
+    const NUM_SLICES: usize = 10;
+    let span_x = x_max.saturating_sub(x_min);
+    if span_x < NUM_SLICES * 24 {
+        return false;
+    }
+
+    let max_shift: i32 = 12;
+    let num_d = (2 * max_shift + 1) as usize;
+    let mut slice_cx = [0.0_f32; NUM_SLICES];
+    let mut raw_dy: [Option<f32>; NUM_SLICES] = [None; NUM_SLICES];
+
+    for k in 0..NUM_SLICES {
+        let sx0 = x_min + (span_x * k) / NUM_SLICES;
+        let sx1 = x_min + (span_x * (k + 1)) / NUM_SLICES;
+        slice_cx[k] = ((sx0 + sx1) as f32) * 0.5;
+
+        let mut scores = vec![0u64; num_d];
+        let mut best_idx = max_shift as usize;
+        let mut best_score = 0u64;
+        let mut sum_score = 0u64;
+
+        for (di, d) in (-max_shift..=max_shift).enumerate() {
+            let mut ink_sum = 0u64;
+            for &ry in &ref_ys {
+                let y = ry as i32 + d;
+                if y < 0 || (y as usize) >= height {
+                    continue;
+                }
+                let row = (y as usize) * width;
+                let mut x = sx0;
+                while x < sx1 {
+                    let px = gray[row + x];
+                    if px < threshold {
+                        ink_sum += (255u8.saturating_sub(px)) as u64;
+                    }
+                    x += 2;
+                }
+            }
+            scores[di] = ink_sum;
+            sum_score += ink_sum;
+            if ink_sum > best_score
+                || (ink_sum == best_score
+                    && d.abs() < (best_idx as i32 - max_shift).abs())
+            {
+                best_score = ink_sum;
+                best_idx = di;
+            }
+        }
+
+        let mean_score = (sum_score as f32) / (num_d.max(1) as f32);
+        if best_score > 0 && (best_score as f32) >= mean_score * 1.35 {
+            // Raffinement sous-pixel autour du pic `[best_idx - 1 ..= best_idx + 1]`.
+            let lo = best_idx.saturating_sub(1);
+            let hi = (best_idx + 1).min(num_d - 1);
+            let mut w_sum = 0.0_f32;
+            let mut d_sum = 0.0_f32;
+            for idx in lo..=hi {
+                let w = scores[idx] as f32;
+                w_sum += w;
+                d_sum += w * ((idx as i32 - max_shift) as f32);
+            }
+            let refined_d = if w_sum > 0.0 {
+                d_sum / w_sum
+            } else {
+                (best_idx as i32 - max_shift) as f32
+            };
+            raw_dy[k] = Some(refined_d);
+        }
+    }
+
+    // Remplit les tranches incertaines par interpolation à partir des voisines valides.
+    let valid_vals: Vec<f32> = raw_dy.iter().flatten().copied().collect();
+    if valid_vals.len() < NUM_SLICES / 2 {
+        return false;
+    }
+    let mut dy = [0.0_f32; NUM_SLICES];
+    for k in 0..NUM_SLICES {
+        if let Some(v) = raw_dy[k] {
+            dy[k] = v;
+        } else {
+            let left = (0..k).rev().find_map(|i| raw_dy[i].map(|v| (i, v)));
+            let right = ((k + 1)..NUM_SLICES).find_map(|i| raw_dy[i].map(|v| (i, v)));
+            dy[k] = match (left, right) {
+                (Some((li, lv)), Some((ri, rv))) => {
+                    let t = ((k - li) as f32) / ((ri - li) as f32);
+                    lv + (rv - lv) * t
+                }
+                (Some((_, lv)), None) => lv,
+                (None, Some((_, rv))) => rv,
+                (None, None) => 0.0,
+            };
+        }
+    }
+
+    // Centre par rapport à la médiane pour éviter un décalage global inutile.
+    let mut sorted_dy = dy.to_vec();
+    sorted_dy.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_dy = sorted_dy[sorted_dy.len() / 2];
+    for v in &mut dy {
+        *v -= median_dy;
+    }
+
+    // Garantit la continuité physique (pas de saut brutal > 4 px entre deux tranches adjacentes).
+    for k in 1..NUM_SLICES {
+        let diff = dy[k] - dy[k - 1];
+        if diff.abs() > 4.0 {
+            dy[k] = dy[k - 1] + diff.clamp(-4.0, 4.0);
+        }
+    }
+
+    let min_dy = dy.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_dy = dy.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_abs = min_dy.abs().max(max_dy.abs());
+    let span_dy = max_dy - min_dy;
+    if max_abs < 1.5 || span_dy < 2.0 {
+        return false;
+    }
+
+    // Pré-calcule le décalage vertical `shift_x[x]` par interpolation linéaire par morceaux.
+    let mut shift_x = vec![0.0_f32; width];
+    for (x, slot) in shift_x.iter_mut().enumerate() {
+        let xf = x as f32;
+        if xf <= slice_cx[0] {
+            *slot = dy[0];
+        } else if xf >= slice_cx[NUM_SLICES - 1] {
+            *slot = dy[NUM_SLICES - 1];
+        } else {
+            let mut seg = 0usize;
+            while seg + 1 < NUM_SLICES && slice_cx[seg + 1] < xf {
+                seg += 1;
+            }
+            let x0 = slice_cx[seg];
+            let x1 = slice_cx[seg + 1];
+            let t = ((xf - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+            *slot = dy[seg] + (dy[seg + 1] - dy[seg]) * t;
+        }
+    }
+
+    let band_h = band_y1 - band_y0;
+    let h_max = (height - 1) as f32;
+    let mut out_band = vec![255u8; band_h * width];
+
+    for by in 0..band_h {
+        let y = (band_y0 + by) as f32;
+        let dst_row = by * width;
+        for x in 0..width {
+            let sy = y + shift_x[x];
+            if sy < 0.0 || sy >= h_max {
+                continue;
+            }
+            let y0 = sy as usize;
+            let fy = sy - y0 as f32;
+            let v0 = gray[y0 * width + x] as f32;
+            let v1 = gray[(y0 + 1) * width + x] as f32;
+            out_band[dst_row + x] = (v0 + (v1 - v0) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    gray[band_y0 * width..band_y1 * width].copy_from_slice(&out_band);
+    true
+}
+
+/// Recalibre au pixel près les 5 lignes `line_ys`, `y_top` et `y_bottom` de chaque portée d'un
+/// système après redressement / dé-gauchissement local.
+#[allow(clippy::too_many_arguments)]
+fn refine_system_staff_lines(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    staves: &mut [DetectedStaff],
+    sys: &[usize],
+    x_min: usize,
+    x_max: usize,
+    threshold: u8,
+) {
+    let x0 = x_min.min(width.saturating_sub(1));
+    let x1 = x_max.min(width);
+    if x1 <= x0 + 20 {
+        return;
+    }
+
+    for &si in sys {
+        let st = &mut staves[si];
+        let mut new_ys = Vec::with_capacity(st.line_ys.len());
+        for &old_y in &st.line_ys {
+            let y_lo = (old_y as usize).saturating_sub(6);
+            let y_hi = ((old_y as usize) + 6).min(height.saturating_sub(1));
+            let mut best_y = old_y as usize;
+            let mut best_ink = 0usize;
+            for y in y_lo..=y_hi {
+                let row = &gray[y * width + x0..y * width + x1];
+                let ink = row.iter().filter(|&&px| px < threshold).count();
+                if ink > best_ink {
+                    best_ink = ink;
+                    best_y = y;
+                }
+            }
+            new_ys.push(best_y as u32);
+        }
+        if new_ys.len() == 5 && new_ys.windows(2).all(|w| w[1] > w[0] + 2) {
+            st.y_top = new_ys[0];
+            st.y_bottom = new_ys[4];
+            st.line_ys = new_ys;
+        }
+    }
 }
 
 /// Détection par projection horizontale des groupes de 5 lignes parallèles (portées musicales)
@@ -5935,5 +6433,86 @@ mod tests {
         // Systèmes 2 & 3 : la vraie modulation à -2 bémols est intégralement préservée
         assert_eq!(sys2[0][1].rhythm, "keySignature_-2");
         assert_eq!(sys3[3][1].rhythm, "keySignature_-2");
+    }
+
+    #[test]
+    fn per_system_straightening_flattens_warped_curved_multi_voice_scan() {
+        // Génère un système choral 2 voix subissant une courbure parabolique de reliure de 8 px
+        // (les bords gauche et droit plongent vers le bas par rapport au centre) et vérifie que
+        // `straighten_systems_in_page` remet toutes les lignes rigoureusement à l'horizontale (< 1.5 px).
+        let w = 1200usize;
+        let h = 500usize;
+        let mut gray = vec![255u8; w * h];
+        let cx = (w as f32) * 0.5;
+        let half_w = 500.0_f32;
+        let staff1_ys = [120u32, 136, 152, 168, 184];
+        let staff2_ys = [280u32, 296, 312, 328, 344];
+
+        let warp_dy = |x: usize| -> f32 {
+            let t = ((x as f32) - cx) / half_w; // -1..+1
+            8.0 * t * t - 2.5
+        };
+
+        for x in 100..(w - 100) {
+            let off = warp_dy(x);
+            for &by in staff1_ys.iter().chain(staff2_ys.iter()) {
+                let yf = (by as f32) + off;
+                let yi = yf.round() as isize;
+                for dy in -1isize..=1 {
+                    let yy = yi + dy;
+                    if yy >= 0 && (yy as usize) < h {
+                        gray[(yy as usize) * w + x] = 15;
+                    }
+                }
+            }
+        }
+
+        let mut staves = vec![
+            DetectedStaff {
+                x_min: 100,
+                x_max: (w - 100) as u32,
+                y_top: staff1_ys[0],
+                y_bottom: staff1_ys[4],
+                line_ys: staff1_ys.to_vec(),
+            },
+            DetectedStaff {
+                x_min: 100,
+                x_max: (w - 100) as u32,
+                y_top: staff2_ys[0],
+                y_bottom: staff2_ys[4],
+                line_ys: staff2_ys.to_vec(),
+            },
+        ];
+        let systems = vec![vec![0, 1]];
+        let thr = compute_otsu_threshold(&gray);
+
+        let changed = straighten_systems_in_page(&mut gray, w, h, &mut staves, &systems, thr);
+        assert!(changed, "Expected per-system dewarping to flatten curved scan");
+
+        // Vérifie que la ligne 0 de la portée 1 est maintenant à la même ordonnée à gauche, au centre et à droite.
+        let measure_line_y = |x_start: usize, x_end: usize, ref_y: u32| -> f32 {
+            let mut sum_y = 0.0_f32;
+            let mut cnt = 0.0_f32;
+            let y_lo = (ref_y as usize).saturating_sub(8);
+            let y_hi = ((ref_y as usize) + 8).min(h - 1);
+            for y in y_lo..=y_hi {
+                for x in x_start..x_end {
+                    if gray[y * w + x] < thr {
+                        sum_y += y as f32;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            assert!(cnt > 0.0, "Line ink missing after dewarping");
+            sum_y / cnt
+        };
+
+        let y_left = measure_line_y(130, 210, staves[0].line_ys[0]);
+        let y_mid = measure_line_y(560, 640, staves[0].line_ys[0]);
+        let y_right = measure_line_y(990, 1070, staves[0].line_ys[0]);
+        assert!(
+            (y_left - y_mid).abs() <= 1.5 && (y_right - y_mid).abs() <= 1.5,
+            "Expected flat dewarped staff line, got left={y_left:.2}, mid={y_mid:.2}, right={y_right:.2}"
+        );
     }
 }
