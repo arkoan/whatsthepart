@@ -24,8 +24,9 @@ const STORAGE_BOOKS_KEY = "choralreader.books.v1";
 const STORAGE_PROJECTS_KEY = "choralreader.projects.v1";
 
 interface ActiveVoice {
-  oscillator: OscillatorNode;
+  oscillators: OscillatorNode[];
   gain: GainNode;
+  releaseSec: number;
   timeoutId?: number;
 }
 
@@ -53,11 +54,105 @@ function computeGainForPart(
   return mode === "mute" ? 0.0 : 0.79;
 }
 
-function programToOscillatorType(program: number): OscillatorType {
-  if (program === 19) return "sine"; // Orgue doux
-  if (program === 52 || program === 53) return "triangle"; // Chœur / Voix
-  if (program === 48) return "sawtooth"; // Cordes
-  return "triangle"; // Piano doux par défaut
+interface WebTimbreProfile {
+  oscType: OscillatorType;
+  detunesCents: number[];
+  subOctaveGain: number;
+  filterType: BiquadFilterType;
+  filterFreq: number;
+  filterQ: number;
+  attackSec: number;
+  decaySec: number;
+  sustainRatio: number;
+  releaseSec: number;
+  vibratoHz: number;
+  vibratoCents: number;
+}
+
+function getWebTimbreProfile(program: number): WebTimbreProfile {
+  if (program === 19) {
+    // Orgue doux : tenue plate sans vibrato + sous-octave
+    return {
+      oscType: "sawtooth",
+      detunesCents: [0, 1200],
+      subOctaveGain: 0.25,
+      filterType: "lowpass",
+      filterFreq: 1800,
+      filterQ: 0.8,
+      attackSec: 0.016,
+      decaySec: 0.05,
+      sustainRatio: 0.92,
+      releaseSec: 0.08,
+      vibratoHz: 0,
+      vibratoCents: 0,
+    };
+  }
+  if (program === 52) {
+    // Chœur Aah : formant brillant ouvert + vibrato choral
+    return {
+      oscType: "sawtooth",
+      detunesCents: [-5, 5],
+      subOctaveGain: 0,
+      filterType: "bandpass",
+      filterFreq: 950,
+      filterQ: 1.4,
+      attackSec: 0.07,
+      decaySec: 0.12,
+      sustainRatio: 0.88,
+      releaseSec: 0.22,
+      vibratoHz: 5.3,
+      vibratoCents: 10,
+    };
+  }
+  if (program === 53) {
+    // Voix Ooh : formant fermé rond + vibrato doux
+    return {
+      oscType: "triangle",
+      detunesCents: [-4, 4],
+      subOctaveGain: 0,
+      filterType: "lowpass",
+      filterFreq: 520,
+      filterQ: 1.2,
+      attackSec: 0.09,
+      decaySec: 0.12,
+      sustainRatio: 0.9,
+      releaseSec: 0.24,
+      vibratoHz: 4.9,
+      vibratoCents: 8,
+    };
+  }
+  if (program === 48) {
+    // Cordes : attaque lente d'archet + 3 dents de scie désaccordées
+    return {
+      oscType: "sawtooth",
+      detunesCents: [-9, 0, 9],
+      subOctaveGain: 0,
+      filterType: "lowpass",
+      filterFreq: 2400,
+      filterQ: 0.7,
+      attackSec: 0.13,
+      decaySec: 0.15,
+      sustainRatio: 0.85,
+      releaseSec: 0.3,
+      vibratoHz: 5.8,
+      vibratoCents: 8,
+    };
+  }
+  // Piano acoustique : attaque percussive + décroissance naturelle
+  return {
+    oscType: "triangle",
+    detunesCents: [-2, 2],
+    subOctaveGain: 0,
+    filterType: "lowpass",
+    filterFreq: 3200,
+    filterQ: 0.6,
+    attackSec: 0.004,
+    decaySec: 0.55,
+    sustainRatio: 0.12,
+    releaseSec: 0.11,
+    vibratoHz: 0,
+    vibratoCents: 0,
+  };
 }
 
 export class WebAdapter implements PlatformAdapter {
@@ -138,25 +233,80 @@ export class WebAdapter implements PlatformAdapter {
     const voiceKey = `${partId}:${shifted}`;
     this.releaseVoiceKey(voiceKey, true);
 
-    const osc = ctx.createOscillator();
+    const profile = getWebTimbreProfile(gmProgram);
+    const baseFreq = midiToFrequency(shifted);
+    const now = ctx.currentTime;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = profile.filterType;
+    filter.frequency.setValueAtTime(profile.filterFreq, now);
+    filter.Q.setValueAtTime(profile.filterQ, now);
+
     const envGain = ctx.createGain();
     const partGain = this.getOrCreatePartGain(partId);
     this.applyWebMixGains();
 
-    osc.type = programToOscillatorType(gmProgram);
-    osc.frequency.setValueAtTime(midiToFrequency(shifted), ctx.currentTime);
+    const oscillators: OscillatorNode[] = [];
+    const perOscScale = 1 / Math.max(1, profile.detunesCents.length);
 
-    const peak = 0.24 * velocityScale;
-    const now = ctx.currentTime;
+    let lfo: OscillatorNode | null = null;
+    let lfoGain: GainNode | null = null;
+    if (profile.vibratoHz > 0 && profile.vibratoCents > 0) {
+      lfo = ctx.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.setValueAtTime(profile.vibratoHz, now);
+      lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(0, now);
+      lfoGain.gain.linearRampToValueAtTime(profile.vibratoCents, now + 0.18);
+      lfo.connect(lfoGain);
+      lfo.start(now);
+      oscillators.push(lfo);
+    }
+
+    for (const detune of profile.detunesCents) {
+      const osc = ctx.createOscillator();
+      osc.type = profile.oscType;
+      osc.frequency.setValueAtTime(baseFreq, now);
+      osc.detune.setValueAtTime(detune, now);
+      if (lfoGain) {
+        lfoGain.connect(osc.detune);
+      }
+      const oscGain = ctx.createGain();
+      oscGain.gain.setValueAtTime(perOscScale, now);
+      osc.connect(oscGain);
+      oscGain.connect(filter);
+      osc.start(now);
+      oscillators.push(osc);
+    }
+
+    if (profile.subOctaveGain > 0) {
+      const subOsc = ctx.createOscillator();
+      subOsc.type = "sine";
+      subOsc.frequency.setValueAtTime(baseFreq * 0.5, now);
+      const subGain = ctx.createGain();
+      subGain.gain.setValueAtTime(profile.subOctaveGain, now);
+      subOsc.connect(subGain);
+      subGain.connect(filter);
+      subOsc.start(now);
+      oscillators.push(subOsc);
+    }
+
+    const peak = 0.26 * velocityScale;
     envGain.gain.setValueAtTime(0.0001, now);
-    envGain.gain.linearRampToValueAtTime(peak, now + 0.018);
-    envGain.gain.exponentialRampToValueAtTime(peak * 0.65, now + 0.16);
+    envGain.gain.linearRampToValueAtTime(peak, now + profile.attackSec);
+    envGain.gain.exponentialRampToValueAtTime(
+      Math.max(0.0001, peak * profile.sustainRatio),
+      now + profile.attackSec + profile.decaySec,
+    );
 
-    osc.connect(envGain);
+    filter.connect(envGain);
     envGain.connect(partGain);
-    osc.start(now);
 
-    const voice: ActiveVoice = { oscillator: osc, gain: envGain };
+    const voice: ActiveVoice = {
+      oscillators,
+      gain: envGain,
+      releaseSec: profile.releaseSec,
+    };
     if (durationMs && durationMs > 0) {
       voice.timeoutId = window.setTimeout(() => {
         this.releaseVoiceKey(voiceKey, false);
@@ -179,17 +329,19 @@ export class WebAdapter implements PlatformAdapter {
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const releaseSec = immediate ? 0.015 : 0.22;
+    const releaseSec = immediate ? 0.015 : existing.releaseSec;
     existing.gain.gain.cancelScheduledValues(now);
     existing.gain.gain.setValueAtTime(
       Math.max(existing.gain.gain.value, 0.0001),
       now,
     );
     existing.gain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
-    try {
-      existing.oscillator.stop(now + releaseSec + 0.02);
-    } catch {
-      // Déjà arrêté
+    for (const osc of existing.oscillators) {
+      try {
+        osc.stop(now + releaseSec + 0.02);
+      } catch {
+        // Déjà arrêté
+      }
     }
   }
 

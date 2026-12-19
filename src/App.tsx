@@ -674,6 +674,22 @@ export default function App() {
         changed.octave_offset,
         changed.gm_program,
       );
+
+      // Si l'utilisateur change de sonorité à l'arrêt, joue une courte note d'aperçu du pupitre.
+      if (
+        patch.gm_program !== undefined &&
+        !tempo.isRunning &&
+        changed.mix_mode !== "mute"
+      ) {
+        const partNotes = notes
+          .filter((n) => n.partId === changed.part_id)
+          .sort((a, b) => a.beatPosition - b.beatPosition);
+        const previewNote =
+          partNotes.find((n) => n.measureNumber >= currentMeasureNumber) ??
+          partNotes[0];
+        const previewMidi = previewNote?.midiPitch ?? 69;
+        await adapter.playSingleNote(changed.part_id, previewMidi, 650);
+      }
     }
   };
 

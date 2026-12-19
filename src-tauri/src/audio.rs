@@ -368,6 +368,8 @@ fn compute_cc7_volume(mode: MixMode, has_solo: bool, has_focus: bool) -> i32 {
 // Synthétiseur polyphonique Rust intégré (zéro allocation, actif sans .sf2)
 // ============================================================================
 
+const MAX_HARMONICS: usize = 8;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct FallbackVoice {
     active: bool,
@@ -376,11 +378,88 @@ struct FallbackVoice {
     key: i32,
     program: u8,
     velocity: f32,
+    freq: f32,
     phase: f32,
+    phase_detune_lo: f32,
+    phase_detune_hi: f32,
+    phase_sub: f32,
+    lfo_phase: f32,
     phase_inc: f32,
+    harm_amps: [f32; MAX_HARMONICS],
     env: f32,
     age_samples: u32,
     fast_release: bool,
+}
+
+fn gaussian_formant(freq_hz: f32, center_hz: f32, width_hz: f32) -> f32 {
+    let d = (freq_hz - center_hz) / width_hz;
+    (-0.5 * d * d).exp()
+}
+
+/// Calcule les amplitudes des 8 premières harmoniques selon le programme GM et la hauteur de la note,
+/// afin que Piano (0), Orgue (19), Chœur Aah (52), Voix Ooh (53) et Cordes (48) aient chacun
+/// une identité sonore immédiatement reconnaissable.
+fn compute_program_harmonics(program: u8, base_freq: f32) -> [f32; MAX_HARMONICS] {
+    let mut amps = [0.0_f32; MAX_HARMONICS];
+
+    match program {
+        19 => {
+            // Orgue d'église : jeux 8', 4', 2⅔', 2', 1⅗' et plein-jeu équilibré
+            amps = [0.54, 0.36, 0.19, 0.24, 0.09, 0.08, 0.04, 0.09];
+        }
+        52 => {
+            // Chœur Aah (voyelle ouverte /a/ : formants F1=730 Hz, F2=1150 Hz, F3=2550 Hz)
+            for k in 0..MAX_HARMONICS {
+                let fk = base_freq * ((k + 1) as f32);
+                if fk > 6500.0 {
+                    continue;
+                }
+                let f1 = gaussian_formant(fk, 730.0, 145.0);
+                let f2 = 0.90 * gaussian_formant(fk, 1150.0, 210.0);
+                let f3 = 0.42 * gaussian_formant(fk, 2550.0, 360.0);
+                let base_fund = if k == 0 { 0.30 } else { 0.04 / ((k + 1) as f32) };
+                amps[k] = base_fund + (f1 + f2 + f3) / (1.0 + 0.14 * (k as f32));
+            }
+        }
+        53 => {
+            // Voix Ooh (voyelle fermée /u/ : formants F1=310 Hz, F2=700 Hz, très douce et ronde)
+            for k in 0..MAX_HARMONICS {
+                let fk = base_freq * ((k + 1) as f32);
+                if fk > 2200.0 {
+                    continue;
+                }
+                let f1 = gaussian_formant(fk, 310.0, 110.0);
+                let f2 = 0.42 * gaussian_formant(fk, 700.0, 150.0);
+                let low_pass = (1.0 / (1.0 + (fk / 900.0).powi(3))).min(1.0);
+                let base_fund = if k == 0 { 0.72 } else { 0.02 };
+                amps[k] = (base_fund + f1 + f2) * low_pass;
+            }
+        }
+        48 => {
+            // Ensemble de cordes (spectre riche type archet en dents de scie adoucies)
+            for k in 0..MAX_HARMONICS {
+                let n = (k + 1) as f32;
+                let fk = base_freq * n;
+                if fk > 7000.0 {
+                    continue;
+                }
+                let tilt = 1.0 / (n.powf(0.85));
+                let body = 1.0 + 0.25 * gaussian_formant(fk, 500.0, 220.0);
+                amps[k] = tilt * body;
+            }
+        }
+        _ => {
+            // Piano acoustique (spectre équilibré à l'attaque, atténuation progressive des aigus en rendu)
+            amps = [0.62, 0.40, 0.26, 0.18, 0.12, 0.08, 0.05, 0.03];
+        }
+    }
+
+    // Normalisation d'énergie pour conserver un niveau sonore homogène entre tous les instruments.
+    let norm = amps.iter().map(|a| a * a).sum::<f32>().sqrt().max(0.001);
+    for a in &mut amps {
+        *a /= norm;
+    }
+    amps
 }
 
 struct FallbackSynth {
@@ -406,6 +485,7 @@ impl FallbackSynth {
         let phase_inc = TAU * freq / self.sample_rate;
         let vel = (velocity.clamp(1, 127) as f32) / 127.0;
         let program = self.channel_programs[ch];
+        let harm_amps = compute_program_harmonics(program, freq);
 
         // Réutilise la même note si déjà active sur ce canal, sinon slot libre, sinon voix la plus ancienne.
         let slot_idx = self
@@ -429,8 +509,14 @@ impl FallbackSynth {
             key,
             program,
             velocity: vel,
+            freq,
             phase: 0.0,
+            phase_detune_lo: 1.7,
+            phase_detune_hi: 3.9,
+            phase_sub: 0.0,
+            lfo_phase: 0.0,
             phase_inc,
+            harm_amps,
             env: 0.0,
             age_samples: 0,
             fast_release: false,
@@ -460,7 +546,15 @@ impl FallbackSynth {
         if command == MIDI_CC_COMMAND && data1 == MIDI_CC_VOLUME {
             self.channel_volumes[ch] = (data2.clamp(0, 127) as f32) / 127.0;
         } else if command == MIDI_PROGRAM_CHANGE {
-            self.channel_programs[ch] = data1.clamp(0, 127) as u8;
+            let new_prog = data1.clamp(0, 127) as u8;
+            self.channel_programs[ch] = new_prog;
+            // Met aussi à jour les voix déjà en cours sur ce canal pour un retour immédiat.
+            for voice in &mut self.voices {
+                if voice.active && voice.channel == ch {
+                    voice.program = new_prog;
+                    voice.harm_amps = compute_program_harmonics(new_prog, voice.freq);
+                }
+            }
         }
     }
 
@@ -469,8 +563,6 @@ impl FallbackSynth {
         right.fill(0.0);
 
         let sr = self.sample_rate;
-        let piano_decay = (-1.0 / (0.65 * sr)).exp();
-        let normal_release = (-1.0 / (0.14 * sr)).exp();
         let fast_release = (-1.0 / (0.012 * sr)).exp();
 
         for voice in &mut self.voices {
@@ -479,13 +571,25 @@ impl FallbackSynth {
             }
 
             let ch_vol = self.channel_volumes[voice.channel];
-            let attack_sec = match voice.program {
-                52 | 53 => 0.042, // Chœur Aah / Voix Ooh
-                48 => 0.055,      // Cordes
-                _ => 0.012,       // Piano / Orgue
-            };
-            let attack_step = 1.0 / (attack_sec * sr).max(1.0);
-            let is_piano = voice.program == 0;
+            let prog = voice.program;
+
+            let (attack_sec, release_sec, lfo_hz, lfo_depth, detune_ratio, sustain_level) =
+                match prog {
+                    19 => (0.016_f32, 0.075_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.88_f32), // Orgue
+                    52 => (0.070, 0.20, 5.3, 0.0055, 0.0028, 0.86),                    // Chœur Aah
+                    53 => (0.090, 0.22, 4.9, 0.0042, 0.0020, 0.88),                    // Voix Ooh
+                    48 => (0.125, 0.28, 5.8, 0.0048, 0.0042, 0.85),                    // Cordes
+                    _ => (0.0025, 0.095, 0.0, 0.0, 0.0011, 0.06),                      // Piano
+                };
+
+            let attack_samples = (attack_sec * sr).max(1.0) as u32;
+            let attack_step = 1.0 / (attack_samples as f32);
+            let normal_release = (-1.0 / (release_sec * sr)).exp();
+            let lfo_inc = TAU * lfo_hz / sr;
+            // Décroissance pianistique naturelle (plus longue dans le grave, plus courte dans l'aigu).
+            let piano_decay_sec = (1.15 - (voice.key.clamp(36, 96) as f32 - 36.0) * 0.012).max(0.32);
+            let piano_decay = (-1.0 / (piano_decay_sec * sr)).exp();
+            let is_piano = prog != 19 && prog != 52 && prog != 53 && prog != 48;
 
             for i in 0..left.len() {
                 if !voice.active {
@@ -502,47 +606,120 @@ impl FallbackSynth {
                         voice.active = false;
                         break;
                     }
-                } else if voice.age_samples < (attack_sec * sr) as u32 {
+                } else if voice.age_samples < attack_samples {
                     voice.env = (voice.env + attack_step).min(1.0);
                 } else if is_piano {
-                    voice.env = 0.42 + (voice.env - 0.42) * piano_decay;
+                    voice.env = sustain_level + (voice.env - sustain_level) * piano_decay;
                 } else {
-                    voice.env = 0.85;
+                    voice.env = sustain_level;
                 }
 
+                // Vibrato progressif (chœur / cordes)
+                let vib_mod = if lfo_depth > 0.0 {
+                    let vib_ramp = (voice.age_samples as f32 / (0.16 * sr)).min(1.0);
+                    1.0 + lfo_depth * vib_ramp * voice.lfo_phase.sin()
+                } else {
+                    1.0
+                };
+
                 let p = voice.phase;
-                let wave = match voice.program {
+                let sample_core = match prog {
                     19 => {
-                        // Orgue doux
-                        0.58 * p.sin() + 0.28 * (2.0 * p).sin() + 0.14 * (4.0 * p).sin()
+                        // Orgue d'église : jeux d'harmoniques + bourdon 16' (sous-octave douce)
+                        let mut sum = 0.20 * voice.phase_sub.sin();
+                        for (k, &amp) in voice.harm_amps.iter().enumerate() {
+                            if amp > 0.001 {
+                                sum += amp * (((k + 1) as f32) * p).sin();
+                            }
+                        }
+                        sum * 0.85
                     }
                     52 | 53 => {
-                        // Chœur chaleureux
-                        0.70 * p.sin() + 0.22 * (2.0 * p).sin() + 0.08 * (3.0 * p).sin()
+                        // Chœur Aah / Voix Ooh : synthèse formantique + léger effet chœur (2 voix décalées)
+                        let mut sum_main = 0.0_f32;
+                        for (k, &amp) in voice.harm_amps.iter().enumerate() {
+                            if amp > 0.001 {
+                                sum_main += amp * (((k + 1) as f32) * p).sin();
+                            }
+                        }
+                        let ensemble = 0.5
+                            * (voice.harm_amps[0] * voice.phase_detune_lo.sin()
+                                + voice.harm_amps[1] * (2.0 * voice.phase_detune_lo).sin()
+                                + voice.harm_amps[0] * voice.phase_detune_hi.sin()
+                                + voice.harm_amps[1] * (2.0 * voice.phase_detune_hi).sin());
+                        0.76 * sum_main + 0.24 * ensemble
                     }
                     48 => {
-                        // Cordes douces
-                        0.52 * p.sin()
-                            + 0.25 * (2.0 * p).sin()
-                            + 0.14 * (3.0 * p).sin()
-                            + 0.09 * (4.0 * p).sin()
+                        // Ensemble de cordes : 3 voix désaccordées riches en harmoniques (dents de scie douces)
+                        let mut sum = 0.0_f32;
+                        let p_lo = voice.phase_detune_lo;
+                        let p_hi = voice.phase_detune_hi;
+                        for (k, &amp) in voice.harm_amps.iter().enumerate() {
+                            if amp > 0.001 {
+                                let n = (k + 1) as f32;
+                                sum += amp
+                                    * (0.44 * (n * p).sin()
+                                        + 0.28 * (n * p_lo).sin()
+                                        + 0.28 * (n * p_hi).sin());
+                            }
+                        }
+                        sum * 0.92
                     }
                     _ => {
-                        // Piano doux (harmoniques plus présentes à l'attaque)
-                        let brightness = (1.0 - (voice.age_samples as f32 / (0.8 * sr))).clamp(0.2, 1.0);
-                        0.66 * p.sin()
-                            + (0.24 * brightness) * (2.0 * p).sin()
-                            + (0.10 * brightness) * (3.0 * p).sin()
+                        // Piano acoustique : brillance d'attaque qui s'adoucit + double corde subtile
+                        let t_sec = (voice.age_samples as f32) / sr;
+                        let brightness = (-t_sec / 0.22).exp().clamp(0.15, 1.0);
+                        let hammer = (-t_sec / 0.012).exp();
+                        let mut sum = 0.0_f32;
+                        for (k, &amp) in voice.harm_amps.iter().enumerate() {
+                            if amp > 0.001 {
+                                let n = (k + 1) as f32;
+                                let dyn_amp = if k == 0 {
+                                    amp
+                                } else {
+                                    amp * (0.20 + 0.80 * brightness.powf(0.6 + 0.35 * (k as f32)))
+                                };
+                                sum += dyn_amp * (n * p).sin();
+                            }
+                        }
+                        let second_string = 0.16
+                            * (voice.harm_amps[0] * voice.phase_detune_hi.sin()
+                                + 0.45 * voice.harm_amps[1] * (2.0 * voice.phase_detune_hi).sin());
+                        let perc_click = 0.10 * hammer * (7.0 * p).sin();
+                        0.86 * sum + second_string + perc_click
                     }
                 };
 
-                let sample = wave * voice.env * voice.velocity * ch_vol * 0.24;
+                let sample = sample_core * voice.env * voice.velocity * ch_vol * 0.28;
                 left[i] += sample;
                 right[i] += sample;
 
-                voice.phase += voice.phase_inc;
+                let inc = voice.phase_inc * vib_mod;
+                voice.phase += inc;
                 if voice.phase >= TAU {
                     voice.phase -= TAU;
+                }
+                if detune_ratio > 0.0 {
+                    voice.phase_detune_lo += inc * (1.0 - detune_ratio);
+                    if voice.phase_detune_lo >= TAU {
+                        voice.phase_detune_lo -= TAU;
+                    }
+                    voice.phase_detune_hi += inc * (1.0 + detune_ratio);
+                    if voice.phase_detune_hi >= TAU {
+                        voice.phase_detune_hi -= TAU;
+                    }
+                }
+                if prog == 19 {
+                    voice.phase_sub += inc * 0.5;
+                    if voice.phase_sub >= TAU {
+                        voice.phase_sub -= TAU;
+                    }
+                }
+                if lfo_inc > 0.0 {
+                    voice.lfo_phase += lfo_inc;
+                    if voice.lfo_phase >= TAU {
+                        voice.lfo_phase -= TAU;
+                    }
                 }
                 voice.age_samples = voice.age_samples.saturating_add(1);
             }
@@ -851,5 +1028,53 @@ mod tests {
         cb.render_buffer(&mut buf);
         let muted_peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(muted_peak < 1e-6, "CC 7 = 0 doit couper le canal (peak={muted_peak})");
+    }
+
+    #[test]
+    fn fallback_synth_timbres_are_acoustically_distinct() {
+        let programs = [0i32, 19, 52, 53, 48];
+        let mut rendered: Vec<Vec<f32>> = Vec::new();
+
+        for &prog in &programs {
+            let (tx, rx) = mpsc::channel();
+            let mut cb = AudioCallbackState::new(rx, 44100, 1);
+            tx.send(AudioCommand::MidiMessage {
+                channel: 0,
+                command: MIDI_PROGRAM_CHANGE,
+                data1: prog,
+                data2: 0,
+            })
+            .unwrap();
+            tx.send(AudioCommand::NoteOn {
+                channel: 0,
+                key: 69,
+                velocity: 100,
+                duration_ms: Some(400),
+            })
+            .unwrap();
+            let mut buf = vec![0.0_f32; 8192];
+            cb.render_buffer(&mut buf);
+            let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            assert!(peak > 0.05, "Le programme GM {prog} doit produire du son (peak={peak})");
+            rendered.push(buf);
+        }
+
+        for i in 0..programs.len() {
+            for j in (i + 1)..programs.len() {
+                let diff_rms = (rendered[i]
+                    .iter()
+                    .zip(rendered[j].iter())
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    / (rendered[i].len() as f32))
+                    .sqrt();
+                assert!(
+                    diff_rms > 0.025,
+                    "Les programmes GM {} et {} doivent avoir un timbre distinct (diff_rms={diff_rms:.4})",
+                    programs[i],
+                    programs[j]
+                );
+            }
+        }
     }
 }
