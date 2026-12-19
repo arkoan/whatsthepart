@@ -42,6 +42,8 @@ export interface NoteEntry {
   /** Position absolue en noires depuis le début de la partition */
   beatPosition: number;
   durationBeats: number;
+  /** Durée audio cumulée en noires (inclut toutes les notes liées suivantes via `<tie>`) */
+  soundDurationBeats?: number;
   /** Hauteur MIDI avant décalage d'octave et transposition globale */
   midiPitch: number;
   /** True si cette note prolonge la précédente via un `<tie type="stop"/>` (pas de nouvelle attaque audio) */

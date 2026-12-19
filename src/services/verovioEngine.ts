@@ -87,6 +87,24 @@ export async function renderMusicXmlWithVerovio(
     pages.push(toolkit.renderToSVG(page, false));
   }
 
+  // Extraction des liaisons de prolongation (`<tie startid="#A" endid="#B"/>`) depuis le MEI
+  // produit par Verovio : `renderToTimemap` inclut toutes les notes liées dans `on`, donc le MEI
+  // fait foi pour fusionner les durées audio et éviter toute double attaque.
+  const meiXml = toolkit.getMEI();
+  const tieNextById = new Map<string, string>();
+  const tiedContinuationIds = new Set<string>();
+  const tieTagRegex = /<tie\b[^>]*>/g;
+  let tieMatch: RegExpExecArray | null;
+  while ((tieMatch = tieTagRegex.exec(meiXml)) !== null) {
+    const tag = tieMatch[0];
+    const startMatch = tag.match(/\bstartid="#([^"]+)"/);
+    const endMatch = tag.match(/\bendid="#([^"]+)"/);
+    if (startMatch && endMatch) {
+      tieNextById.set(startMatch[1], endMatch[1]);
+      tiedContinuationIds.add(endMatch[1]);
+    }
+  }
+
   // Construction de la carte temporelle (qstamp = position en noires depuis le début)
   const timemap = toolkit.renderToTimemap({ includeMeasures: true });
   const onsetBeatById = new Map<string, number>();
@@ -153,7 +171,8 @@ export async function renderMusicXmlWithVerovio(
           }
 
           const isTiedContinuation =
-            onsetBeatById.size > 0 && !onsetBeatById.has(id);
+            tiedContinuationIds.has(id) ||
+            (onsetBeatById.size > 0 && !onsetBeatById.has(id));
 
           let beatPosition = onsetBeatById.get(id);
           let durationBeats = durationBeatById.get(id);
@@ -185,6 +204,39 @@ export async function renderMusicXmlWithVerovio(
           });
         }
       });
+    }
+  }
+
+  // Calcule la durée audio cumulée (`soundDurationBeats`) pour chaque note qui démarre une liaison `<tie>`.
+  if (tieNextById.size > 0) {
+    const noteById = new Map<string, NoteEntry>();
+    for (const n of notes) {
+      noteById.set(n.id, n);
+    }
+
+    for (const note of notes) {
+      if (note.isTiedContinuation) continue;
+      if (!tieNextById.has(note.id)) continue;
+
+      let endBeat = note.beatPosition + note.durationBeats;
+      let cursorId: string | undefined = tieNextById.get(note.id);
+      const visited = new Set<string>([note.id]);
+
+      while (cursorId && !visited.has(cursorId)) {
+        visited.add(cursorId);
+        const tiedNote = noteById.get(cursorId);
+        if (!tiedNote) break;
+        const candidateEnd = tiedNote.beatPosition + tiedNote.durationBeats;
+        if (candidateEnd > endBeat) {
+          endBeat = candidateEnd;
+        }
+        cursorId = tieNextById.get(cursorId);
+      }
+
+      note.soundDurationBeats = Math.max(
+        note.durationBeats,
+        endBeat - note.beatPosition,
+      );
     }
   }
 

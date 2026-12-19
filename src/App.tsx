@@ -185,9 +185,10 @@ export default function App() {
       for (const note of notes) {
         if (note.isTiedContinuation) continue;
         if (note.beatPosition >= nowBeat - 0.04 && note.beatPosition <= windowEnd) {
+          const playBeats = note.soundDurationBeats ?? note.durationBeats;
           const durationMs = Math.max(
             120,
-            Math.round((note.durationBeats * 60_000) / tempo.bpm * 0.92),
+            Math.round(((playBeats * 60_000) / tempo.bpm) * 0.95),
           );
           void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
         }
@@ -205,9 +206,10 @@ export default function App() {
     for (const note of notes) {
       if (note.isTiedContinuation) continue;
       if (note.beatPosition > prevBeat && note.beatPosition <= nowBeat) {
+        const playBeats = note.soundDurationBeats ?? note.durationBeats;
         const durationMs = Math.max(
           120,
-          Math.round((note.durationBeats * 60_000) / tempo.bpm * 0.92),
+          Math.round(((playBeats * 60_000) / tempo.bpm) * 0.95),
         );
         void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
       }

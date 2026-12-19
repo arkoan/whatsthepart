@@ -1203,13 +1203,30 @@ fn verify_and_correct_note_pitches_from_pixels(
         }
     }
 
-    // Indice diatonique de la ligne 1 (bas de portée) selon la clef courante :
-    // G2 -> E4 (30), F4 -> G2 (18), C3 -> F3 (24), C4 -> D3 (22).
+    // Passe 0 (la plus précise) : alignement 1-à-1 par mesure entre les vraies têtes de notes pleines
+    // détectées sur le raster 300 DPI (en ordre gauche -> droite) et les notes prédites par `homr`.
+    // Ne s'applique à une mesure que si le nombre de têtes détectées K == nombre de notes pleines N,
+    // garantissant 0 décalage et corrigeant les erreurs fines (1–3 demi-interlignes comme `F# A D -> F# A B`).
+    let aligned_by_measure = align_measure_noteheads_from_pixels(
+        page_gray,
+        page_width,
+        page_height,
+        staff,
+        symbols,
+        &is_in_chord,
+    );
+
     let mut bottom_line_diatonic: Option<i32> = None;
     let mut key_fifths: i8 = 0;
+    let mut measure_printed_accidentals: std::collections::HashSet<char> =
+        std::collections::HashSet::new();
 
     for i in 0..symbols.len() {
         let tok = symbols[i].rhythm.as_str();
+        if tok.contains("barline") || tok.contains("repeat") {
+            measure_printed_accidentals.clear();
+            continue;
+        }
         if let Some(d) = clef_bottom_line_diatonic(tok) {
             bottom_line_diatonic = Some(d);
             continue;
@@ -1220,7 +1237,7 @@ fn verify_and_correct_note_pitches_from_pixels(
             }
             continue;
         }
-        if is_in_chord[i] || !is_filled_note_rhythm(tok) {
+        if aligned_by_measure[i] || is_in_chord[i] || !is_filled_note_rhythm(tok) {
             continue;
         }
 
@@ -1230,7 +1247,7 @@ fn verify_and_correct_note_pitches_from_pixels(
         let Some((ax, ay)) = symbols[i].attention else {
             continue;
         };
-        let Some((pred_step, pred_oct)) = parse_simple_pitch(&symbols[i].pitch) else {
+        let Some((mut cur_step, cur_oct)) = parse_simple_pitch(&symbols[i].pitch) else {
             continue;
         };
 
@@ -1239,70 +1256,96 @@ fn verify_and_correct_note_pitches_from_pixels(
             continue;
         }
 
-        let pred_diatonic = diatonic_index(pred_step, pred_oct);
+        let pred_diatonic = diatonic_index(cur_step, cur_oct);
         let pred_half_step = pred_diatonic - base_diatonic;
         let attn_half_step = ((staff.y_bottom as f32) - py) / (unit * 0.5);
-
-        // N'intervient que sur une incohérence verticale manifeste entre la hauteur prédite
-        // et la zone d'attention réelle (>= 4.8 demi-interlignes = >= 2.4 interlignes complets,
-        // typique d'une dérive de clef Fa -> Sol comme `D4#` / `C5#` au lieu de `F2#`).
-        if ((pred_half_step as f32) - attn_half_step).abs() < 4.8 {
-            continue;
-        }
-
         let y_pred = (staff.y_bottom as f32) - (pred_half_step as f32) * (unit * 0.5);
-        let pred_fill = best_notehead_fill_at_y(
+
+        let (pred_fill, mut note_cx) = best_notehead_fill_at_y(
             page_gray,
             page_width,
             page_height,
             px,
             y_pred,
             unit,
-            1.25 * unit,
+            1.35 * unit,
         );
+        let mut note_cy = y_pred;
+        let mut pitch_was_corrected = false;
 
-        // Si une vraie tête de note noire est présente là où `homr` a prédit, on conserve tel quel.
-        if pred_fill >= 0.42 {
-            continue;
+        let vertical_mismatch = ((pred_half_step as f32) - attn_half_step).abs();
+
+        // Passe A : corrige les dérives majeures de clef (>= 4.5 demi-interlignes) lorsque aucune
+        // tête de note noire n'existe à la hauteur prédite (ex. `D4#` / `C5#` au lieu de `F2#` en clef de Fa).
+        if vertical_mismatch >= 4.5 && pred_fill < 0.42 {
+            let center_step = attn_half_step.round() as i32;
+            let min_step = (center_step - 4).max(-6);
+            let max_step = (center_step + 4).min(14);
+
+            let mut best: Option<(i32, f32, f32, f32)> = None; // (step, score, fill, cx)
+            for s in min_step..=max_step {
+                let cand_y = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+                let (fill, cx) = best_notehead_fill_at_y(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    px,
+                    cand_y,
+                    unit,
+                    1.50 * unit,
+                );
+                if fill < 0.52 {
+                    continue;
+                }
+                let score = fill - 0.012 * ((s as f32) - attn_half_step).abs();
+                if best.map(|b| score > b.1).unwrap_or(true) {
+                    best = Some((s, score, fill, cx));
+                }
+            }
+
+            if let Some((s, _, best_fill, best_cx)) = best {
+                if s != pred_half_step && best_fill >= pred_fill + 0.20 {
+                    let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
+                    cur_step = new_step;
+                    symbols[i].pitch = format!("{new_step}{new_oct}");
+                    symbols[i].lift = key_signature_lift_str(key_fifths, new_step).to_string();
+                    note_cx = best_cx;
+                    note_cy = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+                    pitch_was_corrected = true;
+                }
+            }
         }
 
-        // Aucune tête de note à la hauteur prédite : recherche locale autour de `attn_y` (±4 demi-interlignes).
-        let center_step = attn_half_step.round() as i32;
-        let min_step = (center_step - 4).max(-6);
-        let max_step = (center_step + 4).min(14);
+        // Passe B : vérification visuelle des altérations accidentelles contredisant l'armure.
+        // Si `homr` prédit une altération hors armure (ex. `G♮` ou `D♯` en La majeur) alors qu'aucun
+        // signe d'altération (`♮`/`♯`/`♭`) n'est imprimé à gauche de la tête de note (ni plus tôt dans
+        // la mesure), on rabat la note sur l'armure courante.
+        let key_lift = key_signature_lift_str(key_fifths, cur_step);
+        let cur_lift = symbols[i].lift.as_str();
+        let contradicts_key = match cur_lift {
+            "#" | "##" | "b" | "bb" => cur_lift != key_lift,
+            "N" | "_" | "." => key_lift != "_",
+            _ => false,
+        };
 
-        let mut best_step: Option<i32> = None;
-        let mut best_fill = 0.0_f32;
-        let mut best_score = f32::NEG_INFINITY;
-
-        for s in min_step..=max_step {
-            let cand_y = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
-            let fill = best_notehead_fill_at_y(
-                page_gray,
-                page_width,
-                page_height,
-                px,
-                cand_y,
-                unit,
-                1.50 * unit,
-            );
-            if fill < 0.52 {
-                continue;
-            }
-            let score = fill - 0.012 * ((s as f32) - attn_half_step).abs();
-            if score > best_score {
-                best_score = score;
-                best_fill = fill;
-                best_step = Some(s);
-            }
-        }
-
-        if let Some(s) = best_step {
-            if s != pred_half_step && best_fill >= pred_fill + 0.20 {
-                let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
-                symbols[i].pitch = format!("{new_step}{new_oct}");
-                // Réaligne `lift` sur l'armure courante (évite qu'un `#` hérité de la fausse hauteur ne subsiste).
-                symbols[i].lift = key_signature_lift_str(key_fifths, new_step).to_string();
+        if contradicts_key && !measure_printed_accidentals.contains(&cur_step) {
+            let head_confirmed = pitch_was_corrected || pred_fill >= 0.42;
+            if head_confirmed {
+                let has_glyph = has_printed_accidental_left_of(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    note_cx,
+                    note_cy,
+                    unit,
+                );
+                if has_glyph {
+                    measure_printed_accidentals.insert(cur_step);
+                } else {
+                    symbols[i].lift = key_lift.to_string();
+                }
+            } else if pitch_was_corrected {
+                symbols[i].lift = key_lift.to_string();
             }
         }
     }
@@ -1394,7 +1437,8 @@ fn key_signature_lift_str(fifths: i8, step: char) -> &'static str {
 }
 
 /// Évalue la densité d'encre d'une tête de note pleine (ovale compact `0.38u × 0.28u`) autour de `(px, py)`,
-/// en pénalisant les barres de ligature horizontales continues qui s'étendent des deux côtés.
+/// en pénalisant les barres de ligature horizontales continues qui s'étendent d'un côté ou de l'autre.
+/// Retourne `(meilleur_taux_remplissage, abscisse_cx_optimale)`.
 fn best_notehead_fill_at_y(
     gray: &[u8],
     w: u32,
@@ -1403,7 +1447,7 @@ fn best_notehead_fill_at_y(
     py: f32,
     unit: f32,
     dx_max: f32,
-) -> f32 {
+) -> (f32, f32) {
     let rx = (0.38 * unit).max(2.0);
     let ry = (0.28 * unit).max(2.0);
     let rx_i = rx.ceil() as i32;
@@ -1412,10 +1456,11 @@ fn best_notehead_fill_at_y(
     let y_center = py.round() as i32;
 
     if y_center - ry_i < 0 || y_center + ry_i >= (h as i32) {
-        return 0.0;
+        return (0.0, px);
     }
 
     let mut best = 0.0_f32;
+    let mut best_cx = px;
     let mut dx = -dx_max;
     while dx <= dx_max + 0.1 {
         let cx = (px + dx).round() as i32;
@@ -1474,13 +1519,551 @@ fn best_notehead_fill_at_y(
                         continue;
                     }
                     best = fill;
+                    best_cx = cx as f32;
                 }
             }
         }
         dx += step_x;
     }
 
-    best
+    (best, best_cx)
+}
+
+/// Vérifie la présence visuelle d'un signe d'altération imprimé (`♮`, `♯`, `♭`) immédiatement
+/// à gauche d'une tête de note `(note_cx, note_cy)` : un glyphe d'altération comporte au moins
+/// une colonne avec un trait vertical continu d'au moins `0.70 × unit` de hauteur (les lignes
+/// horizontales de portée ne faisant que ~2–3 px d'épaisseur).
+fn has_printed_accidental_left_of(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    note_cx: f32,
+    note_cy: f32,
+    unit: f32,
+) -> bool {
+    let x0 = ((note_cx - 1.85 * unit).round() as i32).max(0) as usize;
+    let x1 = ((note_cx - 0.78 * unit).round() as i32).clamp(0, w as i32 - 1) as usize;
+    let y0 = ((note_cy - 1.05 * unit).round() as i32).max(0) as usize;
+    let y1 = ((note_cy + 1.05 * unit).round() as i32).clamp(0, h as i32 - 1) as usize;
+    if x1 <= x0 + 2 || y1 <= y0 + 4 {
+        return false;
+    }
+
+    let min_vertical_run = (0.65 * unit).round().max(6.0) as usize;
+    let pw = w as usize;
+
+    for x in x0..=x1 {
+        let mut cur_run = 0usize;
+        let mut max_run = 0usize;
+        for y in y0..=y1 {
+            if gray[y * pw + x] < 170 {
+                cur_run += 1;
+                if cur_run > max_run {
+                    max_run = cur_run;
+                }
+            } else {
+                cur_run = 0;
+            }
+        }
+        if max_run >= min_vertical_run {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Aligne 1-à-1, mesure par mesure, les notes pleines (non-accords) de `homr` avec les
+/// têtes de notes noires réellement détectées sur le raster 300 DPI.
+/// Retourne un masque booléen des symboles déjà vérifiés/corrigés par cette passe.
+fn align_measure_noteheads_from_pixels(
+    page_gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    staff: &DetectedStaff,
+    symbols: &mut [DecodedSymbol],
+    is_in_chord: &[bool],
+) -> Vec<bool> {
+    let mut handled = vec![false; symbols.len()];
+    let unit = staff.unit_size();
+    if unit < 8.0 || symbols.is_empty() {
+        return handled;
+    }
+
+    // 1. Découpe `symbols` en mesures selon les barres prédites par `homr`.
+    struct SymMeasure {
+        indices: Vec<usize>,
+        clef_bottom: Option<i32>,
+        key_fifths: i8,
+        has_time_sig: bool,
+        has_chord_or_hollow: bool,
+    }
+
+    let mut sym_measures: Vec<SymMeasure> = Vec::new();
+    let mut cur_clef: Option<i32> = None;
+    let mut cur_key: i8 = 0;
+    let mut cur = SymMeasure {
+        indices: Vec::new(),
+        clef_bottom: None,
+        key_fifths: 0,
+        has_time_sig: false,
+        has_chord_or_hollow: false,
+    };
+    let mut saw_timed_in_cur = false;
+
+    for (idx, sym) in symbols.iter().enumerate() {
+        let tok = sym.rhythm.as_str();
+        if let Some(d) = clef_bottom_line_diatonic(tok) {
+            cur_clef = Some(d);
+            cur.clef_bottom = cur_clef;
+            continue;
+        }
+        if let Some(k) = tok.strip_prefix("keySignature_") {
+            if let Ok(f) = k.parse::<i8>() {
+                cur_key = f.clamp(-7, 7);
+                cur.key_fifths = cur_key;
+            }
+            continue;
+        }
+        if tok.starts_with("timeSignature/") {
+            cur.has_time_sig = true;
+            continue;
+        }
+        if tok.contains("barline") || tok.contains("repeat") {
+            if saw_timed_in_cur {
+                cur.clef_bottom = cur_clef;
+                cur.key_fifths = cur_key;
+                sym_measures.push(cur);
+                cur = SymMeasure {
+                    indices: Vec::new(),
+                    clef_bottom: cur_clef,
+                    key_fifths: cur_key,
+                    has_time_sig: false,
+                    has_chord_or_hollow: false,
+                };
+                saw_timed_in_cur = false;
+            }
+            continue;
+        }
+        if tok.starts_with("note_") || tok.starts_with("rest_") {
+            saw_timed_in_cur = true;
+            if tok.starts_with("note_") {
+                if is_in_chord[idx] || !is_filled_note_rhythm(tok) {
+                    cur.has_chord_or_hollow = true;
+                } else {
+                    cur.indices.push(idx);
+                }
+            }
+        }
+    }
+    if saw_timed_in_cur {
+        cur.clef_bottom = cur_clef;
+        cur.key_fifths = cur_key;
+        sym_measures.push(cur);
+    }
+
+    if sym_measures.is_empty() {
+        return handled;
+    }
+
+    // 2. Détecte les barres de mesure verticales internes sur le raster 300 DPI.
+    let internal_bars = detect_internal_barlines_on_staff(page_gray, page_width, page_height, staff);
+    let mut boundaries: Vec<u32> = Vec::with_capacity(internal_bars.len() + 2);
+    boundaries.push(staff.x_min);
+    boundaries.extend_from_slice(&internal_bars);
+    boundaries.push(staff.x_max);
+
+    // Exige exactement le même nombre de mesures entre le raster et `homr` pour une correspondance 1-à-1 sûre.
+    if boundaries.len() - 1 != sym_measures.len() {
+        return handled;
+    }
+
+    for (m_idx, sm) in sym_measures.iter().enumerate() {
+        let Some(base_diatonic) = sm.clef_bottom else {
+            continue;
+        };
+        if sm.has_chord_or_hollow || sm.indices.is_empty() {
+            continue;
+        }
+
+        let mut x0 = boundaries[m_idx] + (0.6 * unit) as u32;
+        if m_idx == 0 {
+            // Saute clef + armure + chiffre de mesure au début de la portée.
+            let header_u = 4.4
+                + (sm.key_fifths.unsigned_abs() as f32) * 1.05
+                + if sm.has_time_sig { 3.3 } else { 0.0 };
+            x0 = staff.x_min + (header_u * unit).round() as u32;
+        }
+        let x1 = boundaries[m_idx + 1].saturating_sub((0.5 * unit) as u32);
+        if x1 <= x0 + (unit as u32) {
+            continue;
+        }
+
+        let heads = detect_filled_noteheads_in_span(page_gray, page_width, page_height, staff, x0, x1);
+        if heads.len() != sm.indices.len() {
+            continue;
+        }
+
+        let mut measure_printed_accidentals: std::collections::HashSet<char> =
+            std::collections::HashSet::new();
+
+        for (&sym_idx, &(hx, hy)) in sm.indices.iter().zip(heads.iter()) {
+            let half_step = (((staff.y_bottom as f32) - hy) / (unit * 0.5)).round() as i32;
+            let (true_step, true_oct) = diatonic_to_pitch(base_diatonic + half_step);
+            let new_pitch = format!("{true_step}{true_oct}");
+            let pitch_changed = symbols[sym_idx].pitch != new_pitch;
+            if pitch_changed {
+                symbols[sym_idx].pitch = new_pitch;
+            }
+
+            // Vérifie l'altération (respecte l'armure sauf si un signe d'altération est réellement imprimé à gauche).
+            let key_lift = key_signature_lift_str(sm.key_fifths, true_step);
+            let cur_lift = symbols[sym_idx].lift.as_str();
+            let contradicts_key = match cur_lift {
+                "#" | "##" | "b" | "bb" => cur_lift != key_lift,
+                "N" | "_" | "." => key_lift != "_",
+                _ => false,
+            };
+
+            if pitch_changed {
+                let has_glyph = has_printed_accidental_left_of(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    hx,
+                    hy,
+                    unit,
+                );
+                if !has_glyph && !measure_printed_accidentals.contains(&true_step) {
+                    symbols[sym_idx].lift = key_lift.to_string();
+                } else if has_glyph {
+                    measure_printed_accidentals.insert(true_step);
+                }
+            } else if contradicts_key && !measure_printed_accidentals.contains(&true_step) {
+                let has_glyph = has_printed_accidental_left_of(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    hx,
+                    hy,
+                    unit,
+                );
+                if has_glyph {
+                    measure_printed_accidentals.insert(true_step);
+                } else {
+                    symbols[sym_idx].lift = key_lift.to_string();
+                }
+            }
+
+            handled[sym_idx] = true;
+        }
+    }
+
+    handled
+}
+
+/// Détecte les barres de mesure verticales internes sur une portée (traits verticaux fins
+/// traversant les 5 lignes sans tête de note accolée).
+fn detect_internal_barlines_on_staff(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    staff: &DetectedStaff,
+) -> Vec<u32> {
+    let unit = staff.unit_size();
+    let y0 = staff.y_top as usize;
+    let y1 = (staff.y_bottom as usize).min(h as usize - 1);
+    let span_y = y1.saturating_sub(y0) + 1;
+    if span_y < 12 {
+        return Vec::new();
+    }
+
+    let x_start = (staff.x_min + (5.0 * unit).round() as u32).min(staff.x_max);
+    let x_end = staff.x_max.saturating_sub((2.0 * unit).round() as u32);
+    if x_end <= x_start {
+        return Vec::new();
+    }
+
+    let pw = w as usize;
+    let mut bars = Vec::new();
+    let mut x = x_start;
+    while x <= x_end {
+        let xi = x as usize;
+        let mut dark_rows = 0usize;
+        for y in y0..=y1 {
+            if gray[y * pw + xi] < 165 {
+                dark_rows += 1;
+            }
+        }
+        if dark_rows * 100 >= span_y * 92 {
+            // Mesure la largeur du trait vertical (une barre de mesure fait <= 6 px ; une barre épaisse <= 10 px).
+            let run_start = x;
+            while x <= x_end {
+                let cx = x as usize;
+                let mut d = 0usize;
+                for y in y0..=y1 {
+                    if gray[y * pw + cx] < 165 {
+                        d += 1;
+                    }
+                }
+                if d * 100 >= span_y * 85 {
+                    x += 1;
+                } else {
+                    break;
+                }
+            }
+            let bar_w = x - run_start;
+            let bar_center = (run_start + x - 1) / 2;
+
+            // Vérifie qu'il ne s'agit pas d'une hampe longue de note (une vraie barre de mesure
+            // n'a pas de tête de note noire collée immédiatement contre elle dans la portée).
+            let mut touches_notehead = false;
+            if bar_w <= 8 {
+                let side_off = (0.55 * unit).round() as i32;
+                let check_rx = (0.32 * unit).round().max(2.0) as i32;
+                let check_ry = (0.26 * unit).round().max(2.0) as i32;
+                'check: for side in [-1i32, 1] {
+                    let cx = (bar_center as i32) + side * side_off;
+                    if cx - check_rx < 0 || cx + check_rx >= w as i32 {
+                        continue;
+                    }
+                    for s in -2i32..=10 {
+                        let cy = ((staff.y_bottom as f32) - (s as f32) * (unit * 0.5)).round() as i32;
+                        if cy - check_ry < 0 || cy + check_ry >= h as i32 {
+                            continue;
+                        }
+                        let mut tot = 0u32;
+                        let mut dk = 0u32;
+                        for oy in -check_ry..=check_ry {
+                            let row = ((cy + oy) as usize) * pw;
+                            for ox in -check_rx..=check_rx {
+                                tot += 1;
+                                if gray[row + ((cx + ox) as usize)] < 165 {
+                                    dk += 1;
+                                }
+                            }
+                        }
+                        if tot > 0 && dk * 100 >= tot * 74 {
+                            touches_notehead = true;
+                            break 'check;
+                        }
+                    }
+                }
+            }
+
+            if bar_w <= 8 && !touches_notehead {
+                bars.push(bar_center);
+                x = bar_center + (2.5 * unit).round() as u32;
+                continue;
+            }
+        }
+        x += 1;
+    }
+
+    bars
+}
+
+/// Détecte toutes les têtes de notes pleines (noires, croches, doubles…) dans la tranche horizontale
+/// `[x0..x1]` d'une portée monophonique, triées strictement de gauche à droite (`cx`).
+fn detect_filled_noteheads_in_span(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    staff: &DetectedStaff,
+    x0: u32,
+    x1: u32,
+) -> Vec<(f32, f32)> {
+    let unit = staff.unit_size();
+    let rx = (0.42 * unit).max(2.5);
+    let ry = (0.31 * unit).max(2.0);
+    let rx_i = rx.ceil() as i32;
+    let ry_i = ry.ceil() as i32;
+    let pw = w as usize;
+
+    // Pré-calcule les offsets `(ox, oy)` à l'intérieur de l'ellipse de tête de note.
+    let mut oval_offsets: Vec<(i32, i32)> = Vec::new();
+    for oy in -ry_i..=ry_i {
+        let ny = (oy as f32) / ry;
+        for ox in -rx_i..=rx_i {
+            let nx = (ox as f32) / rx;
+            if nx * nx + ny * ny <= 1.0 {
+                oval_offsets.push((ox, oy));
+            }
+        }
+    }
+    let oval_total = oval_offsets.len().max(1) as f32;
+
+    let y_min = ((staff.y_top as f32) - 2.8 * unit).round().max(ry_i as f32) as i32;
+    let y_max = ((staff.y_bottom as f32) + 2.8 * unit)
+        .round()
+        .min((h as i32 - 1 - ry_i) as f32) as i32;
+    let x_lo = (x0 as i32).max(rx_i);
+    let x_hi = (x1 as i32).min(w as i32 - 1 - rx_i);
+    if x_hi <= x_lo || y_max <= y_min {
+        return Vec::new();
+    }
+
+    // Vérifie qu'une hampe verticale droite (>= 1.55u) est bien rattachée au bord droit (vers le haut)
+    // ou au bord gauche (vers le bas) de la tête de note. Élimine immédiatement les silences
+    // (demi-pauses, soupirs), les ligatures isolées, les chiffres et les paroles.
+    let stem_off_min = (0.34 * unit).round().max(2.0) as i32;
+    let stem_off_max = (0.82 * unit).round().max(4.0) as i32;
+    let stem_y_start = (0.20 * unit).round().max(2.0) as i32;
+    let stem_y_end = (1.75 * unit).round().max(8.0) as i32;
+    let has_attached_stem = |cx: i32, cy: i32| -> bool {
+        // Hampe montante à droite ou descendante à gauche
+        for &(side, dir) in &[(1i32, -1i32), (-1i32, 1i32)] {
+            for off in stem_off_min..=stem_off_max {
+                let sx = cx + side * off;
+                if sx < 0 || sx + 1 >= w as i32 {
+                    continue;
+                }
+                let sxu = sx as usize;
+                let mut total = 0u32;
+                let mut dark = 0u32;
+                for dy in stem_y_start..=stem_y_end {
+                    let sy = cy + dir * dy;
+                    if sy < 0 || sy >= h as i32 {
+                        break;
+                    }
+                    total += 1;
+                    let row = (sy as usize) * pw;
+                    if gray[row + sxu] < 190 || gray[row + sxu + 1] < 190 {
+                        dark += 1;
+                    }
+                }
+                if total >= ((stem_y_end - stem_y_start) as u32 * 3 / 4).max(6)
+                    && dark * 100 >= total * 82
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let min_center_h = (0.65 * unit).round().max(5.0) as i32;
+    let is_thick_beam_side = |cx: i32, cy: i32, dir: i32| -> bool {
+        let d1 = (0.85 * unit).round() as i32;
+        let d2 = (1.40 * unit).round() as i32;
+        let slope_band = (0.35 * unit).round().max(3.0) as i32;
+        let mut thick_cols = 0u32;
+        let mut checked = 0u32;
+        let mut d = d1;
+        while d <= d2 {
+            let sx = (cx + dir * d).clamp(0, w as i32 - 1) as usize;
+            let mut max_run = 0u32;
+            let mut cur_run = 0u32;
+            for oy in -slope_band..=slope_band {
+                let r = ((cy + oy).clamp(0, h as i32 - 1) as usize) * pw;
+                if gray[r + sx] < 155 {
+                    cur_run += 1;
+                    if cur_run > max_run {
+                        max_run = cur_run;
+                    }
+                } else {
+                    cur_run = 0;
+                }
+            }
+            if max_run >= 4 {
+                thick_cols += 1;
+            }
+            checked += 1;
+            d += 2;
+        }
+        checked > 0 && thick_cols * 4 >= checked * 3
+    };
+
+    let step_x = 2i32;
+    let step_y = 2i32;
+    let mut candidates: Vec<(f32, f32, f32)> = Vec::new(); // (score, cx, cy)
+
+    let mut cy = y_min;
+    while cy <= y_max {
+        let mut cx = x_lo;
+        while cx <= x_hi {
+            // Rejet rapide sur le pixel central : une tête de note pleine est sombre en son centre.
+            if gray[(cy as usize) * pw + (cx as usize)] < 150 {
+                let mut dark = 0u32;
+                for &(ox, oy) in &oval_offsets {
+                    if gray[((cy + oy) as usize) * pw + ((cx + ox) as usize)] < 165 {
+                        dark += 1;
+                    }
+                }
+                let fill = (dark as f32) / oval_total;
+                if fill >= 0.80 {
+                    // Mesure la hauteur verticale sombre continue au centre `cx` (élimine les barres/demi-pauses fines).
+                    let mut up = 0i32;
+                    while cy - up - 1 >= 0
+                        && up < (unit as i32)
+                        && gray[((cy - up - 1) as usize) * pw + (cx as usize)] < 170
+                    {
+                        up += 1;
+                    }
+                    let mut dn = 0i32;
+                    while cy + dn + 1 < h as i32
+                        && dn < (unit as i32)
+                        && gray[((cy + dn + 1) as usize) * pw + (cx as usize)] < 170
+                    {
+                        dn += 1;
+                    }
+                    let center_h = up + dn + 1;
+                    if center_h >= min_center_h
+                        && !is_thick_beam_side(cx, cy, -1)
+                        && !is_thick_beam_side(cx, cy, 1)
+                        && has_attached_stem(cx, cy)
+                    {
+                        // Score combinant remplissage ovale et épaisseur verticale (une vraie tête fait ~0.9u).
+                        let h_bonus = ((center_h as f32) / unit).min(1.0) * 0.25;
+                        candidates.push((fill + h_bonus, cx as f32, cy as f32));
+                    }
+                }
+            }
+            cx += step_x;
+        }
+        cy += step_y;
+    }
+
+    // Non-maximum suppression horizontale 1D : la mesure étant monophonique (pas d'accord),
+    // au plus une tête de note peut exister dans une bande de ±1.25u en X. Cela élimine
+    // systématiquement les crochets/drapeaux situés à l'extrémité des hampes.
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let nms_rx = 1.25 * unit;
+    let mut peaks: Vec<(f32, f32)> = Vec::new();
+
+    for &(_, cx, cy) in &candidates {
+        let too_close = peaks.iter().any(|&(px, _)| (px - cx).abs() < nms_rx);
+        if !too_close {
+            // Raffine le centroïde `(cx, cy)` au pixel près sur la fenêtre `±0.45u` autour du pic.
+            let win_x = (0.45 * unit).round() as i32;
+            let win_y = (0.40 * unit).round() as i32;
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            let mut sum_w = 0.0_f32;
+            for oy in -win_y..=win_y {
+                let y = (cy.round() as i32 + oy).clamp(0, h as i32 - 1) as usize;
+                for ox in -win_x..=win_x {
+                    let x = (cx.round() as i32 + ox).clamp(0, w as i32 - 1) as usize;
+                    let v = gray[y * pw + x];
+                    if v < 165 {
+                        let weight = (255 - v) as f32;
+                        sum_x += (x as f32) * weight;
+                        sum_y += (y as f32) * weight;
+                        sum_w += weight;
+                    }
+                }
+            }
+            if sum_w > 0.0 {
+                peaks.push((sum_x / sum_w, sum_y / sum_w));
+            } else {
+                peaks.push((cx, cy));
+            }
+        }
+    }
+
+    // Trie strictement de gauche à droite.
+    peaks.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    peaks
 }
 
 /// Recherche la ligne horizontale la plus blanche entre la portée supérieure (`prev_bottom`)
@@ -1911,5 +2494,114 @@ mod tests {
         assert_eq!(syms[2].lift, "_");
         assert_eq!(syms[3].pitch, "F2");
         assert_eq!(syms[3].lift, "#");
+    }
+
+    #[test]
+    fn measure_aligner_snaps_fine_pitch_errors_and_ignores_rests_and_flags() {
+        // Portée clef de Sol (lignes y = 100, 120, 140, 160, 180 -> unit = 20, 1 demi-interligne = 10 px).
+        // Mesure 1 (x=20..420) : 3 têtes noires F#4 (s=+1, y=170), A4 (s=+3, y=150), B4 (s=+4, y=140)
+        // avec hampes, un faux drapeau au-dessus de la 3e note et une demi-pause (sans hampe).
+        // Barre de mesure interne à x = 420.
+        let w = 640u32;
+        let h = 280u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for ly in [100u32, 120, 140, 160, 180] {
+            for dy in 0..2 {
+                for x in 20..620 {
+                    gray[((ly + dy) * w + x) as usize] = 20;
+                }
+            }
+        }
+        // Barre de mesure verticale interne à x = 420.
+        for y in 100..=180 {
+            gray[(y * w + 420) as usize] = 15;
+            gray[(y * w + 421) as usize] = 15;
+        }
+        // Demi-pause (rectangle plat sans hampe à x=255..275, y=132..140) : doit être ignorée.
+        for y in 132..=140 {
+            for x in 255..=275 {
+                gray[(y * w + x) as usize] = 15;
+            }
+        }
+        // Dessine 3 têtes de notes pleines + hampes :
+        // F#4 (x=295, y=170, hampe montante), A4 (x=340, y=150, hampe montante), B4 (x=385, y=140, hampe descendante).
+        let draw_note = |buf: &mut [u8], cx: i32, cy: i32, stem_up: bool| {
+            for oy in -9i32..=9 {
+                for ox in -11i32..=11 {
+                    let nx = (ox as f32) / 10.5;
+                    let ny = (oy as f32) / 8.5;
+                    if nx * nx + ny * ny <= 1.0 {
+                        buf[((cy + oy) as u32 * w + (cx + ox) as u32) as usize] = 10;
+                    }
+                }
+            }
+            if stem_up {
+                let sx = (cx + 10) as u32;
+                for y in (cy - 55)..=(cy - 2) {
+                    buf[(y as u32 * w + sx) as usize] = 10;
+                    buf[(y as u32 * w + sx + 1) as usize] = 10;
+                }
+            } else {
+                let sx = (cx - 10) as u32;
+                for y in (cy + 2)..=(cy + 55) {
+                    buf[(y as u32 * w + sx) as usize] = 10;
+                    buf[(y as u32 * w + sx + 1) as usize] = 10;
+                }
+            }
+        };
+        draw_note(&mut gray, 295, 170, true);
+        draw_note(&mut gray, 340, 150, true);
+        draw_note(&mut gray, 385, 140, false);
+        // Mesure 2 : 1 note C#5 (x=500, y=130, hampe descendante).
+        draw_note(&mut gray, 500, 130, false);
+
+        let staff = DetectedStaff {
+            x_min: 20,
+            x_max: 620,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+
+        let make_sym = |rhythm: &str, pitch: &str, lift: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: "upper".to_string(),
+            articulation: "_".to_string(),
+            slur: "_".to_string(),
+            attention: None,
+        };
+
+        let mut syms = vec![
+            make_sym("clef_G2", "_", "_"),
+            make_sym("keySignature_3", ".", "."),
+            make_sym("timeSignature/4/4", ".", "."),
+            make_sym("rest_2", ".", "."),
+            make_sym("note_8", "F4", "#"),
+            make_sym("note_8", "A4", "_"),
+            // Erreur fine de 2 demi-interlignes (D5 au lieu de B4, comme la mesure 1 des Ténors sur September).
+            make_sym("note_8", "D5", "_"),
+            make_sym("barline", ".", "."),
+            make_sym("note_4", "C5", "_"), // Altération à la clef oubliée (C5_ au lieu de C5#).
+        ];
+
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+
+        assert_eq!(syms[4].pitch, "F4");
+        assert_eq!(syms[4].lift, "#");
+        assert_eq!(syms[5].pitch, "A4");
+        assert_eq!(syms[5].lift, "_");
+        assert_eq!(syms[6].pitch, "B4");
+        assert_eq!(syms[6].lift, "_");
+        assert_eq!(syms[8].pitch, "C5");
+        assert_eq!(syms[8].lift, "#");
     }
 }
