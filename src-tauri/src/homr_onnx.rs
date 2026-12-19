@@ -414,6 +414,12 @@ pub struct HomrOnnxSession {
 
 impl HomrOnnxSession {
     pub fn load(models_dir: &Path) -> Result<Self, String> {
+        Self::load_with_threads(models_dir, 2)
+    }
+
+    /// Charge une session ONNX Runtime (`encoder.onnx` + `decoder.onnx`) avec un nombre de threads
+    /// intra-opérateur explicitement calibré pour un pool multi-workers sans sur-souscription CPU.
+    pub fn load_with_threads(models_dir: &Path, intra_threads: usize) -> Result<Self, String> {
         let encoder_path = models_dir.join(HOMR_ENCODER_FILENAME);
         let decoder_path = models_dir.join(HOMR_DECODER_FILENAME);
 
@@ -426,11 +432,18 @@ impl HomrOnnxSession {
             ));
         }
 
+        let threads = intra_threads.clamp(1, 8);
         let env = get_ort_env()?;
         let encoder = Session::builder(&env)
             .map_err(|err| format!("Builder encodeur ONNX : {err}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|err| format!("Opt encodeur ONNX : {err}"))?
+            .with_intra_threads(threads)
+            .map_err(|err| format!("Threads encodeur ONNX : {err}"))?
+            .with_inter_threads(1)
+            .map_err(|err| format!("Inter-threads encodeur ONNX : {err}"))?
+            .with_parallel_execution(false)
+            .map_err(|err| format!("Exec encodeur ONNX : {err}"))?
             .commit_from_file(&encoder_path)
             .map_err(|err| format!("Chargement {} : {err}", encoder_path.display()))?;
 
@@ -438,6 +451,12 @@ impl HomrOnnxSession {
             .map_err(|err| format!("Builder décodeur ONNX : {err}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|err| format!("Opt décodeur ONNX : {err}"))?
+            .with_intra_threads(threads)
+            .map_err(|err| format!("Threads décodeur ONNX : {err}"))?
+            .with_inter_threads(1)
+            .map_err(|err| format!("Inter-threads décodeur ONNX : {err}"))?
+            .with_parallel_execution(false)
+            .map_err(|err| format!("Exec décodeur ONNX : {err}"))?
             .commit_from_file(&decoder_path)
             .map_err(|err| format!("Chargement {} : {err}", decoder_path.display()))?;
 

@@ -6,8 +6,10 @@ import type {
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
+  OmrModelProfile,
   OmrProgressEvent,
   OmrStatus,
   PartConfig,
@@ -31,6 +33,16 @@ export class TauriAdapter implements PlatformAdapter {
 
   async omrGetStatus(): Promise<OmrStatus> {
     return invoke<OmrStatus>("omr_get_status");
+  }
+
+  async omrSetSettings(
+    modelProfile: OmrModelProfile,
+    hardwareMode: OmrHardwareMode,
+  ): Promise<OmrStatus> {
+    return invoke<OmrStatus>("omr_set_settings", {
+      modelProfile,
+      hardwareMode,
+    });
   }
 
   async omrDownloadModels(): Promise<OmrStatus> {

@@ -6,16 +6,34 @@ import {
   Cpu,
   Download,
   FileScan,
+  Gauge,
   Server,
+  Sparkles,
   X,
 } from "lucide-react";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type {
+  OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
+  OmrModelProfile,
   OmrProgressEvent,
   OmrStatus,
 } from "../types/choral";
+
+const HARDWARE_MODE_OPTIONS: {
+  id: OmrHardwareMode;
+  label: string;
+  hint: string;
+}[] = [
+  { id: "eco", label: "Éco", hint: "Faible RAM & batterie (1-2 workers)" },
+  { id: "auto", label: "Auto (adaptatif)", hint: "Équilibre optimal CPU / RAM" },
+  {
+    id: "performance",
+    label: "Performance max",
+    hint: "Parallélisme maximal sur tous les cœurs",
+  },
+];
 
 export interface PdfImportModalProps {
   isOpen: boolean;
@@ -31,6 +49,7 @@ export function PdfImportModal({
   onOpenImportedScore,
 }: PdfImportModalProps) {
   const [status, setStatus] = useState<OmrStatus | null>(null);
+  const [isUpdatingSettings, setIsUpdatingSettings] = useState(false);
   const [isDownloadingModels, setIsDownloadingModels] = useState(false);
   const [downloadProgress, setDownloadProgress] =
     useState<OmrModelDownloadEvent | null>(null);
@@ -79,7 +98,30 @@ export function PdfImportModal({
 
   if (!isOpen) return null;
 
-  const isBusy = isScanning || isDownloadingModels;
+  const isBusy = isScanning || isDownloadingModels || isUpdatingSettings;
+
+  const handleUpdateSettings = async (
+    nextProfile: OmrModelProfile,
+    nextHardwareMode: OmrHardwareMode,
+  ) => {
+    setError(null);
+    setIsUpdatingSettings(true);
+    try {
+      const updated = await adapter.omrSetSettings(
+        nextProfile,
+        nextHardwareMode,
+      );
+      setStatus(updated);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'enregistrer la configuration OMR.",
+      );
+    } finally {
+      setIsUpdatingSettings(false);
+    }
+  };
 
   const handleDownloadModels = async () => {
     setError(null);
@@ -188,34 +230,156 @@ export function PdfImportModal({
           ) : (
             <>
               {status && (
-                <div className="omr-status-box">
-                  <div className="omr-status-row">
-                    <span>Rastériseur PDF :</span>
-                    <strong>{status.rasterizer}</strong>
-                  </div>
-                  <div className="omr-status-row">
-                    <span>Dossier modèles ONNX :</span>
-                    <code className="path-code">{status.models_dir}</code>
-                  </div>
-                  <div className="omr-models-list">
-                    {status.models.map((m) => (
-                      <span
-                        key={m.name}
-                        className={`model-pill ${m.present ? "ready" : "missing"}`}
-                      >
-                        {m.present ? (
-                          <CheckCircle2 size={12} />
-                        ) : (
-                          <AlertTriangle size={12} />
-                        )}
-                        {m.name}
-                        {m.present && m.size_bytes
-                          ? ` (${(m.size_bytes / 1_048_576).toFixed(0)} Mo)`
-                          : " (manquant)"}
+                <>
+                  <div className="omr-hardware-banner">
+                    <div className="omr-hardware-title">
+                      <Gauge size={15} />
+                      <strong>Matériel détecté &amp; parallélisme adaptatif</strong>
+                    </div>
+                    <div className="omr-hardware-pills">
+                      <span className="meta-pill">
+                        {status.hardware.cpu_cores} cœurs CPU
                       </span>
-                    ))}
+                      <span className="meta-pill">
+                        {status.hardware.total_ram_gb} Go RAM
+                      </span>
+                      <span className="meta-pill accent">
+                        {status.hardware.planned_workers} worker(s) ×{" "}
+                        {status.hardware.planned_intra_threads} thread(s)
+                      </span>
+                      <span className="meta-pill">
+                        {status.hardware.execution_provider}
+                      </span>
+                    </div>
                   </div>
-                </div>
+
+                  {status.available_profiles.length > 0 && (
+                    <div className="omr-section">
+                      <div className="omr-section-header">
+                        <strong>Taille &amp; précision du modèle OMR</strong>
+                        <span className="omr-section-hint">
+                          Adaptable à la puissance de votre appareil
+                        </span>
+                      </div>
+                      <div className="omr-profile-grid">
+                        {status.available_profiles.map((preset) => {
+                          const isSelected =
+                            status.settings.model_profile === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              disabled={isBusy}
+                              className={`omr-profile-card ${isSelected ? "selected" : ""}`}
+                              onClick={() =>
+                                void handleUpdateSettings(
+                                  preset.id,
+                                  status.settings.hardware_mode,
+                                )
+                              }
+                            >
+                              <div className="omr-profile-head">
+                                <strong>{preset.label}</strong>
+                                {preset.recommended && (
+                                  <span className="omr-badge-recommended">
+                                    <Sparkles size={11} />
+                                    Recommandé
+                                  </span>
+                                )}
+                              </div>
+                              <div className="omr-profile-tagline">
+                                {preset.tagline}
+                              </div>
+                              <p className="omr-profile-desc">
+                                {preset.description}
+                              </p>
+                              <div className="omr-profile-metrics">
+                                <span>{preset.target_dpi} DPI</span>
+                                <span>~{preset.estimated_ram_mb} Mo RAM</span>
+                                <span>{preset.estimated_disk_mb} Mo</span>
+                                {preset.uses_custom_weights && (
+                                  <span className="omr-badge-custom">
+                                    Poids dédiés
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="omr-section">
+                    <div className="omr-section-header">
+                      <strong>Utilisation matérielle (multithread)</strong>
+                      <span className="omr-section-hint">
+                        {
+                          HARDWARE_MODE_OPTIONS.find(
+                            (o) => o.id === status.settings.hardware_mode,
+                          )?.hint
+                        }
+                      </span>
+                    </div>
+                    <div
+                      className="omr-mode-switch"
+                      role="radiogroup"
+                      aria-label="Mode d'utilisation matérielle"
+                    >
+                      {HARDWARE_MODE_OPTIONS.map((opt) => {
+                        const active =
+                          status.settings.hardware_mode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={isBusy}
+                            className={`omr-mode-btn ${active ? "active" : ""}`}
+                            onClick={() =>
+                              void handleUpdateSettings(
+                                status.settings.model_profile,
+                                opt.id,
+                              )
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="omr-status-box">
+                    <div className="omr-status-row">
+                      <span>Rastériseur PDF :</span>
+                      <strong>{status.rasterizer}</strong>
+                    </div>
+                    <div className="omr-status-row">
+                      <span>Dossier modèles ONNX :</span>
+                      <code className="path-code">{status.models_dir}</code>
+                    </div>
+                    <div className="omr-models-list">
+                      {status.models.map((m) => (
+                        <span
+                          key={m.name}
+                          className={`model-pill ${m.present ? "ready" : "missing"}`}
+                        >
+                          {m.present ? (
+                            <CheckCircle2 size={12} />
+                          ) : (
+                            <AlertTriangle size={12} />
+                          )}
+                          {m.name}
+                          {m.present && m.size_bytes
+                            ? ` (${(m.size_bytes / 1_048_576).toFixed(0)} Mo)`
+                            : " (manquant)"}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </>
               )}
 
               <div className="omr-actions-row">
@@ -289,7 +453,8 @@ export function PdfImportModal({
                     <strong>{result.summary.title}</strong>
                     <div className="omr-result-pills">
                       <span className="meta-pill">
-                        {result.page_count} page(s) à 300 DPI
+                        {result.page_count} page(s) à{" "}
+                        {result.pages[0]?.dpi ?? 300} DPI
                       </span>
                       <span className="meta-pill">
                         {result.total_staves} portée(s) détectées
@@ -297,6 +462,15 @@ export function PdfImportModal({
                       <span className="meta-pill">
                         {result.detected_voices} voix estimées
                       </span>
+                      {typeof result.elapsed_ms === "number" &&
+                        result.elapsed_ms > 0 && (
+                          <span className="meta-pill accent">
+                            {(result.elapsed_ms / 1000).toFixed(1)} s
+                            {result.workers_used
+                              ? ` (${result.workers_used} workers)`
+                              : ""}
+                          </span>
+                        )}
                       <span className="meta-pill">
                         {result.used_onnx_recognition
                           ? "Notes reconnues (ONNX)"

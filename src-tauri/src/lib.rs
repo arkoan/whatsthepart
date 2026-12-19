@@ -15,9 +15,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
-    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrImportResult, OmrStatus,
-    PartConfig, ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote,
-    TransportAction, TransportState,
+    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrHardwareMode, OmrImportResult,
+    OmrModelProfile, OmrSettings, OmrStatus, PartConfig, ProjectMeta, ProjectPayload,
+    SourcePdfPagePreview, StartingChordNote, TransportAction, TransportState,
 };
 
 pub struct AppState {
@@ -75,6 +75,21 @@ fn find_first_soundfont(dir: &Path) -> Option<PathBuf> {
 #[tauri::command]
 fn omr_get_status(app: AppHandle) -> Result<OmrStatus, String> {
     let data_dir = app_data_dir(&app)?;
+    Ok(omr::get_omr_status(&data_dir))
+}
+
+#[tauri::command]
+fn omr_set_settings(
+    app: AppHandle,
+    model_profile: OmrModelProfile,
+    hardware_mode: OmrHardwareMode,
+) -> Result<OmrStatus, String> {
+    let data_dir = app_data_dir(&app)?;
+    let settings = OmrSettings {
+        model_profile,
+        hardware_mode,
+    };
+    omr::save_omr_settings(&data_dir, &settings)?;
     Ok(omr::get_omr_status(&data_dir))
 }
 
@@ -394,6 +409,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             omr_get_status,
+            omr_set_settings,
             omr_download_models,
             import_pdf,
             get_project_source_pdf_pages,

@@ -164,6 +164,62 @@ pub enum OmrBackendKind {
     RemoteServer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OmrModelProfile {
+    /// Léger / Mobile (220 DPI, empreinte RAM réduite)
+    Compact,
+    /// Équilibré / Standard (300 DPI, multi-thread adaptatif)
+    #[default]
+    Balanced,
+    /// Haute précision / Studio (350 DPI, multi-thread étendu + support poids large)
+    HighPrecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OmrHardwareMode {
+    /// Adapte automatiquement workers et threads au CPU et à la RAM détectés
+    #[default]
+    Auto,
+    /// Économie d'énergie / RAM (1 à 2 workers)
+    Eco,
+    /// Performance maximale (jusqu'à 6 workers parallèles selon le matériel)
+    Performance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OmrSettings {
+    #[serde(default)]
+    pub model_profile: OmrModelProfile,
+    #[serde(default)]
+    pub hardware_mode: OmrHardwareMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrHardwareInfo {
+    pub cpu_cores: usize,
+    pub total_ram_gb: u32,
+    pub execution_provider: String,
+    pub recommended_profile: OmrModelProfile,
+    pub planned_workers: usize,
+    pub planned_intra_threads: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrModelPresetInfo {
+    pub id: OmrModelProfile,
+    pub label: String,
+    pub tagline: String,
+    pub description: String,
+    pub target_dpi: u32,
+    pub estimated_disk_mb: u32,
+    pub estimated_ram_mb: u32,
+    pub recommended: bool,
+    pub installed: bool,
+    pub uses_custom_weights: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmrModelFileStatus {
     pub name: String,
@@ -180,6 +236,9 @@ pub struct OmrStatus {
     pub local_models_ready: bool,
     pub models: Vec<OmrModelFileStatus>,
     pub remote_endpoint: Option<String>,
+    pub settings: OmrSettings,
+    pub hardware: OmrHardwareInfo,
+    pub available_profiles: Vec<OmrModelPresetInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +282,12 @@ pub struct OmrImportResult {
     pub used_onnx_recognition: bool,
     pub pages: Vec<OmrPageAnalysis>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub workers_used: usize,
+    #[serde(default)]
+    pub profile_used: OmrModelProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

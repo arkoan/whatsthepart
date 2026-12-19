@@ -4,8 +4,10 @@ import type {
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
+  OmrModelProfile,
   OmrProgressEvent,
   OmrStatus,
   PartConfig,
@@ -25,6 +27,10 @@ export interface PlatformAdapter {
 
   // Projets & OMR portable
   omrGetStatus(): Promise<OmrStatus>;
+  omrSetSettings(
+    modelProfile: OmrModelProfile,
+    hardwareMode: OmrHardwareMode,
+  ): Promise<OmrStatus>;
   omrDownloadModels(): Promise<OmrStatus>;
   onOmrModelDownload(
     listener: (event: OmrModelDownloadEvent) => void,

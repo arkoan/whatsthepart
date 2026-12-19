@@ -120,6 +120,37 @@ export interface PlatformCapabilities {
 
 export type OmrBackendKind = "local_onnx" | "remote_server";
 
+export type OmrModelProfile = "compact" | "balanced" | "high_precision";
+
+export type OmrHardwareMode = "auto" | "eco" | "performance";
+
+export interface OmrSettings {
+  model_profile: OmrModelProfile;
+  hardware_mode: OmrHardwareMode;
+}
+
+export interface OmrHardwareInfo {
+  cpu_cores: number;
+  total_ram_gb: number;
+  execution_provider: string;
+  recommended_profile: OmrModelProfile;
+  planned_workers: number;
+  planned_intra_threads: number;
+}
+
+export interface OmrModelPresetInfo {
+  id: OmrModelProfile;
+  label: string;
+  tagline: string;
+  description: string;
+  target_dpi: number;
+  estimated_disk_mb: number;
+  estimated_ram_mb: number;
+  recommended: boolean;
+  installed: boolean;
+  uses_custom_weights: boolean;
+}
+
 export interface OmrModelFileStatus {
   name: string;
   expected_path: string;
@@ -134,6 +165,9 @@ export interface OmrStatus {
   local_models_ready: boolean;
   models: OmrModelFileStatus[];
   remote_endpoint?: string | null;
+  settings: OmrSettings;
+  hardware: OmrHardwareInfo;
+  available_profiles: OmrModelPresetInfo[];
 }
 
 export interface OmrProgressEvent {
@@ -173,6 +207,9 @@ export interface OmrImportResult {
   used_onnx_recognition: boolean;
   pages: OmrPageAnalysis[];
   warnings: string[];
+  elapsed_ms?: number;
+  workers_used?: number;
+  profile_used?: OmrModelProfile;
 }
 
 export interface SourcePdfPagePreview {

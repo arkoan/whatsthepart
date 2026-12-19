@@ -5,8 +5,10 @@ import type {
   DriveFileItem,
   DriveRole,
   MixMode,
+  OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
+  OmrModelProfile,
   OmrProgressEvent,
   OmrStatus,
   PartConfig,
@@ -350,6 +352,10 @@ export class WebAdapter implements PlatformAdapter {
   }
 
   async omrGetStatus(): Promise<OmrStatus> {
+    const cores =
+      typeof navigator !== "undefined" && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : 4;
     return {
       rasterizer: "Indisponible en Web PWA (natif Tauri requis)",
       active_backend: "local_onnx",
@@ -357,7 +363,27 @@ export class WebAdapter implements PlatformAdapter {
       local_models_ready: false,
       models: [],
       remote_endpoint: null,
+      settings: {
+        model_profile: "balanced",
+        hardware_mode: "auto",
+      },
+      hardware: {
+        cpu_cores: cores,
+        total_ram_gb: 8,
+        execution_provider: "Navigateur Web (OMR natif non actif)",
+        recommended_profile: "balanced",
+        planned_workers: 1,
+        planned_intra_threads: 1,
+      },
+      available_profiles: [],
     };
+  }
+
+  async omrSetSettings(
+    _modelProfile: OmrModelProfile,
+    _hardwareMode: OmrHardwareMode,
+  ): Promise<OmrStatus> {
+    return this.omrGetStatus();
   }
 
   async omrDownloadModels(): Promise<OmrStatus> {

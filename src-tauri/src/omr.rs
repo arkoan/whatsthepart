@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -20,8 +22,9 @@ use crate::homr_onnx::{
     HOMR_ENCODER_FILENAME,
 };
 use crate::models::{
-    MixMode, OmrBackendKind, OmrImportResult, OmrModelFileStatus, OmrPageAnalysis,
-    OmrProgressEvent, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, SourcePdfPagePreview,
+    MixMode, OmrBackendKind, OmrHardwareInfo, OmrHardwareMode, OmrImportResult,
+    OmrModelFileStatus, OmrModelPresetInfo, OmrModelProfile, OmrPageAnalysis, OmrProgressEvent,
+    OmrSettings, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, SourcePdfPagePreview,
     CURRENT_SCHEMA_VERSION,
 };
 
@@ -87,17 +90,29 @@ pub trait OmrBackend: Send + Sync {
 
 pub struct LocalOnnxOmrBackend {
     pub models_dir: PathBuf,
+    pub worker_count: usize,
+    pub intra_threads: usize,
 }
 
 impl LocalOnnxOmrBackend {
     pub fn new(models_dir: PathBuf) -> Self {
-        Self { models_dir }
+        Self {
+            models_dir,
+            worker_count: 1,
+            intra_threads: 2,
+        }
+    }
+
+    pub fn with_threading(models_dir: PathBuf, worker_count: usize, intra_threads: usize) -> Self {
+        Self {
+            models_dir,
+            worker_count: worker_count.max(1),
+            intra_threads: intra_threads.max(1),
+        }
     }
 
     pub fn are_models_present(&self) -> bool {
-        REQUIRED_HOMR_MODELS
-            .iter()
-            .all(|name| self.models_dir.join(name).is_file())
+        has_valid_homr_weights(&self.models_dir)
     }
 }
 
@@ -144,75 +159,219 @@ impl OmrBackend for LocalOnnxOmrBackend {
         }
 
         let page_count = pages.len();
-        on_progress(OmrProgressEvent {
-            stage: "recognizing".to_string(),
-            page: 1,
-            total_pages: page_count,
-            percent: 42,
-            message: "Chargement du modèle Transformer ONNX (homr)…".to_string(),
-        });
 
-        let mut session = HomrOnnxSession::load(&self.models_dir)?;
-        let voice_count = parts.len().max(1);
-        let mut part_symbols: Vec<Vec<DecodedSymbol>> = vec![Vec::new(); voice_count];
-        let mut processed_staves = 0usize;
-
-        let mut expected_measure_ticks: u32 = 192; // 4/4 par défaut, mis à jour dès la 1re portée analysée
-
-        for page in pages {
+        // Prépare la structure déterministe des systèmes et la liste plate de tâches par portée.
+        let mut page_systems_list: Vec<Vec<Vec<usize>>> = Vec::with_capacity(page_count);
+        let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(total_staves);
+        for (page_idx, page) in pages.iter().enumerate() {
             let page_systems: Vec<Vec<usize>> = if page.systems.is_empty() {
                 (0..page.staves.len()).map(|i| vec![i]).collect()
             } else {
                 page.systems.clone()
             };
-
             for system in &page_systems {
-                // 1. Reconnaît toutes les portées du système + détecte leurs barres de mesure visuelles.
+                for &staff_idx in system {
+                    jobs.push((page_idx, staff_idx));
+                }
+            }
+            page_systems_list.push(page_systems);
+        }
+
+        let total_jobs = jobs.len();
+        let effective_workers = self.worker_count.max(1).min(total_jobs.max(1));
+        let intra_threads = self.intra_threads.max(1);
+
+        on_progress(OmrProgressEvent {
+            stage: "recognizing".to_string(),
+            page: 1,
+            total_pages: page_count,
+            percent: 42,
+            message: format!(
+                "Chargement de {} worker(s) ONNX ({} thread(s)/worker)…",
+                effective_workers, intra_threads
+            ),
+        });
+
+        type StaffInferenceResult = (Vec<DecodedSymbol>, StaffCanvasTransform, Vec<u32>);
+        let job_results: Vec<StaffInferenceResult> = if effective_workers <= 1 {
+            let mut session =
+                HomrOnnxSession::load_with_threads(&self.models_dir, intra_threads)?;
+            let mut out = Vec::with_capacity(total_jobs);
+            for (job_idx, &(page_idx, staff_idx)) in jobs.iter().enumerate() {
+                let page = &pages[page_idx];
+                let processed = job_idx + 1;
+                let pct = 45 + ((processed * 48) / total_jobs.max(1)) as u8;
+                on_progress(OmrProgressEvent {
+                    stage: "recognizing".to_string(),
+                    page: page.page_number,
+                    total_pages: page_count,
+                    percent: pct.min(93),
+                    message: format!(
+                        "Page {}/{} — Lecture ONNX portée {}/{}…",
+                        page.page_number, page_count, processed, total_jobs
+                    ),
+                });
+
+                let (tensor, canvas_xform) = prepare_clean_staff_tensor(
+                    &page.gray,
+                    page.width,
+                    page.height,
+                    &page.staves,
+                    staff_idx,
+                );
+                let decoded = session.predict_staff(tensor)?;
+                let pix_bars = detect_internal_barlines_on_staff(
+                    &page.gray,
+                    page.width,
+                    page.height,
+                    &page.staves[staff_idx],
+                );
+                out.push((decoded, canvas_xform, pix_bars));
+            }
+            out
+        } else {
+            let next_job = AtomicUsize::new(0);
+            let completed_jobs = AtomicUsize::new(0);
+            let results_slot: Mutex<Vec<Option<StaffInferenceResult>>> =
+                Mutex::new((0..total_jobs).map(|_| None).collect());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let (progress_tx, progress_rx) = std::sync::mpsc::channel::<OmrProgressEvent>();
+            let models_dir = &self.models_dir;
+
+            std::thread::scope(|scope| {
+                for _ in 0..effective_workers {
+                    let tx = progress_tx.clone();
+                    let next_job = &next_job;
+                    let completed_jobs = &completed_jobs;
+                    let results_slot = &results_slot;
+                    let first_err = &first_err;
+                    let jobs = &jobs;
+                    scope.spawn(move || {
+                        let mut session =
+                            match HomrOnnxSession::load_with_threads(models_dir, intra_threads) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    if let Ok(mut guard) = first_err.lock() {
+                                        if guard.is_none() {
+                                            *guard = Some(err);
+                                        }
+                                    }
+                                    return;
+                                }
+                            };
+
+                        loop {
+                            if let Ok(guard) = first_err.lock() {
+                                if guard.is_some() {
+                                    break;
+                                }
+                            }
+                            let job_idx = next_job.fetch_add(1, Ordering::Relaxed);
+                            if job_idx >= total_jobs {
+                                break;
+                            }
+
+                            let (page_idx, staff_idx) = jobs[job_idx];
+                            let page = &pages[page_idx];
+
+                            let (tensor, canvas_xform) = prepare_clean_staff_tensor(
+                                &page.gray,
+                                page.width,
+                                page.height,
+                                &page.staves,
+                                staff_idx,
+                            );
+
+                            let decoded = match session.predict_staff(tensor) {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    if let Ok(mut guard) = first_err.lock() {
+                                        if guard.is_none() {
+                                            *guard = Some(err);
+                                        }
+                                    }
+                                    break;
+                                }
+                            };
+
+                            let pix_bars = detect_internal_barlines_on_staff(
+                                &page.gray,
+                                page.width,
+                                page.height,
+                                &page.staves[staff_idx],
+                            );
+
+                            if let Ok(mut slots) = results_slot.lock() {
+                                slots[job_idx] = Some((decoded, canvas_xform, pix_bars));
+                            }
+
+                            let done = completed_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+                            let pct = 45 + ((done * 48) / total_jobs.max(1)) as u8;
+                            let _ = tx.send(OmrProgressEvent {
+                                stage: "recognizing".to_string(),
+                                page: page.page_number,
+                                total_pages: page_count,
+                                percent: pct.min(93),
+                                message: format!(
+                                    "Lecture ONNX parallèle ({} workers) — portée {}/{}…",
+                                    effective_workers, done, total_jobs
+                                ),
+                            });
+                        }
+                    });
+                }
+                drop(progress_tx);
+                while let Ok(evt) = progress_rx.recv() {
+                    on_progress(evt);
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap_or(None) {
+                return Err(err);
+            }
+
+            let raw_slots = results_slot
+                .into_inner()
+                .map_err(|_| "Erreur interne de synchronisation OMR".to_string())?;
+            let mut out = Vec::with_capacity(total_jobs);
+            for slot in raw_slots {
+                match slot {
+                    Some(v) => out.push(v),
+                    None => {
+                        return Err("Une portée n'a pas été traitée par le pool ONNX.".to_string())
+                    }
+                }
+            }
+            out
+        };
+
+        // Post-traitement strictement déterministe dans l'ordre original des pages et systèmes.
+        let voice_count = parts.len().max(1);
+        let mut part_symbols: Vec<Vec<DecodedSymbol>> = vec![Vec::new(); voice_count];
+        let mut expected_measure_ticks: u32 = 192; // 4/4 par défaut, mis à jour dès la 1re portée analysée
+        let mut job_iter = job_results.into_iter();
+
+        for (page_idx, page_systems) in page_systems_list.iter().enumerate() {
+            let page = &pages[page_idx];
+            for system in page_systems {
                 let mut sys_decoded: Vec<Vec<DecodedSymbol>> = Vec::with_capacity(system.len());
                 let mut sys_xforms: Vec<StaffCanvasTransform> = Vec::with_capacity(system.len());
                 let mut sys_pix_bars: Vec<Vec<u32>> = Vec::with_capacity(system.len());
 
-                for &staff_idx in system {
-                    processed_staves += 1;
-                    let pct = 45 + ((processed_staves * 48) / total_staves.max(1)) as u8;
-                    on_progress(OmrProgressEvent {
-                        stage: "recognizing".to_string(),
-                        page: page.page_number,
-                        total_pages: page_count,
-                        percent: pct.min(93),
-                        message: format!(
-                            "Page {}/{} — Lecture ONNX portée {}/{}…",
-                            page.page_number, page_count, processed_staves, total_staves
-                        ),
-                    });
-
-                    let (tensor, canvas_xform) = prepare_clean_staff_tensor(
-                        &page.gray,
-                        page.width,
-                        page.height,
-                        &page.staves,
-                        staff_idx,
-                    );
-
-                    let decoded = session.predict_staff(tensor)?;
-                    if let Some(inferred) = infer_staff_expected_measure_ticks(&decoded) {
-                        expected_measure_ticks = inferred;
+                for _ in system {
+                    if let Some((decoded, canvas_xform, pix_bars)) = job_iter.next() {
+                        if let Some(inferred) = infer_staff_expected_measure_ticks(&decoded) {
+                            expected_measure_ticks = inferred;
+                        }
+                        sys_decoded.push(decoded);
+                        sys_xforms.push(canvas_xform);
+                        sys_pix_bars.push(pix_bars);
                     }
-                    let pix_bars = detect_internal_barlines_on_staff(
-                        &page.gray,
-                        page.width,
-                        page.height,
-                        &page.staves[staff_idx],
-                    );
-
-                    sys_decoded.push(decoded);
-                    sys_xforms.push(canvas_xform);
-                    sys_pix_bars.push(pix_bars);
                 }
 
-                // 2. Verrouille le nombre de mesures consensuel du système entre toutes les voix SATB
-                //    pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
-                //    tout le reste du morceau.
+                // Verrouille le nombre de mesures consensuel du système entre toutes les voix SATB
+                // pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
+                // tout le reste du morceau.
                 let (consensus_m, consensus_bars) =
                     compute_system_consensus_barlines(&sys_decoded, &sys_pix_bars);
 
@@ -316,39 +475,343 @@ pub fn models_dir_for(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("homr")
 }
 
-/// Retourne l'état du pipeline OMR local (rastériseur `hayro` + présence des poids ONNX `homr`).
+fn custom_models_dir_for(data_dir: &Path, profile: OmrModelProfile) -> Option<PathBuf> {
+    match profile {
+        OmrModelProfile::Compact => Some(data_dir.join("models").join("homr-compact")),
+        OmrModelProfile::Balanced => None,
+        OmrModelProfile::HighPrecision => Some(data_dir.join("models").join("homr-large")),
+    }
+}
+
+fn has_valid_homr_weights(dir: &Path) -> bool {
+    REQUIRED_HOMR_MODELS.iter().all(|name| {
+        fs::metadata(dir.join(name))
+            .map(|m| m.is_file() && m.len() > 1_000_000)
+            .unwrap_or(false)
+    })
+}
+
+pub fn resolve_models_dir_for_profile(
+    data_dir: &Path,
+    profile: OmrModelProfile,
+) -> (PathBuf, bool) {
+    if let Some(custom_dir) = custom_models_dir_for(data_dir, profile) {
+        if has_valid_homr_weights(&custom_dir) {
+            return (custom_dir, true);
+        }
+    }
+    (models_dir_for(data_dir), false)
+}
+
+pub fn profile_target_dpi(profile: OmrModelProfile) -> u32 {
+    match profile {
+        OmrModelProfile::Compact => 220,
+        OmrModelProfile::Balanced => TARGET_OMR_DPI,
+        OmrModelProfile::HighPrecision => 350,
+    }
+}
+
+fn omr_settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("omr_settings.json")
+}
+
+pub fn load_omr_settings(data_dir: &Path) -> OmrSettings {
+    let path = omr_settings_path(data_dir);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OmrSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_omr_settings(data_dir: &Path, settings: &OmrSettings) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| format!("Impossible de créer le dossier de configuration : {err}"))?;
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|err| format!("Sérialisation des réglages OMR impossible : {err}"))?;
+    fs::write(omr_settings_path(data_dir), json)
+        .map_err(|err| format!("Enregistrement de omr_settings.json impossible : {err}"))
+}
+
+fn detect_cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1)
+}
+
+fn detect_total_ram_gb(cpu_cores: usize) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                    if let Ok(bytes) = text.trim().parse::<u64>() {
+                        let gb = ((bytes as f64) / (1024.0 * 1024.0 * 1024.0)).round() as u32;
+                        if gb > 0 {
+                            return gb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(content) = fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            let gb = ((kb as f64) / (1024.0 * 1024.0)).round() as u32;
+                            if gb > 0 {
+                                return gb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cpu_cores >= 12 {
+        16
+    } else if cpu_cores >= 6 {
+        8
+    } else {
+        4
+    }
+}
+
+fn recommended_profile_for_hardware(cpu_cores: usize, total_ram_gb: u32) -> OmrModelProfile {
+    if total_ram_gb <= 4 || cpu_cores <= 2 {
+        OmrModelProfile::Compact
+    } else if total_ram_gb >= 16 && cpu_cores >= 8 {
+        OmrModelProfile::HighPrecision
+    } else {
+        OmrModelProfile::Balanced
+    }
+}
+
+/// Calcule le nombre optimal de workers ONNX parallèles et de threads intra-op par session
+/// selon le CPU, la RAM disponible, le profil de modèle et le mode matériel choisi.
+///
+/// Remarque d'ingénierie : le décodeur Transformer autorégressif (`batch=1`, KV-cache) est
+/// limité par la bande passante mémoire / cache L2 ; au-delà de 4–5 sessions parallèles ou
+/// avec plusieurs threads intra-op en *spin-wait* concurrent, le débit chute. On privilégie
+/// donc `1 thread intra-op` par worker dès qu'on parallélise plusieurs sessions.
+pub fn plan_omr_threading(
+    cpu_cores: usize,
+    total_ram_gb: u32,
+    profile: OmrModelProfile,
+    mode: OmrHardwareMode,
+) -> (usize, usize) {
+    let cores = cpu_cores.max(1);
+    // Chaque session ONNX consomme ~450 Mo de RAM ; on conserve au moins 2 Go libres pour l'OS/UI.
+    let ram_cap = ((total_ram_gb.saturating_sub(2) as usize) * 2 / 3).max(1);
+
+    let eco_workers = match profile {
+        OmrModelProfile::Compact => 1,
+        OmrModelProfile::Balanced | OmrModelProfile::HighPrecision => {
+            if cores >= 6 && ram_cap >= 2 {
+                2
+            } else {
+                1
+            }
+        }
+    }
+    .min(ram_cap)
+    .max(1);
+
+    let auto_workers = match profile {
+        OmrModelProfile::Compact => (cores / 4).clamp(1, 2),
+        OmrModelProfile::Balanced => (cores / 3).clamp(1, 4),
+        OmrModelProfile::HighPrecision => (cores / 2).clamp(1, 4),
+    }
+    .min(ram_cap)
+    .max(eco_workers);
+
+    let perf_workers = (cores / 2)
+        .clamp(1, 5)
+        .min(ram_cap)
+        .max(auto_workers);
+
+    let workers = match mode {
+        OmrHardwareMode::Eco => eco_workers,
+        OmrHardwareMode::Auto => auto_workers,
+        OmrHardwareMode::Performance => perf_workers,
+    };
+
+    // Un pool multi-workers tourne sans spin-wait concurrent avec `intra_threads = 1`.
+    // En mono-worker (petites machines / mode Éco), on exploite 1 à 4 threads intra-op.
+    let intra_threads = if workers > 1 {
+        1
+    } else {
+        match mode {
+            OmrHardwareMode::Eco => (cores / 2).clamp(1, 2),
+            OmrHardwareMode::Auto => (cores.saturating_sub(1).max(1)).clamp(1, 4),
+            OmrHardwareMode::Performance => cores.clamp(1, 4),
+        }
+    };
+
+    (workers, intra_threads)
+}
+
+pub fn detect_hardware_info(settings: &OmrSettings) -> OmrHardwareInfo {
+    let cpu_cores = detect_cpu_cores();
+    let total_ram_gb = detect_total_ram_gb(cpu_cores);
+    let recommended_profile = recommended_profile_for_hardware(cpu_cores, total_ram_gb);
+    let (planned_workers, planned_intra_threads) = plan_omr_threading(
+        cpu_cores,
+        total_ram_gb,
+        settings.model_profile,
+        settings.hardware_mode,
+    );
+
+    let execution_provider = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        "ONNX Runtime CPU (Apple Silicon NEON)".to_string()
+    } else if cfg!(target_arch = "aarch64") {
+        "ONNX Runtime CPU (ARM64 NEON)".to_string()
+    } else {
+        "ONNX Runtime CPU (SIMD multi-cœurs)".to_string()
+    };
+
+    OmrHardwareInfo {
+        cpu_cores,
+        total_ram_gb,
+        execution_provider,
+        recommended_profile,
+        planned_workers,
+        planned_intra_threads,
+    }
+}
+
+fn build_model_presets(
+    data_dir: &Path,
+    hardware: &OmrHardwareInfo,
+    hardware_mode: OmrHardwareMode,
+    base_models_ready: bool,
+) -> Vec<OmrModelPresetInfo> {
+    let profiles = [
+        (
+            OmrModelProfile::Compact,
+            "Léger / Mobile",
+            "Rapide · Faible RAM (220 DPI)",
+            "Idéal pour smartphones, tablettes ou machines avec 4 Go de RAM. Réduit la résolution de rastérisation et limite l'empreinte mémoire.",
+            100u32,
+        ),
+        (
+            OmrModelProfile::Balanced,
+            "Équilibré (Standard)",
+            "Recommandé · 300 DPI multi-thread",
+            "Meilleur compromis entre rapidité et fidélité musicale pour partitions chorales SATB imprimées ou scannées.",
+            100u32,
+        ),
+        (
+            OmrModelProfile::HighPrecision,
+            "Haute précision / Studio",
+            "Détails fins · 350 DPI · Parallélisme étendu",
+            "Rastérisation haute définition (350 DPI) pour petites notes, altérations serrées et scans denses. Exploite davantage de cœurs CPU.",
+            100u32,
+        ),
+    ];
+
+    profiles
+        .into_iter()
+        .map(|(id, label, tagline, description, disk_mb)| {
+            let (resolved_dir, uses_custom) = resolve_models_dir_for_profile(data_dir, id);
+            let installed = if uses_custom {
+                true
+            } else {
+                base_models_ready
+            };
+            let (w, _) = plan_omr_threading(
+                hardware.cpu_cores,
+                hardware.total_ram_gb,
+                id,
+                hardware_mode,
+            );
+            let estimated_ram_mb = (250 + (w as u32) * 380).max(500);
+            let actual_disk_mb = if uses_custom {
+                let bytes: u64 = REQUIRED_HOMR_MODELS
+                    .iter()
+                    .filter_map(|name| fs::metadata(resolved_dir.join(name)).ok())
+                    .map(|m| m.len())
+                    .sum();
+                ((bytes as f64) / (1024.0 * 1024.0)).round().max(1.0) as u32
+            } else {
+                disk_mb
+            };
+
+            OmrModelPresetInfo {
+                id,
+                label: label.to_string(),
+                tagline: tagline.to_string(),
+                description: description.to_string(),
+                target_dpi: profile_target_dpi(id),
+                estimated_disk_mb: actual_disk_mb,
+                estimated_ram_mb,
+                recommended: id == hardware.recommended_profile,
+                installed,
+                uses_custom_weights: uses_custom,
+            }
+        })
+        .collect()
+}
+
+/// Retourne l'état du pipeline OMR local (rastériseur `hayro`, matériel détecté, profils & poids ONNX).
 pub fn get_omr_status(data_dir: &Path) -> OmrStatus {
-    let models_dir = models_dir_for(data_dir);
-    let _ = fs::create_dir_all(&models_dir);
+    let settings = load_omr_settings(data_dir);
+    let hardware = detect_hardware_info(&settings);
+    let (active_models_dir, _uses_custom) =
+        resolve_models_dir_for_profile(data_dir, settings.model_profile);
+    let base_models_dir = models_dir_for(data_dir);
+    let _ = fs::create_dir_all(&base_models_dir);
 
     let models: Vec<OmrModelFileStatus> = REQUIRED_HOMR_MODELS
         .iter()
         .map(|name| {
-            let expected = models_dir.join(name);
+            let expected = active_models_dir.join(name);
             let meta = fs::metadata(&expected).ok();
             OmrModelFileStatus {
                 name: (*name).to_string(),
                 expected_path: expected.to_string_lossy().to_string(),
-                present: meta.as_ref().map(|m| m.is_file() && m.len() > 1_000_000).unwrap_or(false),
+                present: meta
+                    .as_ref()
+                    .map(|m| m.is_file() && m.len() > 1_000_000)
+                    .unwrap_or(false),
                 size_bytes: meta.map(|m| m.len()),
             }
         })
         .collect();
 
     let local_models_ready = models.iter().all(|m| m.present);
+    let base_ready = has_valid_homr_weights(&base_models_dir);
+    let available_profiles =
+        build_model_presets(data_dir, &hardware, settings.hardware_mode, base_ready);
+    let target_dpi = profile_target_dpi(settings.model_profile);
 
     OmrStatus {
-        rasterizer: "hayro 0.10 (100 % Rust pur, 300 DPI)".to_string(),
+        rasterizer: format!(
+            "hayro 0.10 (100 % Rust pur, {} DPI, {} workers)",
+            target_dpi, hardware.planned_workers
+        ),
         active_backend: OmrBackendKind::LocalOnnx,
-        models_dir: models_dir.to_string_lossy().to_string(),
+        models_dir: active_models_dir.to_string_lossy().to_string(),
         local_models_ready,
         models,
         remote_endpoint: None,
+        settings,
+        hardware,
+        available_profiles,
     }
 }
 
-/// Exécute le pipeline portable complet PDF → images 300 DPI (`hayro`) → prétraitement
-/// → détection des portées/systèmes → inférence ONNX `homr` → empaquetage `.choral`.
+/// Exécute le pipeline portable complet PDF → images (`hayro` multi-thread) → prétraitement
+/// → détection des portées/systèmes → inférence ONNX `homr` parallèle → empaquetage `.choral`.
 pub fn import_pdf_portable<F>(
     pdf_path: &Path,
     data_dir: &Path,
@@ -357,6 +820,8 @@ pub fn import_pdf_portable<F>(
 where
     F: FnMut(OmrProgressEvent),
 {
+    let started_at = Instant::now();
+
     if !pdf_path.exists() {
         return Err(format!("Fichier PDF introuvable : {}", pdf_path.display()));
     }
@@ -374,6 +839,12 @@ where
         ));
     }
 
+    let settings = load_omr_settings(data_dir);
+    let hardware = detect_hardware_info(&settings);
+    let target_dpi = profile_target_dpi(settings.model_profile);
+    let (models_dir, _uses_custom) =
+        resolve_models_dir_for_profile(data_dir, settings.model_profile);
+
     let pdf_bytes = fs::read(pdf_path)
         .map_err(|err| format!("Impossible de lire le PDF {}: {err}", pdf_path.display()))?;
 
@@ -383,7 +854,18 @@ where
         .unwrap_or("Partition importée")
         .to_string();
 
-    let rasterized_pages = rasterize_and_analyze_pdf_bytes(&pdf_bytes, &mut on_progress)?;
+    let raster_workers = match settings.hardware_mode {
+        OmrHardwareMode::Eco => hardware.planned_workers,
+        OmrHardwareMode::Auto | OmrHardwareMode::Performance => (hardware.cpu_cores / 2)
+            .clamp(hardware.planned_workers, 8),
+    };
+
+    let rasterized_pages = rasterize_and_analyze_pdf_bytes_configured(
+        &pdf_bytes,
+        target_dpi,
+        raster_workers,
+        &mut on_progress,
+    )?;
     let page_count = rasterized_pages.len();
 
     let total_staves: usize = rasterized_pages.iter().map(|p| p.staves.len()).sum();
@@ -391,7 +873,11 @@ where
     let detected_voices = estimate_voice_count(&rasterized_pages);
     let parts = build_choral_parts(detected_voices);
 
-    let backend = LocalOnnxOmrBackend::new(models_dir_for(data_dir));
+    let backend = LocalOnnxOmrBackend::with_threading(
+        models_dir,
+        hardware.planned_workers,
+        hardware.planned_intra_threads,
+    );
     let recognition = backend.recognize(&title, &rasterized_pages, &parts, &mut on_progress)?;
 
     on_progress(OmrProgressEvent {
@@ -447,6 +933,8 @@ where
         })
         .collect();
 
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+
     on_progress(OmrProgressEvent {
         stage: "done".to_string(),
         page: page_count,
@@ -454,7 +942,9 @@ where
         percent: 100,
         message: if recognition.used_onnx_recognition {
             format!(
-                "Reconnaissance terminée : {} note(s) extraites.",
+                "Reconnaissance terminée en {:.1} s ({} workers) : {} note(s) extraites.",
+                elapsed_ms as f64 / 1000.0,
+                hardware.planned_workers,
                 recognition.recognized_notes
             )
         } else {
@@ -471,7 +961,249 @@ where
         used_onnx_recognition: recognition.used_onnx_recognition,
         pages: pages_report,
         warnings: recognition.warnings,
+        elapsed_ms,
+        workers_used: hardware.planned_workers,
+        profile_used: settings.model_profile,
     })
+}
+
+fn rasterize_single_pdf_page<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    page_num: usize,
+    target_dpi: u32,
+    cache: &RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+) -> Result<RasterizedPage, String> {
+    let (pt_w, pt_h) = page.render_dimensions();
+    let target_scale = target_dpi as f32 / PDF_POINTS_PER_INCH;
+    let max_scale = (MAX_RASTER_DIM / pt_w.max(pt_h).max(1.0)).min(target_scale);
+    let scale = max_scale.max(1.0);
+    let effective_dpi = (scale * PDF_POINTS_PER_INCH).round() as u32;
+
+    let pixmap = hayro::render(
+        page,
+        cache,
+        interpreter_settings,
+        render_settings,
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+
+    let width = pixmap.width() as u32;
+    let height = pixmap.height() as u32;
+    let rgba_pixels = pixmap.data();
+
+    let mut gray = Vec::with_capacity((width as usize) * (height as usize));
+    for px in rgba_pixels {
+        let luma = ((px.r as u32 * 77 + px.g as u32 * 150 + px.b as u32 * 29) >> 8) as u8;
+        gray.push(luma);
+    }
+
+    let threshold = compute_otsu_threshold(&gray);
+    let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
+    let systems =
+        group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
+    let systems_detected = systems.len();
+    let preview_data_url =
+        render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
+
+    Ok(RasterizedPage {
+        page_number: page_num,
+        width,
+        height,
+        dpi: effective_dpi,
+        gray,
+        staves,
+        systems,
+        systems_detected,
+        preview_data_url,
+    })
+}
+
+/// Rastérise chaque page d'un PDF à `target_dpi` via `hayro` (parallélisé sur `worker_count`
+/// threads indépendants), applique Otsu et détecte les portées 5 lignes & systèmes ouverts.
+pub fn rasterize_and_analyze_pdf_bytes_configured<F>(
+    pdf_bytes: &[u8],
+    target_dpi: u32,
+    worker_count: usize,
+    on_progress: &mut F,
+) -> Result<Vec<RasterizedPage>, String>
+where
+    F: FnMut(OmrProgressEvent),
+{
+    let shared_bytes = Arc::new(pdf_bytes.to_vec());
+    let probe_pdf = Pdf::new(Arc::clone(&shared_bytes))
+        .map_err(|err| format!("Impossible d'analyser la structure PDF : {err:?}"))?;
+    let total_pages = probe_pdf.pages().len();
+    if total_pages == 0 {
+        return Err("Le fichier PDF ne contient aucune page.".to_string());
+    }
+
+    let effective_workers = worker_count.max(1).min(total_pages);
+    if effective_workers <= 1 {
+        let pages = probe_pdf.pages();
+        let cache = RenderCache::new();
+        let interpreter_settings = InterpreterSettings::default();
+        let render_settings = RenderSettings::default();
+        let mut results = Vec::with_capacity(total_pages);
+
+        for (idx, page) in pages.iter().enumerate() {
+            let page_num = idx + 1;
+            let base_percent = ((idx as f32 / total_pages as f32) * 40.0) as u8;
+            on_progress(OmrProgressEvent {
+                stage: "rasterizing".to_string(),
+                page: page_num,
+                total_pages,
+                percent: base_percent.max(4),
+                message: format!(
+                    "Page {page_num}/{total_pages} — Rastérisation {target_dpi} DPI (hayro)…"
+                ),
+            });
+
+            let rasterized = rasterize_single_pdf_page(
+                page,
+                page_num,
+                target_dpi,
+                &cache,
+                &interpreter_settings,
+                &render_settings,
+            )?;
+
+            on_progress(OmrProgressEvent {
+                stage: "preprocessing".to_string(),
+                page: page_num,
+                total_pages,
+                percent: (base_percent + (20 / total_pages.max(1)) as u8).min(40),
+                message: format!(
+                    "Page {page_num}/{total_pages} — {} portée(s) détectée(s) ({}×{})",
+                    rasterized.staves.len(),
+                    rasterized.width,
+                    rasterized.height
+                ),
+            });
+
+            results.push(rasterized);
+        }
+        return Ok(results);
+    }
+
+    drop(probe_pdf);
+    on_progress(OmrProgressEvent {
+        stage: "rasterizing".to_string(),
+        page: 1,
+        total_pages,
+        percent: 4,
+        message: format!(
+            "Rastérisation {target_dpi} DPI parallèle ({effective_workers} workers) de {total_pages} page(s)…"
+        ),
+    });
+
+    let next_page = AtomicUsize::new(0);
+    let completed_pages = AtomicUsize::new(0);
+    let results_slot: Mutex<Vec<Option<RasterizedPage>>> =
+        Mutex::new((0..total_pages).map(|_| None).collect());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel::<OmrProgressEvent>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..effective_workers {
+            let bytes = Arc::clone(&shared_bytes);
+            let tx = progress_tx.clone();
+            let next_page = &next_page;
+            let completed_pages = &completed_pages;
+            let results_slot = &results_slot;
+            let first_err = &first_err;
+            scope.spawn(move || {
+                let pdf = match Pdf::new(bytes) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Ok(mut guard) = first_err.lock() {
+                            if guard.is_none() {
+                                *guard =
+                                    Some(format!("Impossible d'analyser la structure PDF : {err:?}"));
+                            }
+                        }
+                        return;
+                    }
+                };
+                let pages = pdf.pages();
+                let cache = RenderCache::new();
+                let interpreter_settings = InterpreterSettings::default();
+                let render_settings = RenderSettings::default();
+
+                loop {
+                    if let Ok(guard) = first_err.lock() {
+                        if guard.is_some() {
+                            break;
+                        }
+                    }
+                    let idx = next_page.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_pages {
+                        break;
+                    }
+                    let page_num = idx + 1;
+                    match rasterize_single_pdf_page(
+                        &pages[idx],
+                        page_num,
+                        target_dpi,
+                        &cache,
+                        &interpreter_settings,
+                        &render_settings,
+                    ) {
+                        Ok(rasterized) => {
+                            let staves_count = rasterized.staves.len();
+                            if let Ok(mut slots) = results_slot.lock() {
+                                slots[idx] = Some(rasterized);
+                            }
+                            let done = completed_pages.fetch_add(1, Ordering::Relaxed) + 1;
+                            let pct = ((done * 40) / total_pages.max(1)).clamp(6, 40) as u8;
+                            let _ = tx.send(OmrProgressEvent {
+                                stage: "preprocessing".to_string(),
+                                page: page_num,
+                                total_pages,
+                                percent: pct,
+                                message: format!(
+                                    "Rastérisation parallèle ({effective_workers} workers) — {done}/{total_pages} page(s), {staves_count} portée(s)"
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            if let Ok(mut guard) = first_err.lock() {
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(progress_tx);
+        while let Ok(evt) = progress_rx.recv() {
+            on_progress(evt);
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+
+    let raw_slots = results_slot
+        .into_inner()
+        .map_err(|_| "Erreur interne de synchronisation lors de la rastérisation PDF".to_string())?;
+    let mut results = Vec::with_capacity(total_pages);
+    for slot in raw_slots {
+        match slot {
+            Some(page) => results.push(page),
+            None => return Err("Une page PDF n'a pas pu être rastérisée.".to_string()),
+        }
+    }
+    Ok(results)
 }
 
 /// Rastérise chaque page d'un PDF à 300 DPI via `hayro` (100 % Rust pur),
@@ -483,93 +1215,7 @@ pub fn rasterize_and_analyze_pdf_bytes<F>(
 where
     F: FnMut(OmrProgressEvent),
 {
-    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
-        .map_err(|err| format!("Impossible d'analyser la structure PDF : {err:?}"))?;
-
-    let pages = pdf.pages();
-    let total_pages = pages.len();
-    if total_pages == 0 {
-        return Err("Le fichier PDF ne contient aucune page.".to_string());
-    }
-
-    let cache = RenderCache::new();
-    let interpreter_settings = InterpreterSettings::default();
-    let render_settings = RenderSettings::default();
-
-    let mut results = Vec::with_capacity(total_pages);
-
-    for (idx, page) in pages.iter().enumerate() {
-        let page_num = idx + 1;
-        let base_percent = ((idx as f32 / total_pages as f32) * 40.0) as u8;
-
-        on_progress(OmrProgressEvent {
-            stage: "rasterizing".to_string(),
-            page: page_num,
-            total_pages,
-            percent: base_percent.max(4),
-            message: format!(
-                "Page {page_num}/{total_pages} — Rastérisation 300 DPI (hayro)…"
-            ),
-        });
-
-        let (pt_w, pt_h) = page.render_dimensions();
-        let target_scale = TARGET_OMR_DPI as f32 / PDF_POINTS_PER_INCH;
-        let max_scale = (MAX_RASTER_DIM / pt_w.max(pt_h).max(1.0)).min(target_scale);
-        let scale = max_scale.max(1.0);
-        let effective_dpi = (scale * PDF_POINTS_PER_INCH).round() as u32;
-
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &interpreter_settings,
-            &render_settings,
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
-        );
-
-        let width = pixmap.width() as u32;
-        let height = pixmap.height() as u32;
-        let rgba_pixels = pixmap.data();
-
-        on_progress(OmrProgressEvent {
-            stage: "preprocessing".to_string(),
-            page: page_num,
-            total_pages,
-            percent: (base_percent + (20 / total_pages.max(1)) as u8).min(40),
-            message: format!(
-                "Page {page_num}/{total_pages} — Détection des portées ({width}×{height})…"
-            ),
-        });
-
-        let mut gray = Vec::with_capacity((width as usize) * (height as usize));
-        for px in rgba_pixels {
-            let luma = ((px.r as u32 * 77 + px.g as u32 * 150 + px.b as u32 * 29) >> 8) as u8;
-            gray.push(luma);
-        }
-
-        let threshold = compute_otsu_threshold(&gray);
-        let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
-        let systems = group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
-        let systems_detected = systems.len();
-        let preview_data_url = render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
-
-        results.push(RasterizedPage {
-            page_number: page_num,
-            width,
-            height,
-            dpi: effective_dpi,
-            gray,
-            staves,
-            systems,
-            systems_detected,
-            preview_data_url,
-        });
-    }
-
-    Ok(results)
+    rasterize_and_analyze_pdf_bytes_configured(pdf_bytes, TARGET_OMR_DPI, 1, on_progress)
 }
 
 /// Seuil automatique d'Otsu pour séparer l'encre noire du fond papier.
@@ -4342,5 +4988,49 @@ mod tests {
         verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
         assert_eq!(syms[2].pitch, "A4");
         assert_eq!(syms[2].lift, "_");
+    }
+
+    #[test]
+    fn hardware_profile_adapts_workers_to_mode_and_settings_persist() {
+        for (cores, ram) in [(2usize, 4u32), (8, 8), (10, 16), (16, 32)] {
+            for profile in [
+                OmrModelProfile::Compact,
+                OmrModelProfile::Balanced,
+                OmrModelProfile::HighPrecision,
+            ] {
+                let (w_eco, t_eco) =
+                    plan_omr_threading(cores, ram, profile, OmrHardwareMode::Eco);
+                let (w_auto, t_auto) =
+                    plan_omr_threading(cores, ram, profile, OmrHardwareMode::Auto);
+                let (w_perf, t_perf) =
+                    plan_omr_threading(cores, ram, profile, OmrHardwareMode::Performance);
+
+                assert!(w_eco >= 1 && t_eco >= 1);
+                assert!(w_auto >= w_eco && t_auto >= 1);
+                assert!(w_perf >= w_auto && t_perf >= 1);
+            }
+        }
+
+        assert_eq!(recommended_profile_for_hardware(2, 4), OmrModelProfile::Compact);
+        assert_eq!(recommended_profile_for_hardware(6, 8), OmrModelProfile::Balanced);
+        assert_eq!(
+            recommended_profile_for_hardware(10, 16),
+            OmrModelProfile::HighPrecision
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "choralreader_omr_settings_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let chosen = OmrSettings {
+            model_profile: OmrModelProfile::HighPrecision,
+            hardware_mode: OmrHardwareMode::Performance,
+        };
+        save_omr_settings(&tmp, &chosen).expect("save settings");
+        let loaded = load_omr_settings(&tmp);
+        assert_eq!(loaded.model_profile, OmrModelProfile::HighPrecision);
+        assert_eq!(loaded.hardware_mode, OmrHardwareMode::Performance);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
