@@ -50,6 +50,14 @@ export interface NoteEntry {
   isTiedContinuation?: boolean;
 }
 
+export interface MeasureEntry {
+  measureNumber: number;
+  elementId: string | null;
+  pageIndex: number;
+  startBeat: number;
+  endBeat: number;
+}
+
 export interface BookItem {
   score_id: string;
   file_path: string;

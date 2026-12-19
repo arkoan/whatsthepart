@@ -1,15 +1,18 @@
 import {
   Activity,
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
   Ear,
   FileScan,
   FolderOpen,
+  ListMusic,
   Music,
   Pause,
   Play,
   SkipBack,
-  SkipForward,
-  Square,
+  StepBack,
+  StepForward,
 } from "lucide-react";
 import type { TempoTapFeedback } from "../hooks/useTempoTap";
 import type { PlatformCapabilities, TouchMode } from "../types/choral";
@@ -22,6 +25,13 @@ export interface TransportBarProps {
   touchMode: TouchMode;
   capabilities: PlatformCapabilities;
   lastFeedback: TempoTapFeedback | null;
+  currentMeasure: number;
+  totalMeasures: number;
+  canRestart: boolean;
+  canPrevMeasure: boolean;
+  canNextMeasure: boolean;
+  activeScoreIndex: number;
+  totalBookScores: number;
   canPrevScore: boolean;
   canNextScore: boolean;
   onToggleSidebar: () => void;
@@ -29,7 +39,9 @@ export interface TransportBarProps {
   onOpenScoreNative: () => void;
   onOpenScoreFile: (file: File) => void;
   onPlayPause: () => void;
-  onStop: () => void;
+  onRestart: () => void;
+  onPrevMeasure: () => void;
+  onNextMeasure: () => void;
   onPrevScore: () => void;
   onNextScore: () => void;
   onPlayStartingChord: () => void;
@@ -46,6 +58,13 @@ export function TransportBar({
   touchMode,
   capabilities,
   lastFeedback,
+  currentMeasure,
+  totalMeasures,
+  canRestart,
+  canPrevMeasure,
+  canNextMeasure,
+  activeScoreIndex,
+  totalBookScores,
   canPrevScore,
   canNextScore,
   onToggleSidebar,
@@ -53,7 +72,9 @@ export function TransportBar({
   onOpenScoreNative,
   onOpenScoreFile,
   onPlayPause,
-  onStop,
+  onRestart,
+  onPrevMeasure,
+  onNextMeasure,
   onPrevScore,
   onNextScore,
   onPlayStartingChord,
@@ -74,11 +95,50 @@ export function TransportBar({
           <BookOpen size={18} />
         </button>
 
-        <div className="score-heading">
-          <h1>{title}</h1>
-          <span className="runtime-pill">
-            {capabilities.runtime === "tauri" ? "Tauri Natif" : "Web PWA"}
-          </span>
+        {/* Navigation entre morceaux du Book — visuellement distincte des contrôles de lecture */}
+        <div
+          className="book-piece-switcher"
+          role="group"
+          aria-label="Navigation entre les morceaux du Book"
+        >
+          <button
+            type="button"
+            className="piece-nav-btn"
+            disabled={!canPrevScore}
+            onClick={onPrevScore}
+            title="Morceau précédent du Book"
+            aria-label="Morceau précédent du Book"
+          >
+            <ChevronLeft size={15} />
+          </button>
+
+          <div className="piece-heading-meta">
+            <div className="piece-title-row">
+              <ListMusic size={14} className="piece-icon" />
+              <h1 title={title}>{title}</h1>
+            </div>
+            <div className="piece-sub-row">
+              {totalBookScores > 0 && activeScoreIndex >= 0 && (
+                <span className="book-index-pill">
+                  Morceau {activeScoreIndex + 1} / {totalBookScores}
+                </span>
+              )}
+              <span className="runtime-pill">
+                {capabilities.runtime === "tauri" ? "Tauri Natif" : "Web PWA"}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="piece-nav-btn"
+            disabled={!canNextScore}
+            onClick={onNextScore}
+            title="Morceau suivant du Book"
+            aria-label="Morceau suivant du Book"
+          >
+            <ChevronRight size={15} />
+          </button>
         </div>
 
         <button
@@ -124,54 +184,75 @@ export function TransportBar({
         )}
       </div>
 
+      {/* Contrôles de lecture de la partition en cours (Début, -1 mes., Lecture/Pause, +1 mes.) */}
       <div className="transport-group">
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={!canPrevScore}
-          onClick={onPrevScore}
-          title="Morceau précédent du Book"
-          aria-label="Morceau précédent"
+        <div
+          className="playback-transport-deck"
+          role="group"
+          aria-label="Contrôles de lecture de la partition"
         >
-          <SkipBack size={16} />
-        </button>
+          <button
+            type="button"
+            className="transport-deck-btn"
+            disabled={!canRestart}
+            onClick={onRestart}
+            title="Revenir au début de la partition (touche Début)"
+            aria-label="Revenir au début"
+          >
+            <SkipBack size={15} />
+            <span className="deck-btn-label">Début</span>
+          </button>
 
-        <button
-          type="button"
-          className="btn-transport-primary"
-          onClick={onPlayPause}
-          aria-label={isPlaying ? "Pause" : "Lecture"}
-        >
-          {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-          <span>{isPlaying ? "Pause" : "Lecture"}</span>
-        </button>
+          <button
+            type="button"
+            className="transport-deck-btn"
+            disabled={!canPrevMeasure}
+            onClick={onPrevMeasure}
+            title="Reculer d'une mesure (←)"
+            aria-label="Mesure précédente"
+          >
+            <StepBack size={15} />
+            <span className="deck-btn-label">−1 mes.</span>
+          </button>
 
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onStop}
-          title="Stop et retour au début"
-          aria-label="Stop"
-        >
-          <Square size={15} />
-        </button>
+          <button
+            type="button"
+            className={`btn-transport-primary ${isPlaying ? "playing" : ""}`}
+            onClick={onPlayPause}
+            title={isPlaying ? "Mettre en pause (Espace)" : "Lancer la lecture (Espace)"}
+            aria-label={isPlaying ? "Pause" : "Lecture"}
+          >
+            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            <span>{isPlaying ? "Pause" : "Lecture"}</span>
+          </button>
 
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={!canNextScore}
-          onClick={onNextScore}
-          title="Morceau suivant du Book"
-          aria-label="Morceau suivant"
-        >
-          <SkipForward size={16} />
-        </button>
+          <button
+            type="button"
+            className="transport-deck-btn"
+            disabled={!canNextMeasure}
+            onClick={onNextMeasure}
+            title="Avancer d'une mesure (→)"
+            aria-label="Mesure suivante"
+          >
+            <span className="deck-btn-label">+1 mes.</span>
+            <StepForward size={15} />
+          </button>
+
+          {totalMeasures > 0 && (
+            <span
+              className="measure-readout"
+              title="Mesure courante du marqueur de lecture"
+            >
+              Mes. {currentMeasure} / {totalMeasures}
+            </span>
+          )}
+        </div>
 
         <button
           type="button"
           className="btn-chord"
           onClick={onPlayStartingChord}
-          title="Jouer l'accord de départ des voix actives"
+          title="Jouer l'accord de départ à la mesure courante"
         >
           <Music size={15} />
           <span>Accord de départ</span>

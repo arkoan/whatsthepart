@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { usePinchZoom } from "../hooks/usePinchZoom";
 import type {
+  MeasureEntry,
   NoteEntry,
   PartConfig,
   SourcePdfPagePreview,
@@ -33,6 +34,7 @@ export interface ScoreViewerProps {
   pages: string[];
   parts: PartConfig[];
   notes: NoteEntry[];
+  measures: MeasureEntry[];
   currentBeat: number;
   touchMode: TouchMode;
   isLoading: boolean;
@@ -44,6 +46,8 @@ export interface ScoreViewerProps {
   onToggleContinuousMode: (continuous: boolean) => void;
   onToggleRasterGuides: (show: boolean) => void;
   onNoteTap: (note: NoteEntry) => void;
+  onSeekBeat: (beat: number) => void;
+  onCursorDragStateChange?: (isDragging: boolean) => void;
 }
 
 interface BeatAnchorRect {
@@ -55,8 +59,18 @@ interface BeatAnchorRect {
   systemKey: string;
 }
 
+interface SystemGeometry {
+  pageIndex: number;
+  systemKey: string;
+  top: number;
+  bottom: number;
+  height: number;
+  anchors: BeatAnchorRect[];
+}
+
 interface CursorOverlay {
   pageIndex: number;
+  systemKey: string;
   x: number;
   top: number;
   height: number;
@@ -122,6 +136,7 @@ export function ScoreViewer({
   pages,
   parts,
   notes,
+  measures,
   currentBeat,
   touchMode,
   isLoading,
@@ -133,12 +148,16 @@ export function ScoreViewer({
   onToggleContinuousMode,
   onToggleRasterGuides,
   onNoteTap,
+  onSeekBeat,
+  onCursorDragStateChange,
 }: ScoreViewerProps) {
   const [verovioZoom, setVerovioZoom] = useState<number>(100);
   const [rasterZoom, setRasterZoom] = useState<number>(100);
   const [darkStandMode, setDarkStandMode] = useState<boolean>(false);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [beatAnchors, setBeatAnchors] = useState<BeatAnchorRect[]>([]);
+  const [systemsGeometry, setSystemsGeometry] = useState<SystemGeometry[]>([]);
+  const [isDraggingCursor, setIsDraggingCursor] = useState<boolean>(false);
 
   // Contrôles de superposition / comparaison du raster PDF original
   const [rasterMode, setRasterMode] = useState<RasterViewMode>("score");
@@ -152,6 +171,10 @@ export function ScoreViewer({
   const splitRasterViewportRef = useRef<HTMLDivElement | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const lastFlashedElRef = useRef<Element | null>(null);
+  const isDraggingCursorRef = useRef<boolean>(false);
+  const prevBeatForPageFollowRef = useRef<number>(currentBeat);
+  const cursorElRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledSystemRef = useRef<string | null>(null);
 
   const hasSourcePdf = sourcePdfPages.length > 0;
   const isSplitMode = rasterMode === "split" && hasSourcePdf;
@@ -170,9 +193,48 @@ export function ScoreViewer({
     return map;
   }, [notes]);
 
+  const measureById = useMemo(() => {
+    const map = new Map<string, MeasureEntry>();
+    for (const m of measures) {
+      if (m.elementId) {
+        map.set(m.elementId, m);
+      }
+    }
+    return map;
+  }, [measures]);
+
   useEffect(() => {
     setCurrentPageIndex(0);
   }, [pages]);
+
+  // En mode paginé, bascule automatiquement sur la page contenant le curseur lorsque la position change.
+  useEffect(() => {
+    if (continuousMode || measures.length === 0) {
+      prevBeatForPageFollowRef.current = currentBeat;
+      return;
+    }
+    if (Math.abs(currentBeat - prevBeatForPageFollowRef.current) < 0.001) {
+      return;
+    }
+    prevBeatForPageFollowRef.current = currentBeat;
+
+    let activeMeasure = measures[0];
+    for (let i = 0; i < measures.length; i += 1) {
+      if (measures[i].startBeat <= currentBeat + 0.001) {
+        activeMeasure = measures[i];
+      } else {
+        break;
+      }
+    }
+    if (
+      activeMeasure &&
+      activeMeasure.pageIndex >= 0 &&
+      activeMeasure.pageIndex < pages.length &&
+      activeMeasure.pageIndex !== currentPageIndex
+    ) {
+      setCurrentPageIndex(activeMeasure.pageIndex);
+    }
+  }, [continuousMode, currentBeat, currentPageIndex, measures, pages.length]);
 
   const visiblePageIndices = continuousMode
     ? pages.map((_, idx) => idx)
@@ -236,10 +298,12 @@ export function ScoreViewer({
     });
   }, [pages, parts, currentPageIndex, continuousMode, rasterMode]);
 
-  // Mesure les coordonnées réelles des notes rendues par Verovio pour placer le curseur de tempo.
+  // Mesure les coordonnées réelles des notes et mesures rendues par Verovio pour placer
+  // et glisser le curseur de lecture de manière fluide, même sur les mesures de silence.
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const anchorsByBeat = new Map<string, BeatAnchorRect>();
+      const collectedSystems: SystemGeometry[] = [];
 
       const indicesToMeasure = continuousMode
         ? pages.map((_, idx) => idx)
@@ -257,6 +321,23 @@ export function ScoreViewer({
           const sysTop = sysRect.top - containerRect.top;
           const sysHeight = Math.max(40, sysRect.height);
           const systemKey = `${pageIdx}:${sysIdx}`;
+          const systemAnchorsByBeat = new Map<string, BeatAnchorRect>();
+
+          const registerAnchor = (beat: number, x: number, overwrite = false) => {
+            const beatKey = `${systemKey}:${beat.toFixed(4)}`;
+            if (overwrite || !systemAnchorsByBeat.has(beatKey)) {
+              const anchor: BeatAnchorRect = {
+                beat,
+                pageIndex: pageIdx,
+                x,
+                top: sysTop,
+                height: sysHeight,
+                systemKey,
+              };
+              systemAnchorsByBeat.set(beatKey, anchor);
+              anchorsByBeat.set(beatKey, anchor);
+            }
+          };
 
           const noteEls = systemEl.querySelectorAll("g.note[id]");
           noteEls.forEach((noteEl) => {
@@ -268,32 +349,71 @@ export function ScoreViewer({
             const noteRect = noteEl.getBoundingClientRect();
             const centerX =
               noteRect.left - containerRect.left + noteRect.width * 0.5;
-            const beatKey = `${systemKey}:${entry.beatPosition.toFixed(4)}`;
+            registerAnchor(entry.beatPosition, centerX, false);
+          });
 
-            if (!anchorsByBeat.has(beatKey)) {
-              anchorsByBeat.set(beatKey, {
-                beat: entry.beatPosition,
-                pageIndex: pageIdx,
-                x: centerX,
-                top: sysTop,
-                height: sysHeight,
-                systemKey,
-              });
+          // Ajoute des ancres aux bornes des mesures (utile pour les mesures de silences et le glisser fluide).
+          const measureEls = Array.from(
+            systemEl.querySelectorAll("g.measure[id]"),
+          );
+          measureEls.forEach((measureEl, mIdx) => {
+            const mId = measureEl.getAttribute("id");
+            if (!mId) return;
+            const mEntry = measureById.get(mId);
+            if (!mEntry) return;
+            const mRect = measureEl.getBoundingClientRect();
+            if (mRect.width <= 4) return;
+            const leftX = mRect.left - containerRect.left + Math.min(12, mRect.width * 0.12);
+            const rightX = mRect.right - containerRect.left - Math.min(6, mRect.width * 0.05);
+
+            const hasStartNote = Array.from(systemAnchorsByBeat.values()).some(
+              (a) => Math.abs(a.beat - mEntry.startBeat) < 0.05,
+            );
+            if (!hasStartNote) {
+              registerAnchor(mEntry.startBeat, leftX, false);
+            }
+            if (mIdx === measureEls.length - 1) {
+              const hasEndAnchor = Array.from(systemAnchorsByBeat.values()).some(
+                (a) => Math.abs(a.beat - mEntry.endBeat) < 0.05,
+              );
+              if (!hasEndAnchor) {
+                registerAnchor(mEntry.endBeat, rightX, false);
+              }
             }
           });
+
+          const sysSorted = Array.from(systemAnchorsByBeat.values()).sort(
+            (a, b) => a.beat - b.beat,
+          );
+          if (sysSorted.length > 0) {
+            collectedSystems.push({
+              pageIndex: pageIdx,
+              systemKey,
+              top: sysTop,
+              bottom: sysTop + sysHeight,
+              height: sysHeight,
+              anchors: sysSorted,
+            });
+          }
         });
       }
 
-      const sorted = Array.from(anchorsByBeat.values()).sort(
-        (a, b) => a.beat - b.beat,
-      );
+      const sorted = Array.from(anchorsByBeat.values()).sort((a, b) => {
+        if (a.beat !== b.beat) return a.beat - b.beat;
+        if (a.pageIndex !== b.pageIndex) return a.pageIndex - b.pageIndex;
+        return a.systemKey.localeCompare(b.systemKey, undefined, {
+          numeric: true,
+        });
+      });
       setBeatAnchors(sorted);
+      setSystemsGeometry(collectedSystems);
     });
 
     return () => cancelAnimationFrame(raf);
   }, [
     pages,
     noteIndex,
+    measureById,
     verovioZoom,
     continuousMode,
     currentPageIndex,
@@ -328,6 +448,7 @@ export function ScoreViewer({
       );
       return {
         pageIndex: prev.pageIndex,
+        systemKey: prev.systemKey,
         x: prev.x + (next.x - prev.x) * ratio,
         top: prev.top,
         height: prev.height,
@@ -336,11 +457,26 @@ export function ScoreViewer({
 
     return {
       pageIndex: prev.pageIndex,
+      systemKey: prev.systemKey,
       x: prev.x,
       top: prev.top,
       height: prev.height,
     };
   }, [beatAnchors, currentBeat]);
+
+  // Garde automatiquement le système courant visible lorsque le marqueur change de ligne (sauf pendant un glisser manuel).
+  useEffect(() => {
+    if (!cursorOverlay || isDraggingCursorRef.current) return;
+    if (lastScrolledSystemRef.current === cursorOverlay.systemKey) return;
+    const isInitial = lastScrolledSystemRef.current === null;
+    lastScrolledSystemRef.current = cursorOverlay.systemKey;
+    if (isInitial) return;
+    cursorElRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [cursorOverlay]);
 
   useEffect(() => {
     const activeIds = new Set<string>();
@@ -367,31 +503,165 @@ export function ScoreViewer({
     });
   }, [currentBeat, notes, pages, currentPageIndex, continuousMode, rasterMode]);
 
+  const resolveBeatFromClientPoint = (
+    clientX: number,
+    clientY: number,
+  ): number | null => {
+    if (systemsGeometry.length === 0) return null;
+
+    // 1. Trouve la page la plus proche verticalement du pointeur.
+    let bestPageIdx: number | null = null;
+    let bestPageRect: DOMRect | null = null;
+    let bestPageDist = Number.POSITIVE_INFINITY;
+
+    for (const pageIdx of visiblePageIndices) {
+      const container = pageRefs.current[pageIdx];
+      if (!container) continue;
+      const rect = container.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const dist =
+        clientY < rect.top
+          ? rect.top - clientY
+          : clientY > rect.bottom
+            ? clientY - rect.bottom
+            : 0;
+      if (dist < bestPageDist) {
+        bestPageDist = dist;
+        bestPageIdx = pageIdx;
+        bestPageRect = rect;
+      }
+    }
+
+    if (bestPageIdx === null || !bestPageRect) return null;
+
+    const localX = clientX - bestPageRect.left;
+    const localY = clientY - bestPageRect.top;
+
+    // 2. Sélectionne le système de cette page contenant `localY` (ou le plus proche verticalement).
+    const pageSystems = systemsGeometry.filter(
+      (s) => s.pageIndex === bestPageIdx,
+    );
+    if (pageSystems.length === 0) return null;
+
+    let bestSys = pageSystems[0];
+    let bestSysDist = Number.POSITIVE_INFINITY;
+    for (const sys of pageSystems) {
+      const dist =
+        localY < sys.top
+          ? sys.top - localY
+          : localY > sys.bottom
+            ? localY - sys.bottom
+            : 0;
+      if (dist < bestSysDist) {
+        bestSysDist = dist;
+        bestSys = sys;
+      }
+    }
+
+    const anchors = bestSys.anchors;
+    if (anchors.length === 0) return null;
+    if (anchors.length === 1) return anchors[0].beat;
+
+    // 3. Interpole la position en noires le long des ancres horizontales du système.
+    const byX = [...anchors].sort((a, b) => a.x - b.x);
+    if (localX <= byX[0].x) return byX[0].beat;
+    if (localX >= byX[byX.length - 1].x) return byX[byX.length - 1].beat;
+
+    for (let i = 0; i < byX.length - 1; i += 1) {
+      const left = byX[i];
+      const right = byX[i + 1];
+      if (localX >= left.x && localX <= right.x) {
+        const spanX = right.x - left.x;
+        if (spanX <= 0.5) return left.beat;
+        const ratio = (localX - left.x) / spanX;
+        return Math.max(0, left.beat + (right.beat - left.beat) * ratio);
+      }
+    }
+
+    return byX[0].beat;
+  };
+
+  const handleCursorPointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    event.stopPropagation();
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore si la capture de pointeur n'est pas disponible
+    }
+    isDraggingCursorRef.current = true;
+    setIsDraggingCursor(true);
+    onCursorDragStateChange?.(true);
+  };
+
+  const handleCursorPointerMove = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!isDraggingCursorRef.current) return;
+    event.preventDefault();
+    const beat = resolveBeatFromClientPoint(event.clientX, event.clientY);
+    if (beat !== null) {
+      onSeekBeat(beat);
+    }
+  };
+
+  const handleCursorPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDraggingCursorRef.current) return;
+    event.stopPropagation();
+    const beat = resolveBeatFromClientPoint(event.clientX, event.clientY);
+    if (beat !== null) {
+      onSeekBeat(beat);
+    }
+    isDraggingCursorRef.current = false;
+    setIsDraggingCursor(false);
+    onCursorDragStateChange?.(false);
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
   const handleSvgPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     const target = event.target as Element | null;
+    if (target?.closest(".verovio-tempo-cursor")) return;
+
     const noteGroup = target?.closest("g.note");
-    if (!noteGroup) return;
+    if (noteGroup) {
+      const noteId = noteGroup.getAttribute("id");
+      if (!noteId) return;
 
-    const noteId = noteGroup.getAttribute("id");
-    if (!noteId) return;
+      const entry = noteIndex.get(noteId);
+      if (!entry) return;
 
-    const entry = noteIndex.get(noteId);
-    if (!entry) return;
+      if (lastFlashedElRef.current) {
+        lastFlashedElRef.current.classList.remove("choral-note-flash");
+      }
+      noteGroup.classList.add("choral-note-flash");
+      lastFlashedElRef.current = noteGroup;
 
-    if (lastFlashedElRef.current) {
-      lastFlashedElRef.current.classList.remove("choral-note-flash");
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+      flashTimerRef.current = window.setTimeout(() => {
+        noteGroup.classList.remove("choral-note-flash");
+      }, 340);
+
+      onNoteTap(entry);
+      return;
     }
-    noteGroup.classList.add("choral-note-flash");
-    lastFlashedElRef.current = noteGroup;
 
-    if (flashTimerRef.current !== null) {
-      window.clearTimeout(flashTimerRef.current);
+    // Clic sur une mesure / portée (hors tête de note) : place directement le marqueur vertical à cet endroit.
+    if (target?.closest("g.measure, g.system, svg")) {
+      const beat = resolveBeatFromClientPoint(event.clientX, event.clientY);
+      if (beat !== null) {
+        onSeekBeat(beat);
+      }
     }
-    flashTimerRef.current = window.setTimeout(() => {
-      noteGroup.classList.remove("choral-note-flash");
-    }, 340);
-
-    onNoteTap(entry);
   };
 
   const renderVerovioSheets = () => (
@@ -448,12 +718,24 @@ export function ScoreViewer({
 
             {showCursor && cursorOverlay && (
               <div
-                className="verovio-tempo-cursor"
+                ref={cursorElRef}
+                className={`verovio-tempo-cursor ${isDraggingCursor ? "dragging" : ""}`}
                 style={{
                   transform: `translate3d(${cursorOverlay.x}px, ${cursorOverlay.top}px, 0)`,
                   height: `${cursorOverlay.height}px`,
                 }}
-              />
+                role="slider"
+                aria-label="Position du marqueur de lecture"
+                aria-valuenow={Math.round(currentBeat * 10) / 10}
+                title="Glissez ce marqueur (ou cliquez sur une mesure) pour déplacer la tête de lecture"
+                onPointerDown={handleCursorPointerDown}
+                onPointerMove={handleCursorPointerMove}
+                onPointerUp={handleCursorPointerUp}
+                onPointerCancel={handleCursorPointerUp}
+              >
+                <span className="cursor-grab-handle" />
+                <span className="cursor-line" />
+              </div>
             )}
           </div>
         );
@@ -493,8 +775,8 @@ export function ScoreViewer({
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Mode Oreille — touchez une note pour l'entendre (pincement trackpad pour zoomer)."
-            : "Mode Suivi / Recalage — 1er tap pour recaler le curseur, 2e tap pour ajuster le BPM."}
+            ? "Mode Oreille — cliquez une note pour l'entendre, cliquez une mesure ou glissez le marqueur rouge pour déplacer la lecture."
+            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, ou glissez le marqueur rouge."}
         </span>
 
         <div className="viewer-controls">

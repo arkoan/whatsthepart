@@ -16,6 +16,7 @@ import { renderMusicXmlWithVerovio } from "./services/verovioEngine";
 import type {
   BookItem,
   BookPayload,
+  MeasureEntry,
   MixMode,
   NoteEntry,
   OmrImportResult,
@@ -75,6 +76,7 @@ export default function App() {
   // État Verovio WASM
   const [svgPages, setSvgPages] = useState<string[]>([]);
   const [notes, setNotes] = useState<NoteEntry[]>([]);
+  const [measures, setMeasures] = useState<MeasureEntry[]>([]);
   const [totalBeats, setTotalBeats] = useState<number>(16);
   const [verovioVersion, setVerovioVersion] = useState<string | null>(null);
   const [isRenderingScore, setIsRenderingScore] = useState<boolean>(true);
@@ -100,6 +102,7 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const lastScheduledBeatRef = useRef<number>(-1);
+  const isScrubbingCursorRef = useRef<boolean>(false);
 
   const tempo = useTempoTap({
     initialBpm: meta.bpm,
@@ -150,6 +153,7 @@ export default function App() {
         if (cancelled) return;
         setSvgPages(result.pages);
         setNotes(result.notes);
+        setMeasures(result.measures);
         setTotalBeats(result.totalBeats);
         setVerovioVersion(result.version);
         setIsRenderingScore(false);
@@ -171,7 +175,7 @@ export default function App() {
 
   // Déclenchement audio synchronisé des notes franchies par le curseur pendant la lecture.
   useEffect(() => {
-    if (!tempo.isRunning) {
+    if (!tempo.isRunning || isScrubbingCursorRef.current) {
       lastScheduledBeatRef.current = -1;
       return;
     }
@@ -467,25 +471,132 @@ export default function App() {
     }
   };
 
-  const handlePlayPause = async () => {
+  const currentMeasureIndex = useMemo(() => {
+    if (measures.length === 0) return 0;
+    let idx = 0;
+    for (let i = 0; i < measures.length; i += 1) {
+      if (measures[i].startBeat <= tempo.currentBeat + 0.02) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  }, [measures, tempo.currentBeat]);
+
+  const currentMeasureNumber =
+    measures[currentMeasureIndex]?.measureNumber ?? 1;
+
+  const handleSeekBeat = useCallback(
+    async (rawBeat: number) => {
+      const clampedBeat = Math.max(0, Math.min(totalBeats, rawBeat));
+      lastScheduledBeatRef.current = -1;
+      tempo.seekToBeat(clampedBeat);
+      await adapter.transportControl({
+        type: "seek_beat",
+        beat: clampedBeat,
+      });
+    },
+    [adapter, tempo, totalBeats],
+  );
+
+  const handlePlayPause = useCallback(async () => {
     if (tempo.isRunning) {
       tempo.pause();
       setTouchMode("ear");
       await adapter.transportControl({ type: "pause" });
     } else {
       lastScheduledBeatRef.current = -1;
-      tempo.start();
+      const startFrom =
+        totalBeats > 0 && tempo.currentBeat >= totalBeats - 0.05
+          ? 0
+          : tempo.currentBeat;
+      tempo.start(startFrom);
       setTouchMode("follow");
+      await adapter.transportControl({ type: "seek_beat", beat: startFrom });
       await adapter.transportControl({ type: "play" });
     }
-  };
+  }, [adapter, tempo, totalBeats]);
 
-  const handleStop = async () => {
-    tempo.stop();
-    lastScheduledBeatRef.current = -1;
-    setTouchMode("ear");
-    await adapter.transportControl({ type: "stop" });
-  };
+  const handleRestart = useCallback(async () => {
+    await handleSeekBeat(0);
+    setStatusMessage("Curseur replacé au début (mesure 1).");
+  }, [handleSeekBeat]);
+
+  const handlePrevMeasure = useCallback(async () => {
+    if (measures.length === 0) {
+      await handleSeekBeat(Math.max(0, tempo.currentBeat - 4));
+      return;
+    }
+    const targetIdx = Math.max(0, currentMeasureIndex - 1);
+    const target = measures[targetIdx];
+    await handleSeekBeat(target.startBeat);
+    setStatusMessage(`Mesure ${target.measureNumber} / ${measures.length}`);
+  }, [currentMeasureIndex, handleSeekBeat, measures, tempo.currentBeat]);
+
+  const handleNextMeasure = useCallback(async () => {
+    if (measures.length === 0) {
+      await handleSeekBeat(Math.min(totalBeats, tempo.currentBeat + 4));
+      return;
+    }
+    const targetIdx = Math.min(measures.length - 1, currentMeasureIndex + 1);
+    const target = measures[targetIdx];
+    await handleSeekBeat(target.startBeat);
+    setStatusMessage(`Mesure ${target.measureNumber} / ${measures.length}`);
+  }, [
+    currentMeasureIndex,
+    handleSeekBeat,
+    measures,
+    tempo.currentBeat,
+    totalBeats,
+  ]);
+
+  const handleCursorDragStateChange = useCallback((isDragging: boolean) => {
+    isScrubbingCursorRef.current = isDragging;
+    if (!isDragging) {
+      lastScheduledBeatRef.current = -1;
+    }
+  }, []);
+
+  // Raccourcis clavier de transport (Espace = Lecture/Pause, ←/→ = −1/+1 mesure, Début = mesure 1).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isPdfModalOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (event.code === "Space") {
+        event.preventDefault();
+        void handlePlayPause();
+      } else if (event.key === "ArrowLeft" && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        void handlePrevMeasure();
+      } else if (event.key === "ArrowRight" && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        void handleNextMeasure();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        void handleRestart();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleNextMeasure,
+    handlePlayPause,
+    handlePrevMeasure,
+    handleRestart,
+    isPdfModalOpen,
+  ]);
 
   const handleNoteTap = useCallback(
     async (note: NoteEntry) => {
@@ -506,6 +617,12 @@ export default function App() {
           );
         }
       } else {
+        // En mode Oreille : joue la note et place le marqueur de départ dessus.
+        tempo.seekToBeat(note.beatPosition);
+        await adapter.transportControl({
+          type: "seek_beat",
+          beat: note.beatPosition,
+        });
         await adapter.playSingleNote(note.partId, note.midiPitch, 850);
       }
     },
@@ -513,9 +630,7 @@ export default function App() {
   );
 
   const handlePlayStartingChord = async () => {
-    const currentMeasure =
-      notes.find((n) => n.beatPosition >= tempo.currentBeat - 0.05)
-        ?.measureNumber ?? 1;
+    const currentMeasure = currentMeasureNumber;
     const chordNotes: StartingChordNote[] = [];
 
     for (const part of meta.parts) {
@@ -674,6 +789,21 @@ export default function App() {
           touchMode={touchMode}
           capabilities={adapter.capabilities}
           lastFeedback={tempo.lastFeedback}
+          currentMeasure={currentMeasureNumber}
+          totalMeasures={measures.length}
+          canRestart={tempo.currentBeat > 0.01}
+          canPrevMeasure={
+            measures.length > 0
+              ? currentMeasureIndex > 0 || tempo.currentBeat > 0.05
+              : tempo.currentBeat > 0.05
+          }
+          canNextMeasure={
+            measures.length > 0
+              ? currentMeasureIndex < measures.length - 1
+              : tempo.currentBeat < totalBeats - 0.05
+          }
+          activeScoreIndex={activeItemIndex}
+          totalBookScores={orderedItems.length}
           canPrevScore={activeItemIndex > 0}
           canNextScore={
             activeItemIndex >= 0 && activeItemIndex < orderedItems.length - 1
@@ -683,7 +813,9 @@ export default function App() {
           onOpenScoreNative={() => void handleOpenScoreNative()}
           onOpenScoreFile={(file) => void handleOpenScoreFile(file)}
           onPlayPause={() => void handlePlayPause()}
-          onStop={() => void handleStop()}
+          onRestart={() => void handleRestart()}
+          onPrevMeasure={() => void handlePrevMeasure()}
+          onNextMeasure={() => void handleNextMeasure()}
           onPrevScore={() => {
             if (activeItemIndex > 0) {
               void openBookItem(orderedItems[activeItemIndex - 1]);
@@ -714,6 +846,7 @@ export default function App() {
           pages={svgPages}
           parts={meta.parts}
           notes={notes}
+          measures={measures}
           currentBeat={tempo.currentBeat}
           touchMode={touchMode}
           isLoading={isRenderingScore}
@@ -725,6 +858,8 @@ export default function App() {
           onToggleContinuousMode={setContinuousMode}
           onToggleRasterGuides={setShowRasterGuides}
           onNoteTap={(note) => void handleNoteTap(note)}
+          onSeekBeat={(beat) => void handleSeekBeat(beat)}
+          onCursorDragStateChange={handleCursorDragStateChange}
         />
 
         {statusMessage && (

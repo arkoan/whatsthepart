@@ -1,10 +1,11 @@
 import type { VerovioToolkit } from "verovio/esm";
-import type { NoteEntry } from "../types/choral";
+import type { MeasureEntry, NoteEntry } from "../types/choral";
 import { parseMusicXmlInfo } from "./musicxml";
 
 export interface VerovioRenderResult {
   pages: string[];
   notes: NoteEntry[];
+  measures: MeasureEntry[];
   totalBeats: number;
   version: string;
 }
@@ -109,12 +110,17 @@ export async function renderMusicXmlWithVerovio(
   const timemap = toolkit.renderToTimemap({ includeMeasures: true });
   const onsetBeatById = new Map<string, number>();
   const durationBeatById = new Map<string, number>();
+  const measureStartBeatById = new Map<string, number>();
   let maxBeat = 0;
 
   for (const entry of timemap) {
     const beat = typeof entry.qstamp === "number" ? entry.qstamp : 0;
     if (beat > maxBeat) {
       maxBeat = beat;
+    }
+    const measureOn = (entry as { measureOn?: string }).measureOn;
+    if (typeof measureOn === "string" && !measureStartBeatById.has(measureOn)) {
+      measureStartBeatById.set(measureOn, beat);
     }
     if (entry.on) {
       for (const id of entry.on) {
@@ -137,15 +143,27 @@ export async function renderMusicXmlWithVerovio(
   // à sa portée (`partId`) et à son numéro de mesure (`measureNumber`).
   const domParser = new DOMParser();
   const notes: NoteEntry[] = [];
+  const rawMeasures: Array<{
+    measureNumber: number;
+    elementId: string | null;
+    pageIndex: number;
+    startBeat: number | undefined;
+    minNoteBeat: number | undefined;
+    maxNoteEndBeat: number | undefined;
+  }> = [];
   const seenIds = new Set<string>();
   let runningMeasureNumber = 0;
 
-  for (const svgString of pages) {
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+    const svgString = pages[pageIndex];
     const svgDoc = domParser.parseFromString(svgString, "image/svg+xml");
     const measureNodes = Array.from(svgDoc.querySelectorAll("g.measure"));
 
     for (const measureEl of measureNodes) {
       runningMeasureNumber += 1;
+      const measureId = measureEl.getAttribute("id");
+      let minNoteBeat: number | undefined;
+      let maxNoteEndBeat: number | undefined;
       const staves = Array.from(measureEl.querySelectorAll(":scope > g.staff"));
 
       staves.forEach((staffEl, staffIdx) => {
@@ -192,6 +210,15 @@ export async function renderMusicXmlWithVerovio(
           if (finalBeat + finalDuration > maxBeat) {
             maxBeat = finalBeat + finalDuration;
           }
+          if (minNoteBeat === undefined || finalBeat < minNoteBeat) {
+            minNoteBeat = finalBeat;
+          }
+          if (
+            maxNoteEndBeat === undefined ||
+            finalBeat + finalDuration > maxNoteEndBeat
+          ) {
+            maxNoteEndBeat = finalBeat + finalDuration;
+          }
 
           notes.push({
             id,
@@ -204,7 +231,37 @@ export async function renderMusicXmlWithVerovio(
           });
         }
       });
+
+      rawMeasures.push({
+        measureNumber: runningMeasureNumber,
+        elementId: measureId,
+        pageIndex,
+        startBeat:
+          measureId !== null ? measureStartBeatById.get(measureId) : undefined,
+        minNoteBeat,
+        maxNoteEndBeat,
+      });
     }
+  }
+
+  const totalBeats = Math.max(4, maxBeat);
+  const measures: MeasureEntry[] = rawMeasures.map((raw, idx) => {
+    const fallbackStart =
+      raw.startBeat ??
+      raw.minNoteBeat ??
+      (idx === 0 ? 0 : rawMeasures[idx - 1]?.maxNoteEndBeat ?? 0);
+    return {
+      measureNumber: raw.measureNumber,
+      elementId: raw.elementId,
+      pageIndex: raw.pageIndex,
+      startBeat: fallbackStart,
+      endBeat: raw.maxNoteEndBeat ?? fallbackStart,
+    };
+  });
+  for (let i = 0; i < measures.length; i += 1) {
+    const nextStart =
+      i + 1 < measures.length ? measures[i + 1].startBeat : totalBeats;
+    measures[i].endBeat = Math.max(measures[i].startBeat + 0.25, nextStart);
   }
 
   // Calcule la durée audio cumulée (`soundDurationBeats`) pour chaque note qui démarre une liaison `<tie>`.
@@ -243,7 +300,8 @@ export async function renderMusicXmlWithVerovio(
   return {
     pages,
     notes,
-    totalBeats: Math.max(4, maxBeat),
+    measures,
+    totalBeats,
     version: toolkit.getVersion(),
   };
 }
