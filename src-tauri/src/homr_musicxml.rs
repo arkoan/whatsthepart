@@ -101,6 +101,10 @@ pub fn build_musicxml_from_homr_parts(
         .unwrap_or(1)
         .max(1);
 
+    // Contrôle strict d'intégrité rythmique : garantit qu'aucune mesure ne dépasse ni n'est
+    // trop courte par rapport à sa signature rythmique (empêche tout décalage entre les voix).
+    enforce_time_signature_integrity(&mut parsed_parts, max_measures);
+
     let mut xml = String::with_capacity(8192);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str(
@@ -438,10 +442,430 @@ fn parse_voice_symbols(
         measures.push(current);
     }
 
-    convert_same_pitch_slurs_to_ties(&mut measures);
-    sanitize_slurs(&mut measures);
-    sanitize_beams(&mut measures);
     (measures, note_count)
+}
+
+/// Contrôle d'intégrité rythmique multi-voix :
+/// Garantit pour chaque mesure de chaque pupitre que la somme des durées correspond exactement
+/// à la signature rythmique en cours (tout en préservant une anacrouse partagée en mesure 1).
+fn enforce_time_signature_integrity(
+    parsed_parts: &mut [Vec<ParsedMeasure>],
+    max_measures: usize,
+) {
+    let mut active_time_sig: (u8, u8) = (4, 4);
+
+    for m_idx in 0..max_measures {
+        // Met à jour la signature rythmique si une voix en déclare une nouvelle sur cette mesure.
+        for voice in parsed_parts.iter() {
+            if let Some(sig) = voice.get(m_idx).and_then(|m| m.time_sig) {
+                active_time_sig = sig;
+                break;
+            }
+        }
+        let sig_ticks = measure_duration_ticks(active_time_sig);
+
+        // Préserve une éventuelle anacrouse (mesure 1 incomplète <= 75% de la mesure) si toutes les voix actives partagent la même durée.
+        let target_ticks = if m_idx == 0 {
+            let mut pickup: Option<u32> = None;
+            let mut consistent = true;
+            for voice in parsed_parts.iter() {
+                let Some(m) = voice.get(0) else { continue };
+                let has_note = m.events.iter().any(|e| matches!(e, MeasureEvent::Note { .. }));
+                if !has_note {
+                    continue;
+                }
+                let t = measure_events_ticks(&m.events);
+                if t == 0 || t * 4 > sig_ticks * 3 {
+                    consistent = false;
+                    break;
+                }
+                match pickup {
+                    None => pickup = Some(t),
+                    Some(prev) if prev == t => {}
+                    Some(_) => {
+                        consistent = false;
+                        break;
+                    }
+                }
+            }
+            if consistent {
+                pickup.unwrap_or(sig_ticks)
+            } else {
+                sig_ticks
+            }
+        } else {
+            sig_ticks
+        };
+
+        for voice in parsed_parts.iter_mut() {
+            if let Some(measure) = voice.get_mut(m_idx) {
+                repair_measure_duration(measure, target_ticks);
+            }
+        }
+    }
+
+    // Ré-exécute la normalisation des liaisons/ligatures sur chaque voix après les réparations rythmiques.
+    for voice in parsed_parts.iter_mut() {
+        convert_same_pitch_slurs_to_ties(voice);
+        sanitize_ties(voice);
+        sanitize_slurs(voice);
+        sanitize_beams(voice);
+    }
+}
+
+fn measure_events_ticks(events: &[MeasureEvent]) -> u32 {
+    events
+        .iter()
+        .map(|ev| match ev {
+            MeasureEvent::Note {
+                duration_ticks,
+                is_chord,
+                is_grace,
+                ..
+            } => {
+                if *is_chord || *is_grace {
+                    0
+                } else {
+                    *duration_ticks
+                }
+            }
+            MeasureEvent::Rest { duration_ticks, .. } => *duration_ticks,
+        })
+        .sum()
+}
+
+fn ticks_to_note_type_and_dots(ticks: u32) -> Option<(&'static str, u8)> {
+    match ticks {
+        192 => Some(("whole", 0)),
+        144 => Some(("half", 1)),
+        96 => Some(("half", 0)),
+        72 => Some(("quarter", 1)),
+        48 => Some(("quarter", 0)),
+        36 => Some(("eighth", 1)),
+        24 => Some(("eighth", 0)),
+        18 => Some(("16th", 1)),
+        12 => Some(("16th", 0)),
+        6 => Some(("32nd", 0)),
+        3 => Some(("64th", 0)),
+        _ => None,
+    }
+}
+
+fn decompose_rest_ticks(mut remaining: u32) -> Vec<(u32, &'static str, u8)> {
+    const TABLE: [(u32, &str, u8); 11] = [
+        (192, "whole", 0),
+        (144, "half", 1),
+        (96, "half", 0),
+        (72, "quarter", 1),
+        (48, "quarter", 0),
+        (36, "eighth", 1),
+        (24, "eighth", 0),
+        (18, "16th", 1),
+        (12, "16th", 0),
+        (6, "32nd", 0),
+        (3, "64th", 0),
+    ];
+    let mut out = Vec::new();
+    for &(ticks, note_type, dots) in &TABLE {
+        while remaining >= ticks {
+            out.push((ticks, note_type, dots));
+            remaining -= ticks;
+        }
+    }
+    if remaining > 0 {
+        out.push((remaining, "64th", 0));
+    }
+    out
+}
+
+/// Retourne les plages `[start..end)` des groupes chronologiques d'une mesure
+/// (chaque événement racine + ses éventuelles notes d'accord `is_chord: true` qui suivent).
+fn event_group_ranges(events: &[MeasureEvent]) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < events.len() {
+        let start = i;
+        i += 1;
+        while i < events.len() {
+            if matches!(events[i], MeasureEvent::Note { is_chord: true, .. }) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        groups.push((start, i));
+    }
+    groups
+}
+
+fn group_duration_ticks(events: &[MeasureEvent], range: (usize, usize)) -> u32 {
+    match &events[range.0] {
+        MeasureEvent::Note {
+            duration_ticks,
+            is_grace,
+            ..
+        } => {
+            if *is_grace {
+                0
+            } else {
+                *duration_ticks
+            }
+        }
+        MeasureEvent::Rest { duration_ticks, .. } => *duration_ticks,
+    }
+}
+
+fn set_group_duration(
+    events: &mut [MeasureEvent],
+    range: (usize, usize),
+    new_ticks: u32,
+    new_type: &'static str,
+    new_dots: u8,
+) {
+    for ev in &mut events[range.0..range.1] {
+        match ev {
+            MeasureEvent::Note {
+                duration_ticks,
+                note_type,
+                dots,
+                tuplet,
+                ..
+            } => {
+                *duration_ticks = new_ticks;
+                *note_type = new_type;
+                *dots = new_dots;
+                *tuplet = None;
+            }
+            MeasureEvent::Rest {
+                duration_ticks,
+                note_type,
+                dots,
+                is_measure_rest,
+                tuplet,
+            } => {
+                *duration_ticks = new_ticks;
+                *note_type = new_type;
+                *dots = new_dots;
+                *is_measure_rest = false;
+                *tuplet = None;
+            }
+        }
+    }
+}
+
+fn repair_measure_duration(measure: &mut ParsedMeasure, target_ticks: u32) {
+    if target_ticks == 0 {
+        return;
+    }
+
+    // 1. Traitement des mesures en dépassement (ex. 4.5 temps dans un 4/4).
+    let actual = measure_events_ticks(&measure.events);
+    if actual > target_ticks {
+        let excess = actual - target_ticks;
+        let groups = event_group_ranges(&measure.events);
+
+        // Passe 1A : supprime un silence parasite dont la durée vaut exactement l'excédent.
+        let mut repaired = false;
+        if let Some(&range) = groups.iter().rev().find(|&&(s, e)| {
+            matches!(measure.events[s], MeasureEvent::Rest { .. })
+                && group_duration_ticks(&measure.events, (s, e)) == excess
+        }) {
+            measure.events.drain(range.0..range.1);
+            repaired = true;
+        }
+
+        // Passe 1B : supprime une note dupliquée (même hauteur qu'une voisine, non liée) valant l'excédent.
+        if !repaired {
+            let group_pitch = |g_idx: usize| -> Option<(char, i8, i8)> {
+                let s = groups[g_idx].0;
+                match measure.events[s] {
+                    MeasureEvent::Note {
+                        step,
+                        alter,
+                        octave,
+                        is_grace: false,
+                        ..
+                    } => Some((step, alter, octave)),
+                    _ => None,
+                }
+            };
+            let mut drop_group: Option<usize> = None;
+            for g_idx in (0..groups.len()).rev() {
+                let range = groups[g_idx];
+                if group_duration_ticks(&measure.events, range) != excess {
+                    continue;
+                }
+                let Some(pitch) = group_pitch(g_idx) else {
+                    continue;
+                };
+                let is_tied_or_slurred = match measure.events[range.0] {
+                    MeasureEvent::Note {
+                        slur_start,
+                        slur_stop,
+                        tie_start,
+                        tie_stop,
+                        ..
+                    } => slur_start || slur_stop || tie_start || tie_stop,
+                    _ => false,
+                };
+                let dup_prev = g_idx > 0 && group_pitch(g_idx - 1) == Some(pitch);
+                let dup_next = g_idx + 1 < groups.len() && group_pitch(g_idx + 1) == Some(pitch);
+                if (dup_prev || dup_next) && !is_tied_or_slurred {
+                    drop_group = Some(g_idx);
+                    break;
+                }
+            }
+            if let Some(g_idx) = drop_group {
+                let range = groups[g_idx];
+                measure.events.drain(range.0..range.1);
+                repaired = true;
+            }
+        }
+
+        // Passe 1C : raccourcit proprement une seule figure sur-estimée (ex. noire -> croche, noire pointée -> noire).
+        if !repaired {
+            for &range in groups.iter().rev() {
+                let g_ticks = group_duration_ticks(&measure.events, range);
+                if g_ticks > excess {
+                    let new_ticks = g_ticks - excess;
+                    if let Some((nt, dots)) = ticks_to_note_type_and_dots(new_ticks) {
+                        set_group_duration(&mut measure.events, range, new_ticks, nt, dots);
+                        repaired = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Passe 1D (garde-fou absolu) : rogne en fin de mesure jusqu'à <= target_ticks.
+        if !repaired {
+            while measure_events_ticks(&measure.events) > target_ticks && !measure.events.is_empty()
+            {
+                let cur_groups = event_group_ranges(&measure.events);
+                let Some(&last_range) = cur_groups.last() else {
+                    break;
+                };
+                let g_ticks = group_duration_ticks(&measure.events, last_range);
+                let cur_total = measure_events_ticks(&measure.events);
+                let cur_excess = cur_total - target_ticks;
+
+                if g_ticks == 0 || g_ticks <= cur_excess {
+                    measure.events.drain(last_range.0..last_range.1);
+                } else {
+                    let desired = g_ticks - cur_excess;
+                    if let Some((nt, dots)) = ticks_to_note_type_and_dots(desired) {
+                        set_group_duration(&mut measure.events, last_range, desired, nt, dots);
+                    } else {
+                        // Réduit à la plus grande durée standard < desired (le complément en silence sera ajouté juste après).
+                        let parts = decompose_rest_ticks(desired);
+                        if let Some(&(first_t, first_nt, first_dots)) = parts.first() {
+                            set_group_duration(
+                                &mut measure.events,
+                                last_range,
+                                first_t,
+                                first_nt,
+                                first_dots,
+                            );
+                        } else {
+                            measure.events.drain(last_range.0..last_range.1);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Traitement des mesures trop courtes : complète avec un silence exact pour verrouiller l'alignement.
+    let final_ticks = measure_events_ticks(&measure.events);
+    if final_ticks < target_ticks {
+        if final_ticks == 0 {
+            measure.events.clear();
+            measure.events.push(MeasureEvent::Rest {
+                duration_ticks: target_ticks,
+                note_type: "whole",
+                dots: 0,
+                is_measure_rest: true,
+                tuplet: None,
+            });
+        } else {
+            let shortfall = target_ticks - final_ticks;
+            for (r_ticks, r_type, r_dots) in decompose_rest_ticks(shortfall) {
+                measure.events.push(MeasureEvent::Rest {
+                    duration_ticks: r_ticks,
+                    note_type: r_type,
+                    dots: r_dots,
+                    is_measure_rest: false,
+                    tuplet: None,
+                });
+            }
+        }
+    }
+}
+
+/// Supprime toute liaison `<tie>` devenue orpheline (ex. si une note a été corrigée ou retirée).
+fn sanitize_ties(measures: &mut [ParsedMeasure]) {
+    let mut prev_starts: Vec<(usize, usize, (char, i8, i8))> = Vec::new();
+
+    for m_idx in 0..measures.len() {
+        let groups = event_group_ranges(&measures[m_idx].events);
+        for range in groups {
+            if matches!(measures[m_idx].events[range.0], MeasureEvent::Rest { .. }) {
+                for (pm, pe, _) in prev_starts.drain(..) {
+                    if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
+                        *tie_start = false;
+                    }
+                }
+                continue;
+            }
+
+            let mut matched_prev = vec![false; prev_starts.len()];
+            let mut next_starts: Vec<(usize, usize, (char, i8, i8))> = Vec::new();
+
+            for e_idx in range.0..range.1 {
+                if let MeasureEvent::Note {
+                    step,
+                    alter,
+                    octave,
+                    tie_start,
+                    tie_stop,
+                    ..
+                } = &mut measures[m_idx].events[e_idx]
+                {
+                    let pitch = (*step, *alter, *octave);
+                    if *tie_stop {
+                        if let Some(pos) = prev_starts
+                            .iter()
+                            .enumerate()
+                            .position(|(k, (_, _, p))| !matched_prev[k] && *p == pitch)
+                        {
+                            matched_prev[pos] = true;
+                        } else {
+                            *tie_stop = false;
+                        }
+                    }
+                    if *tie_start {
+                        next_starts.push((m_idx, e_idx, pitch));
+                    }
+                }
+            }
+
+            for (k, (pm, pe, _)) in prev_starts.into_iter().enumerate() {
+                if !matched_prev[k] {
+                    if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
+                        *tie_start = false;
+                    }
+                }
+            }
+            prev_starts = next_starts;
+        }
+    }
+
+    for (pm, pe, _) in prev_starts {
+        if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
+            *tie_start = false;
+        }
+    }
 }
 
 /// Décode le token combiné `slur` de `homr` (ex. `beamStart_slurStart`, `slurStart_slurStop`).
@@ -796,31 +1220,20 @@ fn infer_beats_from_measure(measure: &ParsedMeasure, beat_type: u8) -> Option<u8
     if beat_ticks == 0 {
         return None;
     }
-    let total_ticks: u32 = measure
-        .events
-        .iter()
-        .map(|ev| match ev {
-            MeasureEvent::Note {
-                duration_ticks,
-                is_chord,
-                is_grace,
-                ..
-            } => {
-                if *is_chord || *is_grace {
-                    0
-                } else {
-                    *duration_ticks
-                }
-            }
-            MeasureEvent::Rest { duration_ticks, .. } => *duration_ticks,
-        })
-        .sum();
-
-    if total_ticks == 0 {
+    let total_ticks = measure_events_ticks(&measure.events);
+    // N'infère le numérateur que si la mesure tombe exactement sur un multiple de temps
+    // correspondant à une mesure chorale usuelle (évite qu'une anacrouse ou un dépassement
+    // de 0.5 temps ne fausse la signature rythmique de tout le morceau).
+    if total_ticks == 0 || total_ticks % beat_ticks != 0 {
         return None;
     }
-    let beats = ((total_ticks as f32) / (beat_ticks as f32)).round() as u32;
-    if (1..=12).contains(&beats) {
+    let beats = total_ticks / beat_ticks;
+    let is_standard = match beat_type {
+        8 => matches!(beats, 3 | 6 | 9 | 12),
+        2 => matches!(beats, 2 | 3 | 4),
+        _ => matches!(beats, 2 | 3 | 4 | 6),
+    };
+    if is_standard {
         Some(beats as u8)
     } else {
         None
@@ -1241,5 +1654,47 @@ mod tests {
         assert_eq!(xml.matches("<sign>G</sign>").count(), 1);
         // Aucun slur orphelin ne subsiste.
         assert!(!xml.contains("<slur "));
+    }
+
+    #[test]
+    fn enforces_strict_time_signature_integrity_on_overflow_and_underflow() {
+        // Reproduit la mesure 18 de September (4/4 = 192 ticks) avec 1 croche E3 dupliquée en trop (216 ticks)
+        // suivie d'une mesure 2 trop courte (144 ticks -> doit être complétée par 1 soupir de 48 ticks).
+        let mut e_tie_start = sym("note_8", "E3", "_");
+        e_tie_start.slur = "slurStart".to_string();
+        let mut e_tie_stop = sym("note_8", "E3", "_");
+        e_tie_stop.slur = "slurStop".to_string();
+
+        let tokens = vec![
+            sym("clef_F4", ".", "."),
+            sym("keySignature_3", ".", "."),
+            sym("timeSignature/4", ".", "."),
+            sym("note_4", "A2", "_"),
+            sym("note_8", "F3", "#"),
+            e_tie_start,
+            e_tie_stop,
+            sym("note_8", "E3", "_"),
+            sym("note_8", "E3", "_"), // croche en trop (+24 ticks)
+            sym("note_8", "D3", "_"),
+            sym("note_8", "B2", "_"),
+            sym("barline", ".", "."),
+            sym("note_2", "B2", "_"),
+            sym("note_4", "A2", "_"), // 144 ticks (< 192)
+            sym("barline", ".", "."),
+        ];
+
+        let (mut measures, _) = parse_voice_symbols(&tokens, ClefInfo { sign: 'F', line: 4, octave_change: 0 });
+        assert_eq!(measure_events_ticks(&measures[0].events), 216);
+        assert_eq!(measure_events_ticks(&measures[1].events), 144);
+
+        let mut all_parts = vec![measures];
+        enforce_time_signature_integrity(&mut all_parts, 2);
+        measures = all_parts.remove(0);
+
+        // Les deux mesures doivent désormais respecter exactement 4/4 (192 ticks).
+        assert_eq!(measure_events_ticks(&measures[0].events), 192);
+        assert_eq!(measure_events_ticks(&measures[1].events), 192);
+        // La liaison E3->E3 doit être intacte et la croche dupliquée supprimée (7 notes en M1).
+        assert_eq!(measures[0].events.len(), 7);
     }
 }

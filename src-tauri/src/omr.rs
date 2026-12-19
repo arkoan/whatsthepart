@@ -157,6 +157,8 @@ impl OmrBackend for LocalOnnxOmrBackend {
         let mut part_symbols: Vec<Vec<DecodedSymbol>> = vec![Vec::new(); voice_count];
         let mut processed_staves = 0usize;
 
+        let mut expected_measure_ticks: u32 = 192; // 4/4 par défaut, mis à jour dès la 1re portée analysée
+
         for page in pages {
             let page_systems: Vec<Vec<usize>> = if page.systems.is_empty() {
                 (0..page.staves.len()).map(|i| vec![i]).collect()
@@ -188,6 +190,9 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     );
 
                     let mut decoded = session.predict_staff(tensor)?;
+                    if let Some(inferred) = infer_staff_expected_measure_ticks(&decoded) {
+                        expected_measure_ticks = inferred;
+                    }
                     verify_and_correct_note_pitches_from_pixels(
                         &page.gray,
                         page.width,
@@ -195,6 +200,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         &page.staves[staff_idx],
                         &canvas_xform,
                         &mut decoded,
+                        expected_measure_ticks,
                     );
                     let voice_idx = slot_in_system.min(voice_count - 1);
                     if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
@@ -1183,7 +1189,8 @@ fn verify_and_correct_note_pitches_from_pixels(
     page_height: u32,
     staff: &DetectedStaff,
     xform: &StaffCanvasTransform,
-    symbols: &mut [DecodedSymbol],
+    symbols: &mut Vec<DecodedSymbol>,
+    expected_measure_ticks: u32,
 ) {
     let unit = staff.unit_size();
     if unit < 6.0 || symbols.is_empty() {
@@ -1203,10 +1210,9 @@ fn verify_and_correct_note_pitches_from_pixels(
         }
     }
 
-    // Passe 0 (la plus précise) : alignement 1-à-1 par mesure entre les vraies têtes de notes pleines
-    // détectées sur le raster 300 DPI (en ordre gauche -> droite) et les notes prédites par `homr`.
-    // Ne s'applique à une mesure que si le nombre de têtes détectées K == nombre de notes pleines N,
-    // garantissant 0 décalage et corrigeant les erreurs fines (1–3 demi-interlignes comme `F# A D -> F# A B`).
+    // Passe 0 (la plus précise) : alignement 1-à-1 par mesure entre les vraies têtes de notes
+    // détectées sur le raster 300 DPI (en ordre gauche -> droite) et les notes prédites par `homr`,
+    // avec réparation guidée par les pixels en cas de note hallucinée (+1) ou manquante (-1).
     let aligned_by_measure = align_measure_noteheads_from_pixels(
         page_gray,
         page_width,
@@ -1214,7 +1220,21 @@ fn verify_and_correct_note_pitches_from_pixels(
         staff,
         symbols,
         &is_in_chord,
+        expected_measure_ticks,
     );
+
+    // Recalcule `is_in_chord` si des notes manquantes ont été insérées par la passe 0.
+    let mut is_in_chord = vec![false; symbols.len()];
+    for i in 0..symbols.len() {
+        if symbols[i].rhythm == "chord" {
+            if i > 0 {
+                is_in_chord[i - 1] = true;
+            }
+            if i + 1 < symbols.len() {
+                is_in_chord[i + 1] = true;
+            }
+        }
+    }
 
     let mut bottom_line_diatonic: Option<i32> = None;
     let mut key_fifths: i8 = 0;
@@ -1764,27 +1784,227 @@ fn has_printed_accidental_left_of(
     false
 }
 
-/// Aligne 1-à-1, mesure par mesure, les notes pleines (non-accords) de `homr` avec les
-/// têtes de notes noires réellement détectées sur le raster 300 DPI.
+/// Calcule la durée en ticks (48 ticks = 1 noire, 192 ticks = 1 ronde) d'un token `homr`.
+fn symbol_duration_ticks(rhythm: &str, expected_measure_ticks: u32) -> u32 {
+    let kern = if let Some(k) = rhythm.strip_prefix("note_") {
+        k
+    } else if let Some(k) = rhythm.strip_prefix("rest_") {
+        if k.ends_with('m') {
+            return expected_measure_ticks;
+        }
+        k
+    } else {
+        return 0;
+    };
+
+    if kern.contains('G') {
+        return 0;
+    }
+    let dots = kern.chars().filter(|&c| c == '.').count().min(2) as u8;
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let base: u32 = digits.parse().unwrap_or(4);
+    if base == 0 {
+        return expected_measure_ticks;
+    }
+    if rhythm.starts_with("rest_") && base == 1 && dots == 0 {
+        return expected_measure_ticks;
+    }
+    let mut ticks = (192.0_f64 / (base as f64)).round().max(1.0) as u32;
+    if dots > 0 {
+        let mut add = ticks / 2;
+        for _ in 0..dots {
+            ticks += add;
+            add /= 2;
+        }
+    }
+    ticks
+}
+
+fn ticks_to_filled_rhythm(ticks: u32) -> Option<&'static str> {
+    match ticks {
+        12 => Some("note_16"),
+        18 => Some("note_16."),
+        24 => Some("note_8"),
+        36 => Some("note_8."),
+        48 => Some("note_4"),
+        72 => Some("note_4."),
+        _ => None,
+    }
+}
+
+/// Déduit la durée cible d'une mesure (en ticks de 48/noire) lorsqu'une signature rythmique
+/// apparaît explicitement sur la portée.
+fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> {
+    let mut denom: Option<u32> = None;
+    let mut cur_ticks = 0u32;
+    let mut saw_timed = false;
+    let mut in_chord = false;
+
+    for sym in symbols {
+        let tok = sym.rhythm.as_str();
+        if tok == "chord" {
+            in_chord = true;
+            continue;
+        }
+        if let Some(d_str) = tok.strip_prefix("timeSignature/") {
+            if let Ok(d) = d_str.parse::<u32>() {
+                if matches!(d, 1 | 2 | 4 | 8 | 16) {
+                    denom = Some(d);
+                }
+            }
+            continue;
+        }
+        if tok.contains("barline") || tok.contains("repeat") {
+            if saw_timed {
+                if let Some(d) = denom {
+                    let beat_ticks = 192 / d;
+                    if beat_ticks > 0 && cur_ticks >= beat_ticks {
+                        let beats = ((cur_ticks as f32) / (beat_ticks as f32)).round() as u32;
+                        if (1..=12).contains(&beats) {
+                            return Some(beats * beat_ticks);
+                        }
+                    }
+                }
+                cur_ticks = 0;
+                saw_timed = false;
+                in_chord = false;
+            }
+            continue;
+        }
+        if tok.starts_with("note_") || tok.starts_with("rest_") {
+            saw_timed = true;
+            if !in_chord {
+                cur_ticks += symbol_duration_ticks(tok, 192);
+            }
+            in_chord = false;
+        }
+    }
+
+    denom.map(|d| if d == 8 { 144 } else { 192 })
+}
+
+/// Détecte un point de prolongation (`.`) imprimé immédiatement à droite d'une tête de note `(note_cx, note_cy)`.
+fn has_augmentation_dot_right_of(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    note_cx: f32,
+    note_cy: f32,
+    unit: f32,
+) -> bool {
+    let x0 = ((note_cx + 0.72 * unit).round() as i32).max(0);
+    let x1 = ((note_cx + 1.48 * unit).round() as i32).min(w as i32 - 1);
+    let y0 = ((note_cy - 0.55 * unit).round() as i32).max(0);
+    let y1 = ((note_cy + 0.55 * unit).round() as i32).min(h as i32 - 1);
+    if x1 <= x0 + 3 || y1 <= y0 + 3 {
+        return false;
+    }
+
+    let r = (0.14 * unit).round().max(1.5) as i32;
+    let pw = w as usize;
+    for cy in (y0 + r)..=(y1 - r) {
+        for cx in (x0 + r)..=(x1 - r) {
+            if gray[(cy as usize) * pw + (cx as usize)] >= 145 {
+                continue;
+            }
+            let mut inner_dark = 0u32;
+            let mut inner_tot = 0u32;
+            for oy in -r..=r {
+                let row = ((cy + oy) as usize) * pw;
+                for ox in -r..=r {
+                    inner_tot += 1;
+                    if gray[row + ((cx + ox) as usize)] < 165 {
+                        inner_dark += 1;
+                    }
+                }
+            }
+            if inner_tot > 0 && inner_dark * 100 >= inner_tot * 72 {
+                // Vérifie que ce n'est pas une ligne continue (clair à gauche ou au-dessus/en-dessous).
+                let above_y = (cy - r - 2).max(0) as usize;
+                let below_y = (cy + r + 2).min(h as i32 - 1) as usize;
+                let left_x = (cx - r - 2).max(0) as usize;
+                let right_x = (cx + r + 2).min(w as i32 - 1) as usize;
+                let clear_v = gray[above_y * pw + (cx as usize)] > 195
+                    && gray[below_y * pw + (cx as usize)] > 195;
+                let clear_h = gray[(cy as usize) * pw + left_x] > 195
+                    && gray[(cy as usize) * pw + right_x] > 195;
+                if clear_v && clear_h {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Transfère proprement les marqueurs de ligature/liaison d'un symbole supprimé vers un voisin
+/// afin de ne pas casser un groupe de croches ou une liaison de prolongation.
+fn transfer_slur_beam_on_drop(symbols: &mut [DecodedSymbol], drop_idx: usize, keep_idx: usize) {
+    let dropped_slur = symbols[drop_idx].slur.clone();
+    if dropped_slur.is_empty() || dropped_slur == "." || dropped_slur == "_" {
+        return;
+    }
+    let mut parts: Vec<String> = if symbols[keep_idx].slur.is_empty()
+        || symbols[keep_idx].slur == "."
+        || symbols[keep_idx].slur == "_"
+    {
+        Vec::new()
+    } else {
+        symbols[keep_idx]
+            .slur
+            .split('_')
+            .map(ToString::to_string)
+            .collect()
+    };
+    for tag in dropped_slur.split('_') {
+        if matches!(tag, "beamStart" | "beamStop" | "slurStart" | "slurStop")
+            && !parts.iter().any(|p| p == tag)
+        {
+            if tag == "beamStart" {
+                parts.retain(|p| p != "beamContinue");
+            } else if tag == "beamStop" {
+                parts.retain(|p| p != "beamContinue");
+            }
+            parts.push(tag.to_string());
+        }
+    }
+    if !parts.is_empty() {
+        symbols[keep_idx].slur = parts.join("_");
+    }
+}
+
+/// Aligne 1-à-1, mesure par mesure, les notes pleines et blanches (non-accords) de `homr` avec les
+/// têtes de notes réellement détectées sur le raster 300 DPI.
+/// Répare aussi, lorsque le compte visuel et la signature rythmique concordent :
+/// - les notes en trop hallucinées (`K == N - 1` et dépassement de mesure, ex. mesure 18 de *September*),
+/// - les notes manquantes (`K == N + 1` et mesure trop courte),
+/// - les points de prolongation manquants (`K == N` avec point visible à droite).
 /// Retourne un masque booléen des symboles déjà vérifiés/corrigés par cette passe.
 fn align_measure_noteheads_from_pixels(
     page_gray: &[u8],
     page_width: u32,
     page_height: u32,
     staff: &DetectedStaff,
-    symbols: &mut [DecodedSymbol],
+    symbols: &mut Vec<DecodedSymbol>,
     is_in_chord: &[bool],
+    expected_measure_ticks: u32,
 ) -> Vec<bool> {
     let mut handled = vec![false; symbols.len()];
     let unit = staff.unit_size();
     if unit < 8.0 || symbols.is_empty() {
         return handled;
     }
+    let target_ticks = if expected_measure_ticks >= 48 {
+        expected_measure_ticks
+    } else {
+        192
+    };
 
     // 1. Découpe `symbols` en mesures selon les barres prédites par `homr`.
     struct SymMeasure {
         filled_indices: Vec<usize>,
         half_indices: Vec<usize>,
+        measure_ticks: u32,
         clef_bottom: Option<i32>,
         key_fifths: i8,
         has_time_sig: bool,
@@ -1797,15 +2017,22 @@ fn align_measure_noteheads_from_pixels(
     let mut cur = SymMeasure {
         filled_indices: Vec::new(),
         half_indices: Vec::new(),
+        measure_ticks: 0,
         clef_bottom: None,
         key_fifths: 0,
         has_time_sig: false,
         has_chord: false,
     };
     let mut saw_timed_in_cur = false;
+    let mut next_is_chord = false;
 
     for (idx, sym) in symbols.iter().enumerate() {
         let tok = sym.rhythm.as_str();
+        if tok == "chord" {
+            next_is_chord = true;
+            cur.has_chord = true;
+            continue;
+        }
         if let Some(d) = clef_bottom_line_diatonic(tok) {
             cur_clef = Some(d);
             cur.clef_bottom = cur_clef;
@@ -1830,17 +2057,23 @@ fn align_measure_noteheads_from_pixels(
                 cur = SymMeasure {
                     filled_indices: Vec::new(),
                     half_indices: Vec::new(),
+                    measure_ticks: 0,
                     clef_bottom: cur_clef,
                     key_fifths: cur_key,
                     has_time_sig: false,
                     has_chord: false,
                 };
                 saw_timed_in_cur = false;
+                next_is_chord = false;
             }
             continue;
         }
         if tok.starts_with("note_") || tok.starts_with("rest_") {
             saw_timed_in_cur = true;
+            if !next_is_chord {
+                cur.measure_ticks += symbol_duration_ticks(tok, target_ticks);
+            }
+            next_is_chord = false;
             if tok.starts_with("note_") {
                 if is_in_chord[idx] {
                     cur.has_chord = true;
@@ -1874,6 +2107,8 @@ fn align_measure_noteheads_from_pixels(
         return handled;
     }
 
+    let mut pending_insertions: Vec<(usize, DecodedSymbol)> = Vec::new();
+
     for (m_idx, sm) in sym_measures.iter().enumerate() {
         let Some(base_diatonic) = sm.clef_bottom else {
             continue;
@@ -1899,9 +2134,204 @@ fn align_measure_noteheads_from_pixels(
             detect_filled_noteheads_in_span(page_gray, page_width, page_height, staff, x0, x1);
 
         let mut matched: Vec<(usize, f32, f32)> = Vec::new();
-        if !sm.filled_indices.is_empty() && filled_heads.len() == sm.filled_indices.len() {
+        let n_filled = sm.filled_indices.len();
+        let k_filled = filled_heads.len();
+
+        if !sm.filled_indices.is_empty() && k_filled == n_filled {
             for (&sym_idx, &(hx, hy)) in sm.filled_indices.iter().zip(filled_heads.iter()) {
                 matched.push((sym_idx, hx, hy));
+            }
+            // Vérification d'un point de prolongation manquant si K == N mais la mesure est trop courte d'un demi-temps / quart de temps.
+            if sm.measure_ticks < target_ticks {
+                let shortfall = target_ticks - sm.measure_ticks;
+                let dot_candidates: Vec<usize> = sm
+                    .filled_indices
+                    .iter()
+                    .zip(filled_heads.iter())
+                    .filter_map(|(&sym_idx, &(hx, hy))| {
+                        let r = symbols[sym_idx].rhythm.as_str();
+                        if r.contains('.') {
+                            return None;
+                        }
+                        let base_t = symbol_duration_ticks(r, target_ticks);
+                        if base_t / 2 == shortfall
+                            && has_augmentation_dot_right_of(
+                                page_gray,
+                                page_width,
+                                page_height,
+                                hx,
+                                hy,
+                                unit,
+                            )
+                        {
+                            Some(sym_idx)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if dot_candidates.len() == 1 {
+                    let idx = dot_candidates[0];
+                    symbols[idx].rhythm.push('.');
+                }
+            }
+        } else if k_filled > 0
+            && k_filled + 1 == n_filled
+            && sm.measure_ticks > target_ticks
+        {
+            // Cas B : `homr` a halluciné 1 note pleine en trop (dépassement rythmique ET K = N - 1 têtes réelles,
+            // ex. mesure 18 des Basses sur *September* : 8 notes prédites pour 7 têtes réelles en 4/4).
+            let excess = sm.measure_ticks - target_ticks;
+            let head_steps: Vec<i32> = filled_heads
+                .iter()
+                .map(|&(_, hy)| (((staff.y_bottom as f32) - hy) / (unit * 0.5)).round() as i32)
+                .collect();
+
+            let mut best_drop: Option<(usize, i32)> = None;
+            for drop_pos in 0..n_filled {
+                let drop_sym_idx = sm.filled_indices[drop_pos];
+                if symbol_duration_ticks(&symbols[drop_sym_idx].rhythm, target_ticks) != excess {
+                    continue;
+                }
+                let mut score = 0i32;
+                let mut k_cursor = 0usize;
+                for pos in 0..n_filled {
+                    if pos == drop_pos {
+                        continue;
+                    }
+                    let s_idx = sm.filled_indices[pos];
+                    if let Some((st, oc)) = parse_simple_pitch(&symbols[s_idx].pitch) {
+                        let pred_hs = diatonic_index(st, oc) - base_diatonic;
+                        let diff = (pred_hs - head_steps[k_cursor]).abs();
+                        if diff == 0 {
+                            score += 10;
+                        } else if diff == 1 {
+                            score += 4;
+                        } else {
+                            score -= diff.min(6);
+                        }
+                    }
+                    k_cursor += 1;
+                }
+                // Préfère supprimer une note dupliquée (même hauteur qu'une voisine immédiate).
+                let dup_prev = drop_pos > 0
+                    && symbols[sm.filled_indices[drop_pos - 1]].pitch == symbols[drop_sym_idx].pitch;
+                let dup_next = drop_pos + 1 < n_filled
+                    && symbols[sm.filled_indices[drop_pos + 1]].pitch == symbols[drop_sym_idx].pitch;
+                if dup_prev || dup_next {
+                    score += 8;
+                }
+                // Évite de supprimer une note portant une liaison si une autre candidate existe.
+                let has_slur = symbols[drop_sym_idx].slur.contains("slurStart")
+                    || symbols[drop_sym_idx].slur.contains("slurStop");
+                if has_slur {
+                    score -= 6;
+                }
+                if best_drop.map(|(_, bs)| score > bs).unwrap_or(true) {
+                    best_drop = Some((drop_pos, score));
+                }
+            }
+
+            if let Some((drop_pos, _)) = best_drop {
+                let drop_sym_idx = sm.filled_indices[drop_pos];
+                let keep_neighbor = if drop_pos > 0 {
+                    sm.filled_indices[drop_pos - 1]
+                } else {
+                    sm.filled_indices[drop_pos + 1]
+                };
+                transfer_slur_beam_on_drop(symbols, drop_sym_idx, keep_neighbor);
+                symbols[drop_sym_idx].rhythm = "PAD".to_string();
+                symbols[drop_sym_idx].slur = "_".to_string();
+                handled[drop_sym_idx] = true;
+
+                let mut k_cursor = 0usize;
+                for pos in 0..n_filled {
+                    if pos == drop_pos {
+                        continue;
+                    }
+                    let sym_idx = sm.filled_indices[pos];
+                    let (hx, hy) = filled_heads[k_cursor];
+                    matched.push((sym_idx, hx, hy));
+                    k_cursor += 1;
+                }
+            }
+        } else if n_filled > 0
+            && k_filled == n_filled + 1
+            && sm.measure_ticks < target_ticks
+        {
+            // Cas C : `homr` a omis 1 note pleine réelle (mesure trop courte ET K = N + 1 têtes détectées).
+            let shortfall = target_ticks - sm.measure_ticks;
+            if let Some(insert_rhythm) = ticks_to_filled_rhythm(shortfall) {
+                let head_steps: Vec<i32> = filled_heads
+                    .iter()
+                    .map(|&(_, hy)| (((staff.y_bottom as f32) - hy) / (unit * 0.5)).round() as i32)
+                    .collect();
+
+                let mut best_insert: Option<(usize, usize, i32)> = None; // (head_idx, close_matches, score)
+                for skip_k in 0..k_filled {
+                    let mut score = 0i32;
+                    let mut close_matches = 0usize;
+                    let mut k_cursor = 0usize;
+                    for &s_idx in &sm.filled_indices {
+                        if k_cursor == skip_k {
+                            k_cursor += 1;
+                        }
+                        if let Some((st, oc)) = parse_simple_pitch(&symbols[s_idx].pitch) {
+                            let pred_hs = diatonic_index(st, oc) - base_diatonic;
+                            let diff = (pred_hs - head_steps[k_cursor]).abs();
+                            if diff == 0 {
+                                score += 10;
+                                close_matches += 1;
+                            } else if diff == 1 {
+                                score += 4;
+                                close_matches += 1;
+                            } else {
+                                score -= diff.min(6);
+                            }
+                        }
+                        k_cursor += 1;
+                    }
+                    if best_insert.map(|(_, _, bs)| score > bs).unwrap_or(true) {
+                        best_insert = Some((skip_k, close_matches, score));
+                    }
+                }
+
+                if let Some((skip_k, close_matches, _)) = best_insert {
+                    if close_matches * 10 >= n_filled * 7 {
+                        let (_, ins_hy) = filled_heads[skip_k];
+                        let ins_hs =
+                            (((staff.y_bottom as f32) - ins_hy) / (unit * 0.5)).round() as i32;
+                        let (ins_step, ins_oct) = diatonic_to_pitch(base_diatonic + ins_hs);
+                        let ins_lift = key_signature_lift_str(sm.key_fifths, ins_step).to_string();
+                        let insert_pos = if skip_k < n_filled {
+                            sm.filled_indices[skip_k]
+                        } else {
+                            sm.filled_indices[n_filled - 1] + 1
+                        };
+                        pending_insertions.push((
+                            insert_pos,
+                            DecodedSymbol {
+                                rhythm: insert_rhythm.to_string(),
+                                pitch: format!("{ins_step}{ins_oct}"),
+                                lift: ins_lift,
+                                position: "upper".to_string(),
+                                articulation: "_".to_string(),
+                                slur: "_".to_string(),
+                                attention: None,
+                            },
+                        ));
+
+                        let mut k_cursor = 0usize;
+                        for &sym_idx in &sm.filled_indices {
+                            if k_cursor == skip_k {
+                                k_cursor += 1;
+                            }
+                            let (hx, hy) = filled_heads[k_cursor];
+                            matched.push((sym_idx, hx, hy));
+                            k_cursor += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -1981,6 +2411,16 @@ fn align_measure_noteheads_from_pixels(
             }
 
             handled[sym_idx] = true;
+        }
+    }
+
+    // Applique les insertions de notes manquantes en ordre décroissant d'indice.
+    if !pending_insertions.is_empty() {
+        pending_insertions.sort_by(|a, b| b.0.cmp(&a.0));
+        for (pos, sym) in pending_insertions {
+            let clamped = pos.min(symbols.len());
+            symbols.insert(clamped, sym);
+            handled.insert(clamped, true);
         }
     }
 
@@ -2941,7 +3381,7 @@ mod tests {
             },
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
         assert_eq!(syms[2].pitch, "D3");
         assert_eq!(syms[2].lift, "_");
         assert_eq!(syms[3].pitch, "F2");
@@ -3045,7 +3485,7 @@ mod tests {
             make_sym("note_4", "C5", "_"), // Altération à la clef oubliée (C5_ au lieu de C5#).
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
 
         assert_eq!(syms[4].pitch, "F4");
         assert_eq!(syms[4].lift, "#");
@@ -3146,12 +3586,119 @@ mod tests {
             make_sym("note_8", "A4", "#"),  // altération fantôme hors armure
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
 
         assert_eq!((syms[2].pitch.as_str(), syms[2].lift.as_str()), ("B4", "_"));
         assert_eq!((syms[3].pitch.as_str(), syms[3].lift.as_str()), ("B4", "_"));
         assert_eq!((syms[4].pitch.as_str(), syms[4].lift.as_str()), ("C5", "#"));
         assert_eq!((syms[5].pitch.as_str(), syms[5].lift.as_str()), ("B4", "_"));
         assert_eq!((syms[6].pitch.as_str(), syms[6].lift.as_str()), ("A4", "_"));
+    }
+
+    #[test]
+    fn measure_aligner_drops_hallucinated_extra_note_matching_pixel_count() {
+        // Reproduit la mesure 18 des Basses (clef de Fa, 3 dièses, 4/4 = 192 ticks) :
+        // 7 têtes réelles sur le raster (B2 noire, F#3, E3~E3, E3, D3, C#3 croches),
+        // mais `homr` a halluciné 1 croche E3 en trop (8 notes = 216 ticks).
+        let w = 640u32;
+        let h = 280u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for ly in [100u32, 120, 140, 160, 180] {
+            for dy in 0..2 {
+                for x in 20..620 {
+                    gray[((ly + dy) * w + x) as usize] = 20;
+                }
+            }
+        }
+        let draw_note = |buf: &mut [u8], cx: i32, cy: i32, stem_up: bool| {
+            for oy in -9i32..=9 {
+                for ox in -11i32..=11 {
+                    let nx = (ox as f32) / 10.5;
+                    let ny = (oy as f32) / 8.5;
+                    if nx * nx + ny * ny <= 1.0 {
+                        buf[((cy + oy) as u32 * w + (cx + ox) as u32) as usize] = 10;
+                    }
+                }
+            }
+            if stem_up {
+                let sx = (cx + 10) as u32;
+                for y in (cy - 55)..=(cy - 2) {
+                    buf[(y as u32 * w + sx) as usize] = 10;
+                    buf[(y as u32 * w + sx + 1) as usize] = 10;
+                }
+            } else {
+                let sx = (cx - 10) as u32;
+                for y in (cy + 2)..=(cy + 55) {
+                    buf[(y as u32 * w + sx) as usize] = 10;
+                    buf[(y as u32 * w + sx + 1) as usize] = 10;
+                }
+            }
+        };
+        // Clef de Fa : y_bottom = 180 = G2 (s=0), B2 (s=+2, y=160), C#3 (s=+3, y=150), D3 (s=+4, y=140),
+        // E3 (s=+5, y=130), F#3 (s=+6, y=120).
+        draw_note(&mut gray, 210, 160, true);  // B2
+        draw_note(&mut gray, 270, 120, false); // F#3
+        draw_note(&mut gray, 320, 130, false); // E3
+        draw_note(&mut gray, 370, 130, false); // E3
+        draw_note(&mut gray, 420, 130, false); // E3
+        draw_note(&mut gray, 470, 140, false); // D3
+        draw_note(&mut gray, 530, 150, true);  // C#3
+
+        let staff = DetectedStaff {
+            x_min: 20,
+            x_max: 620,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+        let make_sym = |rhythm: &str, pitch: &str, lift: &str, slur: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: "lower".to_string(),
+            articulation: "_".to_string(),
+            slur: slur.to_string(),
+            attention: None,
+        };
+
+        let mut syms = vec![
+            make_sym("clef_F4", "_", "_", "_"),
+            make_sym("keySignature_3", ".", ".", "_"),
+            make_sym("note_4", "A2", "_", "_"),          // erreur fine A2 -> B2
+            make_sym("note_8", "F3", "#", "_"),
+            make_sym("note_8", "E3", "_", "slurStart"),
+            make_sym("note_8", "E3", "_", "slurStop"),
+            make_sym("note_8", "E3", "_", "beamStart"),
+            make_sym("note_8", "E3", "_", "beamContinue"), // note hallucinée en trop !
+            make_sym("note_8", "D3", "_", "beamStop"),
+            make_sym("note_8", "B2", "_", "slurStart"),  // erreur fine B2 -> C#3
+        ];
+
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
+
+        let active_notes: Vec<(&str, &str, &str)> = syms
+            .iter()
+            .filter(|s| s.rhythm.starts_with("note_"))
+            .map(|s| (s.rhythm.as_str(), s.pitch.as_str(), s.lift.as_str()))
+            .collect();
+        assert_eq!(
+            active_notes,
+            vec![
+                ("note_4", "B2", "_"),
+                ("note_8", "F3", "#"),
+                ("note_8", "E3", "_"),
+                ("note_8", "E3", "_"),
+                ("note_8", "E3", "_"),
+                ("note_8", "D3", "_"),
+                ("note_8", "C3", "#"),
+            ]
+        );
     }
 }
