@@ -5,6 +5,7 @@ import type {
   DriveFileItem,
   DriveRole,
   EditableMeasureEvent,
+  MeasureAttributeOverride,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
@@ -447,6 +448,7 @@ export class WebAdapter implements PlatformAdapter {
     partId: string,
     measureNumber: number,
     events: EditableMeasureEvent[],
+    attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
   ): Promise<string> {
     const projects = this.readProjectsMap();
@@ -455,7 +457,13 @@ export class WebAdapter implements PlatformAdapter {
     if (!baseXml) {
       throw new Error("Aucune partition MusicXML disponible pour la mise à jour.");
     }
-    const updatedXml = replaceWebMeasureInXml(baseXml, partId, measureNumber, events);
+    const updatedXml = replaceWebMeasureInXml(
+      baseXml,
+      partId,
+      measureNumber,
+      events,
+      attributes ?? null,
+    );
     if (path && existing) {
       projects[path] = { ...existing, musicxml: updatedXml };
       localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
@@ -851,6 +859,7 @@ function replaceWebMeasureInXml(
   partId: string,
   measureNumber: number,
   events: EditableMeasureEvent[],
+  attributes?: MeasureAttributeOverride | null,
 ): string {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const partEl = doc.querySelector(`part[id="${CSS.escape(partId)}"]`);
@@ -906,6 +915,70 @@ function replaceWebMeasureInXml(
       restoreDiv.textContent = String(divisions);
       restoreAttr.appendChild(restoreDiv);
       nextMeasure.insertBefore(restoreAttr, nextMeasure.firstChild);
+    }
+  }
+
+  if (attributes) {
+    const targetParts = attributes.apply_key_time_to_all_parts
+      ? Array.from(doc.querySelectorAll("part"))
+      : [partEl];
+    for (const p of targetParts) {
+      const pMeasures = Array.from(p.querySelectorAll(":scope > measure"));
+      const m = pMeasures[targetIdx];
+      if (!m) continue;
+      let prevKey = 0;
+      let prevTime = "4/4";
+      for (let k = 0; k < targetIdx; k += 1) {
+        const fk = pMeasures[k].querySelector("attributes > key > fifths")?.textContent;
+        if (fk !== null && fk !== undefined) prevKey = Number(fk) || 0;
+        const tb = pMeasures[k].querySelector("attributes > time > beats")?.textContent;
+        const tbt = pMeasures[k].querySelector("attributes > time > beat-type")?.textContent;
+        if (tb && tbt) prevTime = `${tb}/${tbt}`;
+      }
+      let attrEl = m.querySelector(":scope > attributes");
+      const ensureAttr = () => {
+        if (!attrEl) {
+          attrEl = doc.createElement("attributes");
+          m.insertBefore(attrEl, m.firstChild);
+        }
+        return attrEl;
+      };
+      if (attributes.key_fifths !== undefined && attributes.key_fifths !== null) {
+        const existingKey = attrEl?.querySelector(":scope > key");
+        if (targetIdx > 0 && attributes.key_fifths === prevKey) {
+          existingKey?.remove();
+        } else {
+          const a = ensureAttr();
+          const kEl = existingKey ?? doc.createElement("key");
+          let fEl = kEl.querySelector(":scope > fifths");
+          if (!fEl) {
+            fEl = doc.createElement("fifths");
+            kEl.appendChild(fEl);
+          }
+          fEl.textContent = String(attributes.key_fifths);
+          if (!existingKey) a.appendChild(kEl);
+        }
+      }
+      if (
+        attributes.time_beats &&
+        attributes.time_beat_type &&
+        attributes.time_beats > 0 &&
+        attributes.time_beat_type > 0
+      ) {
+        const nextTime = `${attributes.time_beats}/${attributes.time_beat_type}`;
+        const existingTime = attrEl?.querySelector(":scope > time");
+        if (targetIdx > 0 && nextTime === prevTime) {
+          existingTime?.remove();
+        } else {
+          const a = ensureAttr();
+          const tEl = existingTime ?? doc.createElement("time");
+          tEl.innerHTML = `<beats>${attributes.time_beats}</beats><beat-type>${attributes.time_beat_type}</beat-type>`;
+          if (!existingTime) a.appendChild(tEl);
+        }
+      }
+      if (attrEl && attrEl.children.length === 0) {
+        attrEl.remove();
+      }
     }
   }
 

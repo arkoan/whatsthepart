@@ -16,10 +16,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
-    BookPayload, BookSummary, DriveFileItem, DriveRole, EditableMeasureEvent, MixMode,
-    OmrHardwareMode, OmrImportResult, OmrModelProfile, OmrReanalyzeMeasureResult,
-    OmrReanalyzeOptions, OmrSettings, OmrStatus, PartConfig, ProjectMeta, ProjectPayload,
-    SourcePdfPagePreview, StartingChordNote, TransportAction, TransportState,
+    BookPayload, BookSummary, DriveFileItem, DriveRole, EditableMeasureEvent,
+    MeasureAttributeOverride, MixMode, OmrHardwareMode, OmrImportResult, OmrModelProfile,
+    OmrReanalyzeMeasureResult, OmrReanalyzeOptions, OmrSettings, OmrStatus, PartConfig,
+    ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote, TransportAction,
+    TransportState,
 };
 
 pub struct AppState {
@@ -167,6 +168,10 @@ async fn omr_reanalyze_measure(
             key_fifths: ctx.key_fifths,
             time_beats: ctx.time_beats,
             time_beat_type: ctx.time_beat_type,
+            detected_clef: None,
+            detected_key_fifths: None,
+            detected_time_beats: None,
+            detected_time_beat_type: None,
             crop_image_data_url: None,
             current_events: ctx.events,
             candidates: Vec::new(),
@@ -195,21 +200,29 @@ fn replace_measure_in_project(
     part_id: String,
     measure_number: usize,
     events: Vec<EditableMeasureEvent>,
+    attributes: Option<MeasureAttributeOverride>,
     musicxml_fallback: Option<String>,
 ) -> Result<String, String> {
     if path.trim().is_empty() {
         let xml = musicxml_fallback
             .ok_or_else(|| "Aucun projet actif ou MusicXML fourni.".to_string())?;
-        return homr_musicxml::replace_measure_in_musicxml(&xml, &part_id, measure_number, &events);
+        return homr_musicxml::replace_measure_in_musicxml_with_attributes(
+            &xml,
+            &part_id,
+            measure_number,
+            &events,
+            attributes.as_ref(),
+        );
     }
 
     let project_path = Path::new(&path);
     let payload = books::load_project(project_path)?;
-    let updated_xml = homr_musicxml::replace_measure_in_musicxml(
+    let updated_xml = homr_musicxml::replace_measure_in_musicxml_with_attributes(
         &payload.musicxml,
         &part_id,
         measure_number,
         &events,
+        attributes.as_ref(),
     )?;
     books::save_project(project_path, &payload.meta, Some(&updated_xml))?;
     Ok(updated_xml)

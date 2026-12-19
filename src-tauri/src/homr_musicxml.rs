@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::homr_onnx::DecodedSymbol;
-use crate::models::{EditableMeasureEvent, PartConfig};
+use crate::models::{EditableMeasureEvent, MeasureAttributeOverride, PartConfig};
 
 /// 48 divisions par noire : divisible par 2, 3, 4, 6, 8, 12, 16, 24 et 48
 /// (couvre notes pointées, doubles-pointées et triolets sans arrondi).
@@ -101,8 +101,9 @@ pub fn build_musicxml_from_homr_parts(
         .unwrap_or(1)
         .max(1);
 
-    // Synchronise les changements de signature rythmique entre toutes les voix (toutes les voix
-    // d'une même mesure partagent toujours le même chiffrage, ex. 4/4 ou 3/4).
+    // Synchronise les changements d'armure et de signature rythmique entre toutes les voix
+    // (toutes les voix d'une même mesure partagent toujours la même armure et le même chiffrage).
+    synchronize_key_signatures_across_parts(&mut parsed_parts, max_measures);
     synchronize_time_signatures_across_parts(&mut parsed_parts, max_measures);
 
     // Contrôle strict d'intégrité rythmique : garantit qu'aucune mesure ne dépasse ni n'est
@@ -515,6 +516,113 @@ fn enforce_time_signature_integrity(
         sanitize_ties(voice);
         sanitize_slurs(voice);
         sanitize_beams(voice);
+    }
+}
+
+/// Harmonise les changements d'armure entre toutes les voix : dans une partition chorale,
+/// toutes les voix modulent ensemble à la même mesure. Supprime les modulations parasites
+/// isolées sur 1 seule voix (>= 3 voix) et propage toute vraie modulation consensuelle.
+fn synchronize_key_signatures_across_parts(
+    parsed_parts: &mut [Vec<ParsedMeasure>],
+    max_measures: usize,
+) {
+    let voice_count = parsed_parts.len();
+    if voice_count <= 1 || max_measures == 0 {
+        return;
+    }
+
+    let mut active_key: i8 = 0;
+
+    for m_idx in 0..max_measures {
+        let mut votes: HashMap<i8, usize> = HashMap::new();
+        let mut explicit_count = 0usize;
+
+        for voice in parsed_parts.iter() {
+            if let Some(m) = voice.get(m_idx) {
+                if let Some(k) = m.key_fifths {
+                    explicit_count += 1;
+                    *votes.entry(k).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if m_idx == 0 {
+            if let Some((best_k, _)) = votes
+                .into_iter()
+                .max_by(|(ka, wa), (kb, wb)| wa.cmp(wb).then_with(|| ka.abs().cmp(&kb.abs())))
+            {
+                active_key = best_k;
+            }
+            for voice in parsed_parts.iter_mut() {
+                if let Some(m) = voice.get_mut(0) {
+                    m.key_fifths = Some(active_key);
+                }
+            }
+            continue;
+        }
+
+        let min_votes_needed = if voice_count >= 3 { 2 } else { 1 };
+        if explicit_count >= min_votes_needed {
+            if let Some((best_k, best_w)) = votes
+                .into_iter()
+                .max_by(|(ka, wa), (kb, wb)| wa.cmp(wb).then_with(|| ka.abs().cmp(&kb.abs())))
+            {
+                if best_k != active_key && best_w >= min_votes_needed {
+                    active_key = best_k;
+                    for voice in parsed_parts.iter_mut() {
+                        if let Some(m) = voice.get_mut(m_idx) {
+                            m.key_fifths = Some(active_key);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        for voice in parsed_parts.iter_mut() {
+            if let Some(m) = voice.get_mut(m_idx) {
+                m.key_fifths = None;
+            }
+        }
+    }
+
+    // Recalcule `<accidental>` par mesure pour rester 100 % cohérent avec l'armure harmonisée.
+    for voice in parsed_parts.iter_mut() {
+        let mut cur_key: i8 = 0;
+        for m in voice.iter_mut() {
+            if let Some(k) = m.key_fifths {
+                cur_key = k;
+            }
+            let mut m_acc: HashMap<(char, i8), i8> = HashMap::new();
+            for ev in &mut m.events {
+                if let MeasureEvent::Note {
+                    step,
+                    alter,
+                    octave,
+                    accidental_display,
+                    ..
+                } = ev
+                {
+                    let expected = m_acc
+                        .get(&(*step, *octave))
+                        .copied()
+                        .unwrap_or_else(|| key_signature_alter(cur_key, *step));
+                    if *alter != expected {
+                        m_acc.insert((*step, *octave), *alter);
+                        *accidental_display = match *alter {
+                            2 => Some("double-sharp"),
+                            1 => Some("sharp"),
+                            0 => Some("natural"),
+                            -1 => Some("flat"),
+                            -2 => Some("flat-flat"),
+                            _ => None,
+                        };
+                    } else {
+                        *accidental_display = None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2400,6 +2508,224 @@ pub fn convert_decoded_symbols_to_editable_measure(
     (editable, naturally_exact)
 }
 
+enum AttrPatch<T> {
+    Keep,
+    Set(T),
+    Remove,
+}
+
+fn format_clef_inline(clef: ClefInfo) -> String {
+    let mut s = format!("<clef><sign>{}</sign><line>{}</line>", clef.sign, clef.line);
+    if clef.octave_change != 0 {
+        s.push_str(&format!(
+            "<clef-octave-change>{}</clef-octave-change>",
+            clef.octave_change
+        ));
+    }
+    s.push_str("</clef>");
+    s
+}
+
+fn upsert_or_remove_child_tag(
+    attr_block: &mut String,
+    tag: &str,
+    replacement: Option<&str>,
+    insert_before_tags: &[&str],
+) {
+    if let Some((s, e)) = find_xml_tag_range(attr_block, tag, 0) {
+        match replacement {
+            Some(rep) => attr_block.replace_range(s..e, rep),
+            None => attr_block.replace_range(s..e, ""),
+        }
+        return;
+    }
+    let Some(rep) = replacement else {
+        return;
+    };
+    // Insère dans l'ordre DTD MusicXML (<divisions>, <key>, <time>, <staves>, <clef>).
+    let mut insert_pos: Option<usize> = None;
+    for &before_tag in insert_before_tags {
+        if let Some((bs, _)) = find_xml_tag_range(attr_block, before_tag, 0) {
+            insert_pos = Some(bs);
+            break;
+        }
+    }
+    let pos = insert_pos
+        .or_else(|| attr_block.rfind("</attributes>"))
+        .unwrap_or(attr_block.len());
+    attr_block.insert_str(pos, rep);
+}
+
+fn build_patched_attributes_xml(
+    preserved_attributes: &[String],
+    divisions_override: Option<u32>,
+    key_patch: AttrPatch<i8>,
+    time_patch: AttrPatch<(u8, u8)>,
+    clef_patch: AttrPatch<ClefInfo>,
+) -> Option<String> {
+    let need_block = !preserved_attributes.is_empty()
+        || divisions_override.is_some()
+        || matches!(key_patch, AttrPatch::Set(_))
+        || matches!(time_patch, AttrPatch::Set(_))
+        || matches!(clef_patch, AttrPatch::Set(_));
+    if !need_block {
+        return None;
+    }
+
+    let mut block = if let Some(first) = preserved_attributes.first() {
+        first.trim().to_string()
+    } else {
+        "<attributes></attributes>".to_string()
+    };
+
+    if let Some(div) = divisions_override {
+        let rep = format!("<divisions>{div}</divisions>");
+        upsert_or_remove_child_tag(&mut block, "divisions", Some(&rep), &["key", "time", "staves", "clef"]);
+    }
+    match key_patch {
+        AttrPatch::Keep => {}
+        AttrPatch::Set(k) => {
+            let rep = format!("<key><fifths>{k}</fifths></key>");
+            upsert_or_remove_child_tag(&mut block, "key", Some(&rep), &["time", "staves", "clef"]);
+        }
+        AttrPatch::Remove => {
+            upsert_or_remove_child_tag(&mut block, "key", None, &[]);
+        }
+    }
+    match time_patch {
+        AttrPatch::Keep => {}
+        AttrPatch::Set((b, bt)) => {
+            let rep = format!("<time><beats>{b}</beats><beat-type>{bt}</beat-type></time>");
+            upsert_or_remove_child_tag(&mut block, "time", Some(&rep), &["staves", "clef"]);
+        }
+        AttrPatch::Remove => {
+            upsert_or_remove_child_tag(&mut block, "time", None, &[]);
+        }
+    }
+    match clef_patch {
+        AttrPatch::Keep => {}
+        AttrPatch::Set(clef) => {
+            let rep = format_clef_inline(clef);
+            upsert_or_remove_child_tag(&mut block, "clef", Some(&rep), &[]);
+        }
+        AttrPatch::Remove => {
+            upsert_or_remove_child_tag(&mut block, "clef", None, &[]);
+        }
+    }
+
+    // Supprime le bloc `<attributes>` s'il ne contient plus aucun élément enfant.
+    if let (Some(gt), Some(close)) = (block.find('>'), block.rfind("</attributes>")) {
+        if block[gt + 1..close].trim().is_empty() {
+            return None;
+        }
+    }
+    Some(block)
+}
+
+fn list_musicxml_part_ids(xml: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut pos = 0usize;
+    while let Some((s, e)) = find_xml_tag_range(xml, "part", pos) {
+        let header_end = xml[s..e].find('>').map(|d| s + d).unwrap_or(e);
+        let header = &xml[s..header_end];
+        if let Some(id_pos) = header.find("id=\"") {
+            let after = &header[id_pos + 4..];
+            if let Some(end_q) = after.find('"') {
+                ids.push(after[..end_q].to_string());
+            }
+        }
+        pos = e;
+    }
+    ids
+}
+
+fn patch_other_part_measure_attributes(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+    key_override: Option<i8>,
+    time_override: Option<(u8, u8)>,
+) -> Result<String, String> {
+    if key_override.is_none() && time_override.is_none() {
+        return Ok(xml.to_string());
+    }
+    let prev_ctx = if measure_number > 1 {
+        extract_editable_measure_from_musicxml(xml, part_id, measure_number - 1).ok()
+    } else {
+        None
+    };
+    let (ps, pe) = match find_part_range(xml, part_id) {
+        Some(r) => r,
+        None => return Ok(xml.to_string()),
+    };
+    let part_xml = &xml[ps..pe];
+
+    let mut pos = 0usize;
+    let mut cur_m = 0usize;
+    let mut target_range: Option<(usize, usize)> = None;
+    while let Some((ms, me)) = find_xml_tag_range(part_xml, "measure", pos) {
+        cur_m += 1;
+        if cur_m == measure_number {
+            target_range = Some((ps + ms, ps + me));
+            break;
+        }
+        pos = me;
+    }
+    let Some((abs_ms, abs_me)) = target_range else {
+        return Ok(xml.to_string());
+    };
+    let m_xml = &xml[abs_ms..abs_me];
+    let Some(open_end) = m_xml.find('>').map(|d| d + 1) else {
+        return Ok(xml.to_string());
+    };
+
+    let key_patch = match key_override {
+        Some(k) => {
+            if measure_number > 1 && prev_ctx.as_ref().map(|p| p.key_fifths) == Some(k) {
+                AttrPatch::Remove
+            } else {
+                AttrPatch::Set(k)
+            }
+        }
+        None => AttrPatch::Keep,
+    };
+    let time_patch = match time_override {
+        Some((b, bt)) => {
+            if measure_number > 1
+                && prev_ctx
+                    .as_ref()
+                    .map(|p| (p.time_beats, p.time_beat_type))
+                    == Some((b, bt))
+            {
+                AttrPatch::Remove
+            } else {
+                AttrPatch::Set((b, bt))
+            }
+        }
+        None => AttrPatch::Keep,
+    };
+
+    let mut new_m_xml = m_xml.to_string();
+    if let Some((as_, ae)) = find_xml_tag_range(m_xml, "attributes", open_end) {
+        let existing = vec![m_xml[as_..ae].to_string()];
+        let patched = build_patched_attributes_xml(&existing, None, key_patch, time_patch, AttrPatch::Keep);
+        match patched {
+            Some(rep) => new_m_xml.replace_range(as_..ae, &rep),
+            None => new_m_xml.replace_range(as_..ae, ""),
+        }
+    } else if let Some(rep) =
+        build_patched_attributes_xml(&[], None, key_patch, time_patch, AttrPatch::Keep)
+    {
+        new_m_xml.insert_str(open_end, &format!("\n      {rep}"));
+    }
+
+    let mut out = String::with_capacity(xml.len() + 64);
+    out.push_str(&xml[..abs_ms]);
+    out.push_str(&new_m_xml);
+    out.push_str(&xml[abs_me..]);
+    Ok(out)
+}
+
 /// Remplace chirurgicalement uniquement les notes/silences de `(part_id, measure_number)` dans
 /// `xml`, en préservant intégralement `<attributes>`, `<barline>` et toutes les autres mesures/voix.
 pub fn replace_measure_in_musicxml(
@@ -2408,7 +2734,89 @@ pub fn replace_measure_in_musicxml(
     measure_number: usize,
     new_events: &[EditableMeasureEvent],
 ) -> Result<String, String> {
+    replace_measure_in_musicxml_with_attributes(xml, part_id, measure_number, new_events, None)
+}
+
+/// Remplace chirurgicalement les notes/silences (et optionnellement l'armure, le chiffrage et la clef)
+/// de `(part_id, measure_number)` dans `xml`. Lorsque `apply_key_time_to_all_parts` est activé,
+/// l'armure / le chiffrage est propagé ou nettoyé sur l'ensemble des pupitres à cette mesure.
+pub fn replace_measure_in_musicxml_with_attributes(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+    new_events: &[EditableMeasureEvent],
+    attr_override: Option<&MeasureAttributeOverride>,
+) -> Result<String, String> {
     let ctx = extract_editable_measure_from_musicxml(xml, part_id, measure_number)?;
+    let prev_ctx = if measure_number > 1 {
+        extract_editable_measure_from_musicxml(xml, part_id, measure_number - 1).ok()
+    } else {
+        None
+    };
+
+    let eff_key_fifths = attr_override
+        .and_then(|o| o.key_fifths)
+        .map(|k| k.clamp(-7, 7))
+        .unwrap_or(ctx.key_fifths);
+    let eff_time_beats = attr_override
+        .and_then(|o| o.time_beats)
+        .filter(|&b| b > 0)
+        .unwrap_or(ctx.time_beats);
+    let eff_time_beat_type = attr_override
+        .and_then(|o| o.time_beat_type)
+        .filter(|&bt| matches!(bt, 1 | 2 | 4 | 8 | 16))
+        .unwrap_or(ctx.time_beat_type);
+    let eff_clef_token = attr_override
+        .and_then(|o| o.clef.as_deref())
+        .unwrap_or(&ctx.clef_token);
+
+    let key_patch = match attr_override.and_then(|o| o.key_fifths) {
+        Some(k) => {
+            let k = k.clamp(-7, 7);
+            if measure_number > 1 && prev_ctx.as_ref().map(|p| p.key_fifths) == Some(k) {
+                AttrPatch::Remove
+            } else {
+                AttrPatch::Set(k)
+            }
+        }
+        None => AttrPatch::Keep,
+    };
+    let time_patch = match (
+        attr_override.and_then(|o| o.time_beats),
+        attr_override.and_then(|o| o.time_beat_type),
+    ) {
+        (Some(b), Some(bt)) if b > 0 && matches!(bt, 1 | 2 | 4 | 8 | 16) => {
+            if measure_number > 1
+                && prev_ctx
+                    .as_ref()
+                    .map(|p| (p.time_beats, p.time_beat_type))
+                    == Some((b, bt))
+            {
+                AttrPatch::Remove
+            } else {
+                AttrPatch::Set((b, bt))
+            }
+        }
+        _ => AttrPatch::Keep,
+    };
+    let clef_patch = match attr_override.and_then(|o| o.clef.as_deref()) {
+        Some(c_tok) => {
+            if let Some(clef_info) = parse_clef_token(c_tok) {
+                if measure_number > 1
+                    && prev_ctx.as_ref().map(|p| p.clef_token.as_str()) == Some(c_tok)
+                {
+                    AttrPatch::Remove
+                } else {
+                    AttrPatch::Set(clef_info)
+                }
+            } else {
+                AttrPatch::Keep
+            }
+        }
+        None => AttrPatch::Keep,
+    };
+    let _ = eff_clef_token;
+
     let (ps, pe) = find_part_range(xml, part_id)
         .ok_or_else(|| format!("Voix '{part_id}' introuvable."))?;
     let part_xml = &xml[ps..pe];
@@ -2467,31 +2875,28 @@ pub fn replace_measure_in_musicxml(
         ctx.divisions
     };
 
-    if preserved_attributes.is_empty() {
+    if let Some(patched_attr) = build_patched_attributes_xml(
+        &preserved_attributes,
         if need_div_upscale {
-            rebuilt.push_str(&format!(
-                "      <attributes><divisions>{effective_divisions}</divisions></attributes>\n"
-            ));
-        }
-    } else {
-        let mut div_injected = false;
-        for attr in preserved_attributes {
-            let mut block = attr.trim().to_string();
-            if need_div_upscale && !div_injected {
-                if let Some((ds, de)) = find_xml_tag_range(&block, "divisions", 0) {
-                    block.replace_range(ds..de, &format!("<divisions>{effective_divisions}</divisions>"));
-                } else if let Some(gt) = block.find('>') {
-                    block.insert_str(gt + 1, &format!("<divisions>{effective_divisions}</divisions>"));
-                }
-                div_injected = true;
-            }
-            rebuilt.push_str("      ");
-            rebuilt.push_str(&block);
-            rebuilt.push('\n');
-        }
+            Some(effective_divisions)
+        } else {
+            None
+        },
+        key_patch,
+        time_patch,
+        clef_patch,
+    ) {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(&patched_attr);
+        rebuilt.push('\n');
+    }
+    for extra_attr in preserved_attributes.iter().skip(1) {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(extra_attr.trim());
+        rebuilt.push('\n');
     }
 
-    let target_ticks = measure_duration_ticks((ctx.time_beats, ctx.time_beat_type));
+    let target_ticks = measure_duration_ticks((eff_time_beats, eff_time_beat_type));
     let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
 
     if new_events.is_empty() {
@@ -2543,7 +2948,7 @@ pub fn replace_measure_in_musicxml(
             let expected_alter = measure_accidentals
                 .get(&(step_char, octave))
                 .copied()
-                .unwrap_or_else(|| key_signature_alter(ctx.key_fifths, step_char));
+                .unwrap_or_else(|| key_signature_alter(eff_key_fifths, step_char));
             let accidental_display = if alter != expected_alter {
                 measure_accidentals.insert((step_char, octave), alter);
                 Some(match alter {
@@ -2674,6 +3079,29 @@ pub fn replace_measure_in_musicxml(
     out.push_str(&xml[..abs_ms]);
     out.push_str(&rebuilt);
     out.push_str(&tail);
+
+    if let Some(ov) = attr_override {
+        if ov.apply_key_time_to_all_parts && (ov.key_fifths.is_some() || ov.time_beats.is_some()) {
+            let k_ov = ov.key_fifths.map(|k| k.clamp(-7, 7));
+            let t_ov = match (ov.time_beats, ov.time_beat_type) {
+                (Some(b), Some(bt)) if b > 0 && matches!(bt, 1 | 2 | 4 | 8 | 16) => Some((b, bt)),
+                _ => None,
+            };
+            for other_pid in list_musicxml_part_ids(&out) {
+                if other_pid == part_id {
+                    continue;
+                }
+                out = patch_other_part_measure_attributes(
+                    &out,
+                    &other_pid,
+                    measure_number,
+                    k_ov,
+                    t_ov,
+                )?;
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -3082,5 +3510,58 @@ mod tests {
         assert_eq!(reextracted.events[0].tuplet_actual, Some(3));
         assert_eq!(reextracted.events[0].duration_ticks, 16);
         assert_eq!(reextracted.events[3].tuplet_actual, None);
+    }
+
+    #[test]
+    fn replace_measure_removes_spurious_key_change_across_all_parts() {
+        let xml = r#"<score-partwise version="3.1">
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>48</divisions><key><fifths>1</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes><key><fifths>4</fifths></key></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>48</divisions><key><fifths>1</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <attributes><key><fifths>4</fifths></key></attributes>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ev = EditableMeasureEvent {
+            is_rest: false,
+            is_chord: false,
+            step: "G".to_string(),
+            alter: 0,
+            octave: 4,
+            duration_ticks: 192,
+            note_type: "whole".to_string(),
+            dots: 0,
+            tie_start: false,
+            tie_stop: false,
+            tuplet_actual: None,
+            tuplet_normal: None,
+        };
+        let ov = MeasureAttributeOverride {
+            clef: None,
+            key_fifths: Some(1),
+            time_beats: None,
+            time_beat_type: None,
+            apply_key_time_to_all_parts: true,
+        };
+        let updated =
+            replace_measure_in_musicxml_with_attributes(xml, "P1", 2, &[ev], Some(&ov))
+                .expect("strip spurious key change on all parts");
+        assert!(!updated.contains("<fifths>4</fifths>"), "l'armure 4# parasite doit être supprimée sur toutes les voix: {updated}");
+        assert_eq!(updated.matches("<fifths>1</fifths>").count(), 2);
     }
 }

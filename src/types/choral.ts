@@ -226,6 +226,15 @@ export interface OmrReanalyzeOptions {
   heavy_ink: boolean;
   force_monophonic: boolean;
   include_staff_context: boolean;
+  reanalyze_attributes: boolean;
+}
+
+export interface MeasureAttributeOverride {
+  clef?: string | null;
+  key_fifths?: number | null;
+  time_beats?: number | null;
+  time_beat_type?: number | null;
+  apply_key_time_to_all_parts?: boolean;
 }
 
 export interface EditableMeasureEvent {
@@ -250,6 +259,10 @@ export interface OmrReanalyzeCandidate {
   confidence_pct: number;
   events: EditableMeasureEvent[];
   summary: string;
+  detected_clef?: string | null;
+  detected_key_fifths?: number | null;
+  detected_time_beats?: number | null;
+  detected_time_beat_type?: number | null;
 }
 
 export interface OmrReanalyzeMeasureResult {
@@ -260,6 +273,10 @@ export interface OmrReanalyzeMeasureResult {
   key_fifths: number;
   time_beats: number;
   time_beat_type: number;
+  detected_clef?: string | null;
+  detected_key_fifths?: number | null;
+  detected_time_beats?: number | null;
+  detected_time_beat_type?: number | null;
   crop_image_data_url?: string | null;
   current_events: EditableMeasureEvent[];
   candidates: OmrReanalyzeCandidate[];

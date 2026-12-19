@@ -1404,6 +1404,104 @@ fn slice_nth_measure_symbols(symbols: &[DecodedSymbol], target_m_idx: usize) -> 
         .unwrap_or_default()
 }
 
+fn extract_attributes_at_measure(
+    symbols: &[DecodedSymbol],
+    target_m_idx: usize,
+    fallback_clef: &str,
+    fallback_key: i8,
+    fallback_time: (u8, u8),
+) -> (String, i8, (u8, u8)) {
+    let mut cur_clef = fallback_clef.to_string();
+    let mut cur_key: Option<i8> = None;
+    let mut cur_time = fallback_time;
+    let mut cur_m = 0usize;
+    let mut saw_timed = false;
+    let mut saw_any_barline_or_note = false;
+    let mut pending_denom: Option<u8> = None;
+    let mut measure_ticks: u32 = 0;
+    let mut in_chord = false;
+
+    for sym in symbols {
+        let tok = sym.rhythm.as_str();
+        if tok == "chord" {
+            in_chord = true;
+            continue;
+        }
+        if tok.starts_with("clef_") {
+            cur_clef = tok.to_string();
+            continue;
+        }
+        if let Some(k_str) = tok.strip_prefix("keySignature_") {
+            if let Ok(k) = k_str.parse::<i8>() {
+                cur_key = Some(k.clamp(-7, 7));
+            }
+            continue;
+        }
+        if let Some(d_str) = tok.strip_prefix("timeSignature/") {
+            if let Ok(d) = d_str.parse::<u8>() {
+                if matches!(d, 1 | 2 | 4 | 8 | 16) {
+                    pending_denom = Some(d);
+                    cur_time = (if d == 8 { 6 } else { 4 }, d);
+                }
+            }
+            continue;
+        }
+        if tok.contains("barline") || tok.contains("repeat") {
+            if saw_timed {
+                if let Some(denom) = pending_denom.take() {
+                    let beat_t = 192 / (denom.max(1) as u32);
+                    if beat_t > 0 && measure_ticks > 0 && measure_ticks % beat_t == 0 {
+                        let b = (measure_ticks / beat_t) as u8;
+                        if (denom == 8 && matches!(b, 3 | 6 | 9 | 12))
+                            || (denom != 8 && matches!(b, 2 | 3 | 4 | 6))
+                        {
+                            cur_time = (b, denom);
+                        }
+                    }
+                }
+                if cur_m == target_m_idx {
+                    break;
+                }
+                cur_m += 1;
+                saw_timed = false;
+                measure_ticks = 0;
+            }
+            saw_any_barline_or_note = true;
+            continue;
+        }
+        if tok.starts_with("note_") || tok.starts_with("rest_") {
+            if !in_chord {
+                let exp_t = ((cur_time.0 as u32) * 192 / (cur_time.1.max(1) as u32)).max(48);
+                measure_ticks += symbol_duration_ticks(tok, exp_t);
+            }
+            in_chord = false;
+            saw_timed = true;
+            saw_any_barline_or_note = true;
+        }
+    }
+
+    if saw_timed {
+        if let Some(denom) = pending_denom.take() {
+            let beat_t = 192 / (denom.max(1) as u32);
+            if beat_t > 0 && measure_ticks > 0 && measure_ticks % beat_t == 0 {
+                let b = (measure_ticks / beat_t) as u8;
+                if (denom == 8 && matches!(b, 3 | 6 | 9 | 12))
+                    || (denom != 8 && matches!(b, 2 | 3 | 4 | 6))
+                {
+                    cur_time = (b, denom);
+                }
+            }
+        }
+    }
+
+    let resolved_key = if saw_any_barline_or_note {
+        cur_key.unwrap_or(0)
+    } else {
+        cur_key.unwrap_or(fallback_key)
+    };
+    (cur_clef, resolved_key, cur_time)
+}
+
 fn summarize_editable_events(events: &[EditableMeasureEvent]) -> String {
     if events.is_empty() {
         return "Mesure vide".to_string();
@@ -1458,8 +1556,6 @@ pub fn reanalyze_measure_in_project(
     let payload = load_project(project_path)?;
     let ctx = extract_editable_measure_from_musicxml(&payload.musicxml, part_id, measure_number)?;
     let time_sig = (ctx.time_beats, ctx.time_beat_type);
-    let expected_ticks =
-        ((ctx.time_beats as u32) * 192 / (ctx.time_beat_type.max(1) as u32)).max(48);
 
     let mut warnings = Vec::new();
     let Some(pdf_bytes) = read_project_source_pdf(project_path)? else {
@@ -1475,6 +1571,10 @@ pub fn reanalyze_measure_in_project(
             key_fifths: ctx.key_fifths,
             time_beats: ctx.time_beats,
             time_beat_type: ctx.time_beat_type,
+            detected_clef: None,
+            detected_key_fifths: None,
+            detected_time_beats: None,
+            detected_time_beat_type: None,
             crop_image_data_url: None,
             current_events: ctx.events,
             candidates: Vec::new(),
@@ -1594,6 +1694,12 @@ pub fn reanalyze_measure_in_project(
         ContrastVariant::FaintBoost
     };
 
+    let header_key_hint = if options.reanalyze_attributes {
+        6
+    } else {
+        ctx.key_fifths
+    };
+
     let (t_zoom_a, _, _) = prepare_zoomed_measure_strip_tensor(
         &page500.gray,
         page500.width,
@@ -1602,7 +1708,7 @@ pub fn reanalyze_measure_in_project(
         staff_idx,
         mx0,
         mx1,
-        ctx.key_fifths,
+        header_key_hint,
         options.mask_lyrics,
         primary_contrast,
     );
@@ -1621,7 +1727,7 @@ pub fn reanalyze_measure_in_project(
         staff_idx,
         mx0,
         mx1,
-        ctx.key_fifths,
+        header_key_hint,
         true, // masquage serré paroles/nuances
         if options.heavy_ink {
             ContrastVariant::HeavyClean
@@ -1637,7 +1743,7 @@ pub fn reanalyze_measure_in_project(
         staff_idx,
         mx0,
         mx1,
-        ctx.key_fifths,
+        header_key_hint,
         options.mask_lyrics,
         secondary_contrast,
     );
@@ -1729,11 +1835,14 @@ pub fn reanalyze_measure_in_project(
 
     let raw_outs = pass_outputs.into_inner().unwrap_or_default();
 
-    // 4. Normalise chaque passe avec la clef/armure/chiffrage connus, vote par consensus et déduplique.
+    // 4. Normalise chaque passe (en ré-inférant clef/armure/chiffrage si demandé), vote par consensus et déduplique.
     struct ScoredCandidate {
         label: String,
         strategy: String,
         events: Vec<EditableMeasureEvent>,
+        eff_clef: String,
+        eff_key_fifths: i8,
+        eff_time_sig: (u8, u8),
         score: u32,
         votes: usize,
         exact_rhythm: bool,
@@ -1745,20 +1854,41 @@ pub fn reanalyze_measure_in_project(
         let Some(mut dec) = maybe_dec else { continue };
         let job = &passes[idx];
 
+        let (eff_clef, eff_key_fifths, eff_time_sig) = if options.reanalyze_attributes {
+            let target_idx = if job.is_full_staff {
+                loc.measure_in_staff
+            } else {
+                usize::MAX
+            };
+            extract_attributes_at_measure(
+                &dec,
+                target_idx,
+                &ctx.clef_token,
+                ctx.key_fifths,
+                time_sig,
+            )
+        } else {
+            (ctx.clef_token.clone(), ctx.key_fifths, time_sig)
+        };
+        let eff_expected_ticks =
+            ((eff_time_sig.0 as u32) * 192 / (eff_time_sig.1.max(1) as u32)).max(48);
+
         let measure_syms = if job.is_full_staff {
-            // Injecte la clef & armure connues en tête puis applique la correction pixel 500 DPI.
-            let hdr = extract_leading_header(&dec);
-            if let Some(ci) = hdr.clef_idx {
-                dec[ci].rhythm = ctx.clef_token.clone();
-            } else {
-                dec.insert(0, make_header_symbol(ctx.clef_token.clone()));
-            }
-            let hdr2 = extract_leading_header(&dec);
-            let k_tok = format!("keySignature_{}", ctx.key_fifths);
-            if let Some(ki) = hdr2.key_idx {
-                dec[ki].rhythm = k_tok;
-            } else {
-                dec.insert(1.min(dec.len()), make_header_symbol(k_tok));
+            if !options.reanalyze_attributes {
+                // Injecte la clef & armure connues en tête puis applique la correction pixel 500 DPI.
+                let hdr = extract_leading_header(&dec);
+                if let Some(ci) = hdr.clef_idx {
+                    dec[ci].rhythm = ctx.clef_token.clone();
+                } else {
+                    dec.insert(0, make_header_symbol(ctx.clef_token.clone()));
+                }
+                let hdr2 = extract_leading_header(&dec);
+                let k_tok = format!("keySignature_{}", ctx.key_fifths);
+                if let Some(ki) = hdr2.key_idx {
+                    dec[ki].rhythm = k_tok;
+                } else {
+                    dec.insert(1.min(dec.len()), make_header_symbol(k_tok));
+                }
             }
             verify_and_correct_note_pitches_from_pixels(
                 &page500.gray,
@@ -1767,7 +1897,7 @@ pub fn reanalyze_measure_in_project(
                 staff,
                 &xf_full_b,
                 &mut dec,
-                expected_ticks,
+                eff_expected_ticks,
                 if pix_bars_500.len() + 1 == loc.total_measures_in_staff {
                     Some(pix_bars_500.as_slice())
                 } else {
@@ -1783,14 +1913,24 @@ pub fn reanalyze_measure_in_project(
 
         let (events, naturally_exact) = convert_decoded_symbols_to_editable_measure(
             &measure_syms,
-            &ctx.clef_token,
-            ctx.key_fifths,
-            time_sig,
+            &eff_clef,
+            eff_key_fifths,
+            eff_time_sig,
             options.force_monophonic,
         );
-        let pass_score = job.base_weight + if naturally_exact { 18 } else { 0 };
+        let attr_bonus = if options.reanalyze_attributes && job.is_full_staff {
+            10
+        } else {
+            0
+        };
+        let pass_score = job.base_weight + attr_bonus + if naturally_exact { 18 } else { 0 };
 
-        if let Some(existing) = grouped.iter_mut().find(|g| g.events == events) {
+        if let Some(existing) = grouped.iter_mut().find(|g| {
+            g.events == events
+                && g.eff_clef == eff_clef
+                && g.eff_key_fifths == eff_key_fifths
+                && g.eff_time_sig == eff_time_sig
+        }) {
             existing.votes += 1;
             existing.score += pass_score;
             existing.exact_rhythm |= naturally_exact;
@@ -1799,6 +1939,9 @@ pub fn reanalyze_measure_in_project(
                 label: job.label.to_string(),
                 strategy: job.strategy.to_string(),
                 events,
+                eff_clef,
+                eff_key_fifths,
+                eff_time_sig,
                 score: pass_score,
                 votes: 1,
                 exact_rhythm: naturally_exact,
@@ -1807,7 +1950,34 @@ pub fn reanalyze_measure_in_project(
     }
 
     grouped.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.votes.cmp(&a.votes)));
-    let max_possible_score: u32 = passes.iter().map(|p| p.base_weight + 18).sum::<u32>().max(1);
+    let max_possible_score: u32 = passes
+        .iter()
+        .map(|p| {
+            p.base_weight
+                + if options.reanalyze_attributes && p.is_full_staff {
+                    10
+                } else {
+                    0
+                }
+                + 18
+        })
+        .sum::<u32>()
+        .max(1);
+
+    let (top_clef, top_key, top_beats, top_beat_type) = if options.reanalyze_attributes {
+        if let Some(top) = grouped.first() {
+            (
+                Some(top.eff_clef.clone()),
+                Some(top.eff_key_fifths),
+                Some(top.eff_time_sig.0),
+                Some(top.eff_time_sig.1),
+            )
+        } else {
+            (None, None, None, None)
+        }
+    } else {
+        (None, None, None, None)
+    };
 
     let candidates: Vec<OmrReanalyzeCandidate> = grouped
         .into_iter()
@@ -1824,7 +1994,22 @@ pub fn reanalyze_measure_in_project(
             } else {
                 String::new()
             };
-            let summary = summarize_editable_events(&g.events);
+            let base_summary = summarize_editable_events(&g.events);
+            let summary = if options.reanalyze_attributes {
+                let key_str = if g.eff_key_fifths > 0 {
+                    format!("{}♯", g.eff_key_fifths)
+                } else if g.eff_key_fifths < 0 {
+                    format!("{}♭", g.eff_key_fifths.abs())
+                } else {
+                    "0 alt.".to_string()
+                };
+                format!(
+                    "[{key_str} · {}/{}] {base_summary}",
+                    g.eff_time_sig.0, g.eff_time_sig.1
+                )
+            } else {
+                base_summary
+            };
             OmrReanalyzeCandidate {
                 id: format!("cand-{}", i + 1),
                 label: format!("{}{suffix}", g.label),
@@ -1832,6 +2017,26 @@ pub fn reanalyze_measure_in_project(
                 confidence_pct: conf,
                 events: g.events,
                 summary,
+                detected_clef: if options.reanalyze_attributes {
+                    Some(g.eff_clef)
+                } else {
+                    None
+                },
+                detected_key_fifths: if options.reanalyze_attributes {
+                    Some(g.eff_key_fifths)
+                } else {
+                    None
+                },
+                detected_time_beats: if options.reanalyze_attributes {
+                    Some(g.eff_time_sig.0)
+                } else {
+                    None
+                },
+                detected_time_beat_type: if options.reanalyze_attributes {
+                    Some(g.eff_time_sig.1)
+                } else {
+                    None
+                },
             }
         })
         .collect();
@@ -1844,6 +2049,10 @@ pub fn reanalyze_measure_in_project(
         key_fifths: ctx.key_fifths,
         time_beats: ctx.time_beats,
         time_beat_type: ctx.time_beat_type,
+        detected_clef: top_clef,
+        detected_key_fifths: top_key,
+        detected_time_beats: top_beats,
+        detected_time_beat_type: top_beat_type,
         crop_image_data_url,
         current_events: ctx.events,
         candidates,
@@ -4496,27 +4705,63 @@ fn reconcile_score_clefs_and_keys(
         .collect();
 
     // 2. Consensus d'armure par système (toutes les voix d'un même système partagent la même armure).
-    //    Les armures non-nulles explicites reçoivent un poids 2 (vs poids 1 pour 0/absent) afin qu'un
-    //    en-tête rogné sur un scan ne masque pas une armure à 3 ou 4 dièses ; en Do majeur, 100 % des
-    //    voix votent 0 donc le consensus reste 0.
+    //    On suit aussi l'armure de FIN de système (`system_trailing_keys`) lorsqu'une modulation
+    //    survient en milieu de portée (ex. *Dreams* p. 3 : 4♯ → 1♯ puis système suivant 1♯ → 4♯)
+    //    ainsi que le taux d'accord inter-voix, afin de ne jamais écraser une vraie modulation d'un système.
     let mut system_keys: Vec<Option<i8>> = Vec::with_capacity(all_systems.len());
+    let mut system_key_agree: Vec<(usize, usize)> = Vec::with_capacity(all_systems.len());
+    let mut system_trailing_keys: Vec<Option<i8>> = Vec::with_capacity(all_systems.len());
+
+    let extract_trailing_key = |staff_syms: &[DecodedSymbol]| -> Option<i8> {
+        let mut last_k: Option<i8> = None;
+        for sym in staff_syms {
+            if let Some(k_str) = sym.rhythm.strip_prefix("keySignature_") {
+                if let Ok(k) = k_str.parse::<i8>() {
+                    last_k = Some(k.clamp(-7, 7));
+                }
+            }
+        }
+        last_k
+    };
+
     for sys in all_systems.iter() {
         let mut votes: std::collections::HashMap<i8, usize> = std::collections::HashMap::new();
+        let mut raw_counts: std::collections::HashMap<i8, usize> = std::collections::HashMap::new();
+        let mut trailing_votes: std::collections::HashMap<i8, usize> =
+            std::collections::HashMap::new();
+
         for staff_syms in sys.iter() {
             let hdr = extract_leading_header(staff_syms);
             let k = hdr.key_fifths.unwrap_or(0);
             let weight = if k != 0 { 2 } else { 1 };
             *votes.entry(k).or_insert(0) += weight;
+            *raw_counts.entry(k).or_insert(0) += 1;
+
+            let tk = extract_trailing_key(staff_syms).unwrap_or(k);
+            let t_weight = if tk != k { 2 } else { 1 };
+            *trailing_votes.entry(tk).or_insert(0) += t_weight;
         }
         let best_k = votes
             .into_iter()
             .max_by(|(ka, wa), (kb, wb)| wa.cmp(wb).then_with(|| ka.abs().cmp(&kb.abs())))
             .map(|(k, _)| k);
+        let agree_cnt = best_k
+            .and_then(|bk| raw_counts.get(&bk).copied())
+            .unwrap_or(0);
+        let best_trailing = trailing_votes
+            .into_iter()
+            .max_by(|(ka, wa), (kb, wb)| wa.cmp(wb).then_with(|| ka.abs().cmp(&kb.abs())))
+            .map(|(k, _)| k);
+
         system_keys.push(best_k);
+        system_key_agree.push((agree_cnt, sys.len()));
+        system_trailing_keys.push(best_trailing);
     }
 
-    // Lisse les accidents d'armure isolés sur 1 seul système (ex. `4 -> 0 -> 4`), tout en laissant
-    // passer une vraie modulation persistante (2+ systèmes consécutifs dans la nouvelle tonalité).
+    // Lisse les accidents d'armure isolés sur 1 seul système (ex. `4 -> 0 -> 4` sur un scan dégradé),
+    // tout en préservant :
+    // - toute modulation continue avec une modulation en milieu de système précédent (`4..1 -> 1..4`) ;
+    // - toute armure explicite non-nulle votée par une super-majorité des voix (>= 60 % et >= 2 voix).
     let mut global_key_votes: std::collections::HashMap<i8, usize> =
         std::collections::HashMap::new();
     for k in system_keys.iter().flatten() {
@@ -4530,9 +4775,23 @@ fn reconcile_score_clefs_and_keys(
 
     let n_sys = system_keys.len();
     for idx in 0..n_sys {
-        let prev_k = if idx > 0 { system_keys[idx - 1] } else { None };
+        let prev_k = if idx > 0 {
+            system_trailing_keys[idx - 1].or(system_keys[idx - 1])
+        } else {
+            None
+        };
         let next_k = if idx + 1 < n_sys { system_keys[idx + 1] } else { None };
-        if prev_k.is_some() && prev_k == next_k && system_keys[idx] != prev_k {
+        let (agree_cnt, sys_staves) = system_key_agree[idx];
+        let strong_explicit_key = system_keys[idx].map(|k| k != 0).unwrap_or(false)
+            && sys_staves >= 2
+            && agree_cnt >= 2
+            && agree_cnt * 100 >= sys_staves * 60;
+
+        if prev_k.is_some()
+            && prev_k == next_k
+            && system_keys[idx] != prev_k
+            && !strong_explicit_key
+        {
             system_keys[idx] = prev_k;
         } else if idx == 0 && n_sys >= 2 && system_keys[0] != next_k && next_k == global_dominant_key
         {
@@ -4626,18 +4885,31 @@ fn reconcile_score_clefs_and_keys(
             }
 
             // D. Si la clef écrite ou l'armure a changé, remappe les hauteurs/altérations d'armure
-            //    de la portée avant l'alignement pixel.
+            //    de la portée avant l'alignement pixel (en s'arrêtant en cas de modulation interne).
             if clef_diatonic_delta != 0 || key_changed {
                 let effective_key = target_key.unwrap_or(old_key);
                 let mut seen_header_clef = false;
+                let mut seen_header_key = false;
+                let mut remap_key = key_changed;
                 for sym in staff_syms.iter_mut() {
                     let tok = sym.rhythm.as_str();
                     if tok.starts_with("clef_") {
                         if seen_header_clef {
-                            // Un changement explicite de clef en milieu de portée arrête le décalage.
                             break;
                         }
                         seen_header_clef = true;
+                        continue;
+                    }
+                    if tok.starts_with("keySignature_") {
+                        if seen_header_key {
+                            // Une modulation explicite en milieu de portée prend le relais.
+                            remap_key = false;
+                            if clef_diatonic_delta == 0 {
+                                break;
+                            }
+                        } else {
+                            seen_header_key = true;
+                        }
                         continue;
                     }
                     if !tok.starts_with("note_") {
@@ -4657,7 +4929,7 @@ fn reconcile_score_clefs_and_keys(
                             old_step
                         };
 
-                        if was_old_key_sig {
+                        if remap_key && was_old_key_sig {
                             sym.lift = key_signature_lift_str(effective_key, new_step).to_string();
                         }
                     }
@@ -7644,5 +7916,75 @@ mod tests {
         assert_eq!(tokens, vec!["accidental_sharp", "note_half", "note_half"]);
         assert_eq!(m1[1].lift, "sharp");
         assert_eq!(m1[1].slur, "tie_start");
+    }
+
+    #[test]
+    fn reconcile_score_clefs_and_keys_preserves_one_system_modulation_like_dreams() {
+        let mk_staff = |clef: &str, k_lead: i8, k_mid: Option<i8>| {
+            let mut v = vec![
+                make_header_symbol(clef.to_string()),
+                make_header_symbol(format!("keySignature_{k_lead}")),
+                DecodedSymbol {
+                    rhythm: "note_1".to_string(),
+                    pitch: "E4".to_string(),
+                    lift: "_".to_string(),
+                    position: "upper".to_string(),
+                    articulation: ".".to_string(),
+                    slur: ".".to_string(),
+                    attention: None,
+                },
+                make_header_symbol("barline".to_string()),
+            ];
+            if let Some(km) = k_mid {
+                v.push(make_header_symbol(format!("keySignature_{km}")));
+                v.push(DecodedSymbol {
+                    rhythm: "note_1".to_string(),
+                    pitch: "G4".to_string(),
+                    lift: "_".to_string(),
+                    position: "upper".to_string(),
+                    articulation: ".".to_string(),
+                    slur: ".".to_string(),
+                    attention: None,
+                });
+                v.push(make_header_symbol("barline".to_string()));
+            }
+            v
+        };
+
+        // Reproduit *Dreams* p. 3 :
+        // sys0 : 4# -> module en milieu de système vers 1#
+        // sys1 : 1# (sur les 4 voix) -> module en fin de système vers 4#
+        // sys2 : 4#
+        let mut sys0 = vec![
+            mk_staff("clef_G2", 4, Some(1)),
+            mk_staff("clef_G2", 4, Some(1)),
+            mk_staff("clef_G2_8vb", 4, Some(1)),
+            mk_staff("clef_F4", 4, Some(1)),
+        ];
+        let mut sys1 = vec![
+            mk_staff("clef_G2", 1, Some(4)),
+            mk_staff("clef_G2", 1, Some(4)),
+            mk_staff("clef_G2_8vb", 1, Some(4)),
+            mk_staff("clef_F4", 1, Some(4)),
+        ];
+        let mut sys2 = vec![
+            mk_staff("clef_G2", 4, None),
+            mk_staff("clef_G2", 4, None),
+            mk_staff("clef_G2_8vb", 4, None),
+            mk_staff("clef_F4", 4, None),
+        ];
+
+        let mut all = vec![&mut sys0, &mut sys1, &mut sys2];
+        reconcile_score_clefs_and_keys(&mut all, 4);
+
+        // Le système 1 doit impérativement conserver son armure de départ 1♯ (pas écrasée par 4♯ !).
+        for slot in 0..4 {
+            assert_eq!(
+                extract_leading_header(&sys1[slot]).key_fifths,
+                Some(1),
+                "voix {slot} doit garder 1#"
+            );
+        }
+        assert_eq!(extract_leading_header(&sys2[0]).key_fifths, Some(4));
     }
 }

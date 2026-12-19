@@ -19,6 +19,7 @@ import {
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type {
   EditableMeasureEvent,
+  MeasureAttributeOverride,
   OmrReanalyzeCandidate,
   OmrReanalyzeMeasureResult,
   OmrReanalyzeOptions,
@@ -49,7 +50,46 @@ const DEFAULT_OPTIONS: OmrReanalyzeOptions = {
   heavy_ink: false,
   force_monophonic: true,
   include_staff_context: false,
+  reanalyze_attributes: false,
 };
+
+const KEY_SIGNATURE_CHOICES: { fifths: number; label: string }[] = [
+  { fifths: -7, label: "7 ♭ (Do♭ / la♭)" },
+  { fifths: -6, label: "6 ♭ (Sol♭ / mi♭)" },
+  { fifths: -5, label: "5 ♭ (Ré♭ / si♭)" },
+  { fifths: -4, label: "4 ♭ (La♭ / fa)" },
+  { fifths: -3, label: "3 ♭ (Mi♭ / do)" },
+  { fifths: -2, label: "2 ♭ (Si♭ / sol)" },
+  { fifths: -1, label: "1 ♭ (Fa / ré)" },
+  { fifths: 0, label: "0 altération (Do / la)" },
+  { fifths: 1, label: "1 ♯ (Sol / mi)" },
+  { fifths: 2, label: "2 ♯ (Ré / si)" },
+  { fifths: 3, label: "3 ♯ (La / fa♯)" },
+  { fifths: 4, label: "4 ♯ (Mi / do♯)" },
+  { fifths: 5, label: "5 ♯ (Si / sol♯)" },
+  { fifths: 6, label: "6 ♯ (Fa♯ / ré♯)" },
+  { fifths: 7, label: "7 ♯ (Do♯ / la♯)" },
+];
+
+const TIME_SIGNATURE_CHOICES: { beats: number; beatType: number; label: string }[] = [
+  { beats: 4, beatType: 4, label: "4/4" },
+  { beats: 3, beatType: 4, label: "3/4" },
+  { beats: 2, beatType: 4, label: "2/4" },
+  { beats: 6, beatType: 8, label: "6/8" },
+  { beats: 9, beatType: 8, label: "9/8" },
+  { beats: 12, beatType: 8, label: "12/8" },
+  { beats: 3, beatType: 8, label: "3/8" },
+  { beats: 2, beatType: 2, label: "2/2" },
+  { beats: 6, beatType: 4, label: "6/4" },
+];
+
+const CLEF_CHOICES: { token: string; label: string }[] = [
+  { token: "clef_G2", label: "Clef de Sol" },
+  { token: "clef_G2_8vb", label: "Clef de Sol 8vb (Ténor)" },
+  { token: "clef_F4", label: "Clef de Fa" },
+  { token: "clef_C3", label: "Clef d'Ut 3" },
+  { token: "clef_C4", label: "Clef d'Ut 4" },
+];
 
 const DIATONIC_STEPS = ["C", "D", "E", "F", "G", "A", "B"] as const;
 const STEP_SEMITONES: Record<string, number> = {
@@ -191,6 +231,11 @@ export function MeasureRepairModal({
   const [options, setOptions] = useState<OmrReanalyzeOptions>(DEFAULT_OPTIONS);
   const [result, setResult] = useState<OmrReanalyzeMeasureResult | null>(null);
   const [draftEvents, setDraftEvents] = useState<EditableMeasureEvent[]>([]);
+  const [draftKeyFifths, setDraftKeyFifths] = useState<number>(0);
+  const [draftTimeBeats, setDraftTimeBeats] = useState<number>(4);
+  const [draftTimeBeatType, setDraftTimeBeatType] = useState<number>(4);
+  const [draftClef, setDraftClef] = useState<string>("clef_G2");
+  const [applyAttrAllParts, setApplyAttrAllParts] = useState<boolean>(true);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
@@ -236,6 +281,28 @@ export function MeasureRepairModal({
         if (seq !== requestSeqRef.current) return;
         setResult(res);
         setDraftEvents(cloneEvents(res.current_events));
+        setDraftKeyFifths(
+          targetOptions.reanalyze_attributes &&
+            res.detected_key_fifths !== undefined &&
+            res.detected_key_fifths !== null
+            ? res.detected_key_fifths
+            : res.key_fifths,
+        );
+        setDraftTimeBeats(
+          targetOptions.reanalyze_attributes && res.detected_time_beats
+            ? res.detected_time_beats
+            : res.time_beats,
+        );
+        setDraftTimeBeatType(
+          targetOptions.reanalyze_attributes && res.detected_time_beat_type
+            ? res.detected_time_beat_type
+            : res.time_beat_type,
+        );
+        setDraftClef(
+          targetOptions.reanalyze_attributes && res.detected_clef
+            ? res.detected_clef
+            : res.clef,
+        );
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -265,10 +332,11 @@ export function MeasureRepairModal({
   );
 
   const expectedTicks = useMemo(() => {
-    const beats = result?.time_beats ?? 4;
-    const beatType = result?.time_beat_type ?? 4;
-    return Math.max(1, Math.round((beats * WHOLE_NOTE_TICKS) / Math.max(1, beatType)));
-  }, [result]);
+    return Math.max(
+      1,
+      Math.round((draftTimeBeats * WHOLE_NOTE_TICKS) / Math.max(1, draftTimeBeatType)),
+    );
+  }, [draftTimeBeats, draftTimeBeatType]);
 
   const currentTicks = useMemo(
     () =>
@@ -280,9 +348,8 @@ export function MeasureRepairModal({
   );
 
   const beatScale = useMemo(() => {
-    const beatType = result?.time_beat_type ?? 4;
-    return WHOLE_NOTE_TICKS / Math.max(1, beatType);
-  }, [result]);
+    return WHOLE_NOTE_TICKS / Math.max(1, draftTimeBeatType);
+  }, [draftTimeBeatType]);
 
   const currentBeatsDisplay = (currentTicks / beatScale).toFixed(2).replace(/\.00$/, "");
   const expectedBeatsDisplay = (expectedTicks / beatScale).toFixed(2).replace(/\.00$/, "");
@@ -358,7 +425,7 @@ export function MeasureRepairModal({
   };
 
   const stepPitch = (idx: number, delta: 1 | -1) => {
-    const keyFifths = result?.key_fifths ?? 0;
+    const keyFifths = draftKeyFifths;
     updateEvent(
       idx,
       (ev) => {
@@ -422,8 +489,8 @@ export function MeasureRepairModal({
   };
 
   const addEvent = (isRest: boolean, afterIdx?: number) => {
-    const keyFifths = result?.key_fifths ?? 0;
-    const clef = result?.clef ?? "clef_G2";
+    const keyFifths = draftKeyFifths;
+    const clef = draftClef;
     const basePitch =
       draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
     const remaining = Math.max(0, expectedTicks - currentTicks);
@@ -462,8 +529,8 @@ export function MeasureRepairModal({
   };
 
   const addTripletGroup = () => {
-    const keyFifths = result?.key_fifths ?? 0;
-    const clef = result?.clef ?? "clef_G2";
+    const keyFifths = draftKeyFifths;
+    const clef = draftClef;
     const basePitch =
       draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
     const group: EditableMeasureEvent[] = [0, 1, 2].map(() => ({
@@ -527,7 +594,27 @@ export function MeasureRepairModal({
     }
   };
 
-  const applyEventsToScore = async (eventsToApply: EditableMeasureEvent[]) => {
+  const buildDraftAttributeOverride = (): MeasureAttributeOverride | null => {
+    if (!result) return null;
+    const keyChanged = draftKeyFifths !== result.key_fifths;
+    const timeChanged =
+      draftTimeBeats !== result.time_beats ||
+      draftTimeBeatType !== result.time_beat_type;
+    const clefChanged = draftClef !== result.clef;
+    if (!keyChanged && !timeChanged && !clefChanged) return null;
+    return {
+      key_fifths: keyChanged ? draftKeyFifths : null,
+      time_beats: timeChanged ? draftTimeBeats : null,
+      time_beat_type: timeChanged ? draftTimeBeatType : null,
+      clef: clefChanged ? draftClef : null,
+      apply_key_time_to_all_parts: applyAttrAllParts,
+    };
+  };
+
+  const applyEventsToScore = async (
+    eventsToApply: EditableMeasureEvent[],
+    explicitAttrOverride?: MeasureAttributeOverride | null,
+  ) => {
     if (eventsToApply.length === 0) {
       setError("La mesure doit contenir au moins une note ou un silence.");
       return;
@@ -535,11 +622,16 @@ export function MeasureRepairModal({
     setIsApplying(true);
     setError(null);
     try {
+      const attrOverride =
+        explicitAttrOverride !== undefined
+          ? explicitAttrOverride
+          : buildDraftAttributeOverride();
       const updatedXml = await adapter.replaceMeasureInProject(
         projectPath ?? "",
         selectedPartId,
         measureNumber,
         eventsToApply,
+        attrOverride,
         musicxml,
       );
       onMeasureApplied(
@@ -555,8 +647,43 @@ export function MeasureRepairModal({
     }
   };
 
+  const handleLoadCandidateIntoEditor = (cand: OmrReanalyzeCandidate) => {
+    setDraftEvents(cloneEvents(cand.events));
+    if (cand.detected_key_fifths !== undefined && cand.detected_key_fifths !== null) {
+      setDraftKeyFifths(cand.detected_key_fifths);
+    }
+    if (cand.detected_time_beats && cand.detected_time_beat_type) {
+      setDraftTimeBeats(cand.detected_time_beats);
+      setDraftTimeBeatType(cand.detected_time_beat_type);
+    }
+    if (cand.detected_clef) {
+      setDraftClef(cand.detected_clef);
+    }
+  };
+
   const handleApplyCandidate = (cand: OmrReanalyzeCandidate) => {
-    void applyEventsToScore(cand.events);
+    let candAttr: MeasureAttributeOverride | null = null;
+    if (result) {
+      const keyDiff =
+        cand.detected_key_fifths !== undefined &&
+        cand.detected_key_fifths !== null &&
+        cand.detected_key_fifths !== result.key_fifths;
+      const timeDiff =
+        Boolean(cand.detected_time_beats && cand.detected_time_beat_type) &&
+        (cand.detected_time_beats !== result.time_beats ||
+          cand.detected_time_beat_type !== result.time_beat_type);
+      const clefDiff = Boolean(cand.detected_clef && cand.detected_clef !== result.clef);
+      if (keyDiff || timeDiff || clefDiff) {
+        candAttr = {
+          key_fifths: keyDiff ? cand.detected_key_fifths : null,
+          time_beats: timeDiff ? cand.detected_time_beats : null,
+          time_beat_type: timeDiff ? cand.detected_time_beat_type : null,
+          clef: clefDiff ? cand.detected_clef : null,
+          apply_key_time_to_all_parts: applyAttrAllParts,
+        };
+      }
+    }
+    void applyEventsToScore(cand.events, candAttr);
   };
 
   const toggleOption = (key: keyof OmrReanalyzeOptions) => {
@@ -743,6 +870,14 @@ export function MeasureRepairModal({
                 >
                   Contexte portée
                 </button>
+                <button
+                  type="button"
+                  className={`chip-toggle ${options.reanalyze_attributes ? "active" : ""}`}
+                  onClick={() => toggleOption("reanalyze_attributes")}
+                  title="Réanalyse aussi l'armure (dièses/bémols), le chiffrage et la clef sur cette mesure au lieu de garder ceux déjà enregistrés"
+                >
+                  Armure & signature
+                </button>
 
                 <button
                   type="button"
@@ -797,7 +932,7 @@ export function MeasureRepairModal({
                         <button
                           type="button"
                           className="secondary-btn"
-                          onClick={() => setDraftEvents(cloneEvents(cand.events))}
+                          onClick={() => handleLoadCandidateIntoEditor(cand)}
                           title="Charger cette proposition dans l'éditeur manuel pour l'ajuster"
                         >
                           Éditer
@@ -884,15 +1019,84 @@ export function MeasureRepairModal({
                   <button
                     type="button"
                     className="icon-btn"
-                    onClick={() =>
-                      setDraftEvents(cloneEvents(result.current_events))
-                    }
+                    onClick={() => {
+                      setDraftEvents(cloneEvents(result.current_events));
+                      setDraftKeyFifths(result.key_fifths);
+                      setDraftTimeBeats(result.time_beats);
+                      setDraftTimeBeatType(result.time_beat_type);
+                      setDraftClef(result.clef);
+                    }}
                     title="Rétablir la mesure actuelle"
                   >
                     <RotateCcw size={14} />
                   </button>
                 )}
               </div>
+            </div>
+
+            <div className="repair-attr-bar">
+              <label className="repair-attr-field">
+                <span>Armure</span>
+                <select
+                  className="repair-dur-select"
+                  value={draftKeyFifths}
+                  onChange={(e) => setDraftKeyFifths(Number(e.target.value))}
+                >
+                  {KEY_SIGNATURE_CHOICES.map((k) => (
+                    <option key={k.fifths} value={k.fifths}>
+                      {k.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="repair-attr-field">
+                <span>Signature</span>
+                <select
+                  className="repair-dur-select"
+                  value={`${draftTimeBeats}/${draftTimeBeatType}`}
+                  onChange={(e) => {
+                    const [b, bt] = e.target.value.split("/").map(Number);
+                    if (b && bt) {
+                      setDraftTimeBeats(b);
+                      setDraftTimeBeatType(bt);
+                    }
+                  }}
+                >
+                  {TIME_SIGNATURE_CHOICES.map((ts) => (
+                    <option key={ts.label} value={ts.label}>
+                      {ts.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="repair-attr-field">
+                <span>Clef</span>
+                <select
+                  className="repair-dur-select"
+                  value={draftClef}
+                  onChange={(e) => setDraftClef(e.target.value)}
+                >
+                  {CLEF_CHOICES.map((c) => (
+                    <option key={c.token} value={c.token}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label
+                className="repair-attr-checkbox"
+                title="Applique ou supprime le changement d'armure / signature sur l'ensemble des pupitres à cette mesure"
+              >
+                <input
+                  type="checkbox"
+                  checked={applyAttrAllParts}
+                  onChange={(e) => setApplyAttrAllParts(e.target.checked)}
+                />
+                <span>Toutes les voix</span>
+              </label>
             </div>
 
             {draftEvents.length === 0 ? (

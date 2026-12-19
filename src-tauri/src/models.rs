@@ -335,6 +335,22 @@ pub struct OmrReanalyzeOptions {
     pub force_monophonic: bool,
     #[serde(default)]
     pub include_staff_context: bool,
+    #[serde(default)]
+    pub reanalyze_attributes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MeasureAttributeOverride {
+    #[serde(default)]
+    pub clef: Option<String>,
+    #[serde(default)]
+    pub key_fifths: Option<i8>,
+    #[serde(default)]
+    pub time_beats: Option<u8>,
+    #[serde(default)]
+    pub time_beat_type: Option<u8>,
+    #[serde(default)]
+    pub apply_key_time_to_all_parts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -363,6 +379,14 @@ pub struct OmrReanalyzeCandidate {
     pub confidence_pct: u8,
     pub events: Vec<EditableMeasureEvent>,
     pub summary: String,
+    #[serde(default)]
+    pub detected_clef: Option<String>,
+    #[serde(default)]
+    pub detected_key_fifths: Option<i8>,
+    #[serde(default)]
+    pub detected_time_beats: Option<u8>,
+    #[serde(default)]
+    pub detected_time_beat_type: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +398,14 @@ pub struct OmrReanalyzeMeasureResult {
     pub key_fifths: i8,
     pub time_beats: u8,
     pub time_beat_type: u8,
+    #[serde(default)]
+    pub detected_clef: Option<String>,
+    #[serde(default)]
+    pub detected_key_fifths: Option<i8>,
+    #[serde(default)]
+    pub detected_time_beats: Option<u8>,
+    #[serde(default)]
+    pub detected_time_beat_type: Option<u8>,
     pub crop_image_data_url: Option<String>,
     pub current_events: Vec<EditableMeasureEvent>,
     pub candidates: Vec<OmrReanalyzeCandidate>,

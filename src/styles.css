@@ -1819,3 +1819,37 @@ select {
   font-size: 0.76rem;
   color: var(--text-muted);
 }
+
+.repair-attr-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+}
+
+.repair-attr-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.repair-attr-field select {
+  flex: initial;
+  min-width: 110px;
+}
+
+.repair-attr-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 0.76rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}

@@ -4,6 +4,7 @@ import type {
   DriveFileItem,
   DriveRole,
   EditableMeasureEvent,
+  MeasureAttributeOverride,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
@@ -55,6 +56,7 @@ export interface PlatformAdapter {
     partId: string,
     measureNumber: number,
     events: EditableMeasureEvent[],
+    attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
   ): Promise<string>;
   onOmrProgress(

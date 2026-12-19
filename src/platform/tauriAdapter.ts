@@ -6,6 +6,7 @@ import type {
   DriveFileItem,
   DriveRole,
   EditableMeasureEvent,
+  MeasureAttributeOverride,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
@@ -95,6 +96,7 @@ export class TauriAdapter implements PlatformAdapter {
     partId: string,
     measureNumber: number,
     events: EditableMeasureEvent[],
+    attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
   ): Promise<string> {
     return invoke<string>("replace_measure_in_project", {
@@ -102,6 +104,7 @@ export class TauriAdapter implements PlatformAdapter {
       partId,
       measureNumber,
       events,
+      attributes: attributes ?? null,
       musicxmlFallback: musicxmlFallback ?? null,
     });
   }
