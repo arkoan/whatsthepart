@@ -2136,15 +2136,30 @@ fn estimate_staff_horizontal_bounds(
         has_staff_lines[x] = lines_hit >= 4;
     }
 
-    // Exige une fenêtre glissante continue (au moins 16 px consécutifs sur 20) pour ignorer
-    // les lettres isolées et les accolades verticales à gauche de la portée.
+    // Exige une fenêtre glissante continue (au moins 75 % sur 20 px) puis retient le plus long
+    // segment contigu (en pontant les micro-coupures <= 40 px mais sans jamais franchir une marge
+    // blanche vers du texte de copyright vertical ou un bord de scan).
     let win = 20usize.min(width);
-    let mut x_min: Option<usize> = None;
-    let mut x_max: usize = width.saturating_sub(1);
-
+    let mut valid_windows: Vec<(usize, usize)> = Vec::new();
     let mut count = has_staff_lines[..win].iter().filter(|&&b| b).count();
+    let mut cur_run: Option<(usize, usize)> = None;
+
+    let mut push_win = |x: usize| {
+        let end = x + win;
+        if let Some((_, ref mut run_end)) = cur_run {
+            if x <= *run_end + 40 {
+                *run_end = (*run_end).max(end);
+            } else {
+                valid_windows.push(cur_run.take().unwrap());
+                cur_run = Some((x, end));
+            }
+        } else {
+            cur_run = Some((x, end));
+        }
+    };
+
     if count >= (win * 3) / 4 {
-        x_min = Some(0);
+        push_win(0);
     }
     for x in 1..=width.saturating_sub(win) {
         if has_staff_lines[x - 1] {
@@ -2154,15 +2169,20 @@ fn estimate_staff_horizontal_bounds(
             count += 1;
         }
         if count >= (win * 3) / 4 {
-            if x_min.is_none() {
-                x_min = Some(x);
-            }
-            x_max = x + win;
+            push_win(x);
         }
     }
+    if let Some(run) = cur_run {
+        valid_windows.push(run);
+    }
 
-    let start = x_min.unwrap_or(0) as u32;
-    let end = x_max.max(start as usize + 1).min(width) as u32;
+    let (start_usize, end_usize) = valid_windows
+        .into_iter()
+        .max_by_key(|&(s, e)| e.saturating_sub(s))
+        .unwrap_or((0, width.saturating_sub(1)));
+
+    let start = start_usize as u32;
+    let end = end_usize.max(start_usize + 1).min(width) as u32;
     (start, end)
 }
 
@@ -3891,10 +3911,14 @@ fn reconcile_staff_measure_count(
             measure_spans.push((start, symbols.len(), ticks));
         }
 
-        // Priorité A : cherche une mesure dont les coordonnées `attention_x` franchissent une barre consensuelle `bar_x`.
+        // Priorité A : cherche une mesure trop longue (`m_ticks > target_ticks`, signe d'une barre
+        // oubliée) dont les coordonnées `attention_x` franchissent une barre consensuelle `bar_x`.
         let mut best_split: Option<(usize, i32)> = None; // (insert_idx, score)
         if !consensus_bars.is_empty() {
             for &(s, e, m_ticks) in &measure_spans {
+                if m_ticks <= target_ticks {
+                    continue;
+                }
                 // Collecte les symboles chronologiques (hors accords secondaires) avec leur abscisse page `px`.
                 let mut timed_with_x: Vec<(usize, f32, u32)> = Vec::new();
                 let mut cum_t = 0u32;
@@ -4224,7 +4248,14 @@ fn align_measure_noteheads_from_pixels(
                 + if sm.has_time_sig { 3.3 } else { 0.0 };
             x0 = staff.x_min + (header_u * unit).round() as u32;
         }
-        let x1 = boundaries[m_idx + 1].saturating_sub((0.5 * unit) as u32);
+        // Sur la dernière mesure d'une portée, laisse une marge de 1.6u à droite pour ne jamais
+        // confondre une double-barre finale (`||` ou `|]`) avec une tête de note noire.
+        let right_margin = if m_idx + 1 == boundaries.len() - 1 {
+            (1.6 * unit) as u32
+        } else {
+            (0.5 * unit) as u32
+        };
+        let x1 = boundaries[m_idx + 1].saturating_sub(right_margin);
         if x1 <= x0 + (unit as u32) {
             continue;
         }
@@ -4673,7 +4704,38 @@ fn detect_internal_barlines_on_staff(
                 }
             }
 
-            if bar_w <= 8 && !touches_notehead {
+            // Vérifie que les lignes de portée continuent réellement à droite de `bar_center`
+            // (exclut toute barre finale ou double-barre en fin de système).
+            let mut staff_continues_right = true;
+            if bar_w <= 8 && !touches_notehead && staff.line_ys.len() == 5 {
+                let r_lo = (bar_center + (1.0 * unit).round().max(8.0) as u32).min(w.saturating_sub(1));
+                let r_hi = (bar_center + (3.2 * unit).round().max(24.0) as u32).min(w.saturating_sub(1));
+                if r_hi <= r_lo + 4 {
+                    staff_continues_right = false;
+                } else {
+                    let mut ok_cols = 0u32;
+                    let total_cols = r_hi - r_lo + 1;
+                    for rx in r_lo..=r_hi {
+                        let rxi = rx as usize;
+                        let mut hit_lines = 0usize;
+                        for &ly in &staff.line_ys {
+                            let y_lo = (ly as usize).saturating_sub(2);
+                            let y_hi = ((ly as usize) + 2).min(h as usize - 1);
+                            if (y_lo..=y_hi).any(|yy| gray[yy * pw + rxi] < 175) {
+                                hit_lines += 1;
+                            }
+                        }
+                        if hit_lines >= 3 {
+                            ok_cols += 1;
+                        }
+                    }
+                    if ok_cols * 100 < total_cols * 55 {
+                        staff_continues_right = false;
+                    }
+                }
+            }
+
+            if bar_w <= 8 && !touches_notehead && staff_continues_right {
                 bars.push(bar_center);
                 x = bar_center + (2.5 * unit).round() as u32;
                 continue;
@@ -4685,15 +4747,15 @@ fn detect_internal_barlines_on_staff(
     bars
 }
 
-/// Vérifie qu'une hampe verticale droite (>= 1.55u) est rattachée au bord droit (montante)
+/// Vérifie qu'une hampe verticale droite (>= 1.85u) est rattachée au bord droit (montante)
 /// ou au bord gauche (descendante) d'une tête de note centrée en `(cx, cy)`.
 fn has_attached_stem_at(gray: &[u8], w: u32, h: u32, cx: i32, cy: i32, unit: f32) -> bool {
     let pw = w as usize;
     let stem_off_min = (0.34 * unit).round().max(2.0) as i32;
     let stem_off_max = (0.82 * unit).round().max(4.0) as i32;
     let stem_y_start = (0.20 * unit).round().max(2.0) as i32;
-    let stem_y_end = (1.75 * unit).round().max(8.0) as i32;
-    let min_total = ((stem_y_end - stem_y_start) as u32 * 3 / 4).max(6);
+    let stem_y_end = (2.05 * unit).round().max(10.0) as i32;
+    let min_total = ((stem_y_end - stem_y_start) as u32 * 3 / 4).max(8);
 
     for &(side, dir) in &[(1i32, -1i32), (-1i32, 1i32)] {
         for off in stem_off_min..=stem_off_max {
@@ -6514,5 +6576,64 @@ mod tests {
             (y_left - y_mid).abs() <= 1.5 && (y_right - y_mid).abs() <= 1.5,
             "Expected flat dewarped staff line, got left={y_left:.2}, mid={y_mid:.2}, right={y_right:.2}"
         );
+    }
+
+    #[test]
+    fn estimate_staff_bounds_and_internal_barlines_ignore_copyright_and_end_doublebarline() {
+        // Reproduit la page 2 de *Human* (350 DPI) :
+        // - portée de x = 100 à x = 800 avec 1 barre interne à x = 450 et une double-barre finale à x = 790..800,
+        // - texte de copyright vertical dense dans la marge droite à x = 880..930.
+        let w = 960usize;
+        let h = 240usize;
+        let mut gray = vec![255u8; w * h];
+        let line_ys = [80u32, 98, 116, 134, 152]; // unit = 18 px
+
+        for &ly in &line_ys {
+            for dy in 0..2 {
+                for x in 100..=800 {
+                    gray[(ly as usize + dy) * w + x] = 20;
+                }
+            }
+        }
+        // Barre interne à x = 450
+        for y in 80..=153 {
+            for dx in 0..2 {
+                gray[y * w + 450 + dx] = 15;
+            }
+        }
+        // Double-barre finale à x = 788 et x = 798
+        for y in 80..=153 {
+            for bx in [788usize, 798] {
+                for dx in 0..3 {
+                    gray[y * w + bx + dx] = 15;
+                }
+            }
+        }
+        // Texte de copyright vertical dans la marge droite (x = 880..920)
+        for y in 40..200 {
+            for x in 880..920 {
+                if (x + y) % 2 == 0 {
+                    gray[y * w + x] = 25;
+                }
+            }
+        }
+
+        let thr = compute_otsu_threshold(&gray);
+        let (x_min, x_max) = estimate_staff_horizontal_bounds(&gray, w, h, &line_ys, thr);
+        assert!(x_min <= 105 && x_min >= 95, "x_min={x_min}");
+        assert!(x_max <= 810, "x_max={x_max} should not bleed into right-margin copyright");
+
+        // Même si x_max débordait artificiellement à 930, `detect_internal_barlines_on_staff`
+        // ne doit détecter que la vraie barre interne (450) et jamais la double-barre finale (788/798).
+        let staff = DetectedStaff {
+            x_min,
+            x_max: 930,
+            y_top: line_ys[0],
+            y_bottom: line_ys[4],
+            line_ys: line_ys.to_vec(),
+        };
+        let bars = detect_internal_barlines_on_staff(&gray, w as u32, h as u32, &staff);
+        assert_eq!(bars.len(), 1, "Expected only 1 internal barline, got {bars:?}");
+        assert!((bars[0] as i32 - 450).abs() <= 2);
     }
 }
