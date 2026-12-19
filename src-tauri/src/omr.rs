@@ -349,10 +349,20 @@ impl OmrBackend for LocalOnnxOmrBackend {
         let voice_count = parts.len().max(1);
         let mut part_symbols: Vec<Vec<DecodedSymbol>> = vec![Vec::new(); voice_count];
         let mut expected_measure_ticks: u32 = 192; // 4/4 par défaut, mis à jour dès la 1re portée analysée
-        let mut job_iter = job_results.into_iter();
 
+        // Regroupe les résultats ONNX par (page_idx, system_idx) afin d'appliquer un consensus
+        // global et par système sur les clefs et les armures AVANT l'alignement pixel des hauteurs.
+        struct SystemInference {
+            page_idx: usize,
+            staff_indices: Vec<usize>,
+            decoded: Vec<Vec<DecodedSymbol>>,
+            xforms: Vec<StaffCanvasTransform>,
+            pix_bars: Vec<Vec<u32>>,
+        }
+
+        let mut all_systems: Vec<SystemInference> = Vec::new();
+        let mut job_iter = job_results.into_iter();
         for (page_idx, page_systems) in page_systems_list.iter().enumerate() {
-            let page = &pages[page_idx];
             for system in page_systems {
                 let mut sys_decoded: Vec<Vec<DecodedSymbol>> = Vec::with_capacity(system.len());
                 let mut sys_xforms: Vec<StaffCanvasTransform> = Vec::with_capacity(system.len());
@@ -368,62 +378,81 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         sys_pix_bars.push(pix_bars);
                     }
                 }
+                all_systems.push(SystemInference {
+                    page_idx,
+                    staff_indices: system.clone(),
+                    decoded: sys_decoded,
+                    xforms: sys_xforms,
+                    pix_bars: sys_pix_bars,
+                });
+            }
+        }
 
-                // Verrouille le nombre de mesures consensuel du système entre toutes les voix SATB
-                // pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
-                // tout le reste du morceau.
-                let (consensus_m, consensus_bars) =
-                    compute_system_consensus_barlines(&sys_decoded, &sys_pix_bars);
+        // Consensus inter-voix (armure par système, autorisant les modulations) et
+        // inter-systèmes (clef par pupitre) avant la correction pixel des hauteurs.
+        {
+            let mut decoded_refs: Vec<&mut Vec<Vec<DecodedSymbol>>> =
+                all_systems.iter_mut().map(|s| &mut s.decoded).collect();
+            reconcile_score_clefs_and_keys(&mut decoded_refs, voice_count);
+        }
 
-                for (slot_in_system, &staff_idx) in system.iter().enumerate() {
-                    let staff = &page.staves[staff_idx];
-                    let decoded = &mut sys_decoded[slot_in_system];
-                    let xform = &sys_xforms[slot_in_system];
+        for mut sys in all_systems {
+            let page = &pages[sys.page_idx];
 
-                    reconcile_staff_measure_count(
-                        decoded,
-                        xform,
-                        staff,
-                        &consensus_bars,
-                        consensus_m,
-                        expected_measure_ticks,
-                    );
+            // Verrouille le nombre de mesures consensuel du système entre toutes les voix
+            // pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
+            // tout le reste du morceau.
+            let (consensus_m, consensus_bars) =
+                compute_system_consensus_barlines(&sys.decoded, &sys.pix_bars);
 
-                    verify_and_correct_note_pitches_from_pixels(
-                        &page.gray,
-                        page.width,
-                        page.height,
-                        staff,
-                        xform,
-                        decoded,
-                        expected_measure_ticks,
-                        if consensus_bars.len() + 1 == consensus_m {
-                            Some(consensus_bars.as_slice())
-                        } else {
-                            None
-                        },
-                    );
+            for (slot_in_system, &staff_idx) in sys.staff_indices.iter().enumerate() {
+                let staff = &page.staves[staff_idx];
+                let decoded = &mut sys.decoded[slot_in_system];
+                let xform = &sys.xforms[slot_in_system];
 
-                    let voice_idx = slot_in_system.min(voice_count - 1);
-                    if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
-                        let ends_with_barline = part_symbols[voice_idx]
-                            .last()
-                            .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
-                            .unwrap_or(false);
-                        if !ends_with_barline {
-                            part_symbols[voice_idx].push(DecodedSymbol {
-                                rhythm: "barline".to_string(),
-                                pitch: ".".to_string(),
-                                lift: ".".to_string(),
-                                position: ".".to_string(),
-                                articulation: ".".to_string(),
-                                slur: ".".to_string(),
-                                attention: None,
-                            });
-                        }
+                reconcile_staff_measure_count(
+                    decoded,
+                    xform,
+                    staff,
+                    &consensus_bars,
+                    consensus_m,
+                    expected_measure_ticks,
+                );
+
+                verify_and_correct_note_pitches_from_pixels(
+                    &page.gray,
+                    page.width,
+                    page.height,
+                    staff,
+                    xform,
+                    decoded,
+                    expected_measure_ticks,
+                    if consensus_bars.len() + 1 == consensus_m {
+                        Some(consensus_bars.as_slice())
+                    } else {
+                        None
+                    },
+                );
+
+                let voice_idx = slot_in_system.min(voice_count - 1);
+                if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
+                    let ends_with_barline = part_symbols[voice_idx]
+                        .last()
+                        .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
+                        .unwrap_or(false);
+                    if !ends_with_barline {
+                        part_symbols[voice_idx].push(DecodedSymbol {
+                            rhythm: "barline".to_string(),
+                            pitch: ".".to_string(),
+                            lift: ".".to_string(),
+                            position: ".".to_string(),
+                            articulation: ".".to_string(),
+                            slur: ".".to_string(),
+                            attention: None,
+                        });
                     }
-                    part_symbols[voice_idx].append(decoded);
                 }
+                part_symbols[voice_idx].append(decoded);
             }
         }
 
@@ -1003,10 +1032,14 @@ fn rasterize_single_pdf_page<'a>(
         gray.push(luma);
     }
 
-    let threshold = compute_otsu_threshold(&gray);
-    let staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
+    let mut threshold = compute_otsu_threshold(&gray);
+    if deskew_gray_page_if_needed(&mut gray, width as usize, height as usize, threshold) {
+        threshold = compute_otsu_threshold(&gray);
+    }
+    let mut staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
     let systems =
         group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
+    align_system_staff_horizontal_bounds(&mut staves, &systems, width);
     let systems_detected = systems.len();
     let preview_data_url =
         render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
@@ -1263,6 +1296,145 @@ fn compute_otsu_threshold(gray: &[u8]) -> u8 {
     }
 
     best_threshold.clamp(90, 225)
+}
+
+/// Estime et corrige automatiquement l'inclinaison d'une page scannée (`±0.12°` à `±4.0°`)
+/// en maximisant la netteté de la projection horizontale des traits horizontaux fins (lignes de portée).
+///
+/// - Coût nul (aucune rotation) sur les PDF vectoriels droits (`|angle| < 0.12°`).
+/// - Redresse les scans de livres inclinés (ex. pages paires de *Human* inclinées de 0.6°–1.5°)
+///   afin que les 5 lignes de chaque portée restent parfaitement horizontales sur toute la largeur.
+fn deskew_gray_page_if_needed(
+    gray: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    threshold: u8,
+) -> bool {
+    if width < 200 || height < 200 || gray.len() != width * height {
+        return false;
+    }
+
+    // Collecte les pixels appartenant à des traits horizontaux fins (lignes de portée) dans la zone centrale.
+    let x_lo = width / 12;
+    let x_hi = width.saturating_sub(width / 12);
+    let y_lo = height / 25;
+    let y_hi = height.saturating_sub(height / 25);
+    let cx = (width as f32) * 0.5;
+    let cy = (height as f32) * 0.5;
+
+    let collect_points = |step_x: usize, step_y: usize| -> Vec<(f32, f32)> {
+        let mut pts = Vec::with_capacity(40_000);
+        let clear_dy = (height / 500).clamp(3, 7);
+        let mut y = y_lo.max(clear_dy);
+        while y + clear_dy < y_hi {
+            let row = y * width;
+            let row_up = (y - clear_dy) * width;
+            let row_dn = (y + clear_dy) * width;
+            let mut x = x_lo;
+            while x < x_hi {
+                if gray[row + x] < threshold
+                    && (gray[row_up + x] >= threshold || gray[row_dn + x] >= threshold)
+                {
+                    pts.push((x as f32 - cx, y as f32 - cy));
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        pts
+    };
+
+    let coarse_pts = collect_points(4, 2);
+    if coarse_pts.len() < 400 || coarse_pts.len() > (width * height) / 16 {
+        return false;
+    }
+
+    let proj_variance = |pts: &[(f32, f32)], angle_deg: f32| -> f64 {
+        let slope = angle_deg.to_radians().tan();
+        let pad = (width as f32 * 0.08).ceil() as i32;
+        let bins = (height as i32 + 2 * pad) as usize;
+        let mut hist = vec![0u32; bins];
+        let offset = cy + pad as f32;
+        for &(dx, dy) in pts {
+            let yp = (dy - dx * slope + offset).round() as isize;
+            if yp >= 0 && (yp as usize) < bins {
+                hist[yp as usize] += 1;
+            }
+        }
+        hist.iter().map(|&c| (c as f64) * (c as f64)).sum()
+    };
+
+    // Passe 1 : balayage grossier de -4.0° à +4.0° par pas de 0.25°.
+    let zero_coarse = proj_variance(&coarse_pts, 0.0);
+    let mut best_angle = 0.0_f32;
+    let mut best_coarse = zero_coarse;
+    for step in -16i32..=16 {
+        let ang = (step as f32) * 0.25;
+        let v = proj_variance(&coarse_pts, ang);
+        if v > best_coarse {
+            best_coarse = v;
+            best_angle = ang;
+        }
+    }
+
+    // Si l'optimum grossier est proche de 0° sans gain significatif, vérifie seulement autour de 0°.
+    let fine_pts = collect_points(2, 1);
+    let zero_fine = proj_variance(&fine_pts, 0.0);
+    let mut best_fine_angle = best_angle;
+    let mut best_fine = proj_variance(&fine_pts, best_angle);
+    for step in -8i32..=8 {
+        let ang = best_angle + (step as f32) * 0.04;
+        let v = proj_variance(&fine_pts, ang);
+        if v > best_fine {
+            best_fine = v;
+            best_fine_angle = ang;
+        }
+    }
+
+    // Ne pivote que si l'inclinaison est réelle (>= 0.12°) et améliore nettement la netteté (>= +15 %).
+    if best_fine_angle.abs() < 0.12 || best_fine < zero_fine * 1.15 {
+        return false;
+    }
+
+    // Rotation bilinéaire autour du centre (pour un angle θ tel que y_ligne = y0 + x*tan(θ),
+    // on échantillonne `(src_x, src_y) = R(+θ) * (dx, dy)` afin de ramener la ligne à l'horizontale).
+    let rad = best_fine_angle.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let mut rotated = vec![255u8; width * height];
+    let w_max = (width - 1) as f32;
+    let h_max = (height - 1) as f32;
+
+    for y in 0..height {
+        let dy = y as f32 - cy;
+        let base_sx = cx - dy * sin_a;
+        let base_sy = cy + dy * cos_a;
+        let dst_row = y * width;
+        for x in 0..width {
+            let dx = x as f32 - cx;
+            let sx = base_sx + dx * cos_a;
+            let sy = base_sy + dx * sin_a;
+            if sx < 0.0 || sy < 0.0 || sx >= w_max || sy >= h_max {
+                continue;
+            }
+            let x0 = sx as usize;
+            let y0 = sy as usize;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let r0 = y0 * width;
+            let r1 = r0 + width;
+            let v00 = gray[r0 + x0] as f32;
+            let v10 = gray[r0 + x0 + 1] as f32;
+            let v01 = gray[r1 + x0] as f32;
+            let v11 = gray[r1 + x0 + 1] as f32;
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            rotated[dst_row + x] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    *gray = rotated;
+    true
 }
 
 /// Détection par projection horizontale des groupes de 5 lignes parallèles (portées musicales)
@@ -1539,6 +1711,47 @@ fn group_staves_into_systems(
                 systems.push(vec![idx + 1]);
             }
         }
+        // Répare une éventuelle coupure isolée de la barre gauche sur scan (ex. `[0], [1,2,3,4]`
+        // alors que l'écart vertical `0->1` est identique aux écarts internes `1->2->3->4`).
+        let mut intra_gaps: Vec<u32> = Vec::new();
+        for sys in &systems {
+            for pair in sys.windows(2) {
+                intra_gaps.push(staves[pair[1]].y_top.saturating_sub(staves[pair[0]].y_bottom));
+            }
+        }
+        if !intra_gaps.is_empty() && systems.len() >= 2 {
+            intra_gaps.sort_unstable();
+            let median_intra = intra_gaps[intra_gaps.len() / 2].max(1);
+            let mut merged: Vec<Vec<usize>> = Vec::with_capacity(systems.len());
+            for sys in systems {
+                let should_merge = if let Some(prev) = merged.last() {
+                    let prev_last = *prev.last().unwrap();
+                    let cur_first = sys[0];
+                    let gap = staves[cur_first]
+                        .y_top
+                        .saturating_sub(staves[prev_last].y_bottom);
+                    let overlap_lo = staves[prev_last].x_min.max(staves[cur_first].x_min);
+                    let overlap_hi = staves[prev_last].x_max.min(staves[cur_first].x_max);
+                    let min_w = (staves[prev_last].x_max.saturating_sub(staves[prev_last].x_min))
+                        .min(staves[cur_first].x_max.saturating_sub(staves[cur_first].x_min))
+                        .max(1);
+                    let x_overlaps = overlap_hi > overlap_lo && (overlap_hi - overlap_lo) * 2 >= min_w;
+                    // Ne fusionne que si l'écart est typique d'un inter-portée interne ET si
+                    // au moins un des deux blocs est fragmentaire (ex. 1 portée détachée).
+                    gap <= ((median_intra as f32) * 1.45).round() as u32
+                        && x_overlaps
+                        && (prev.len() == 1 || sys.len() == 1)
+                } else {
+                    false
+                };
+                if should_merge {
+                    merged.last_mut().unwrap().extend(sys);
+                } else {
+                    merged.push(sys);
+                }
+            }
+            return merged;
+        }
         return systems;
     }
 
@@ -1593,19 +1806,58 @@ fn has_left_connecting_barline(
     for x in x_lo..=x_hi {
         let mut dark_rows = 0usize;
         for y in y_start..y_end {
-            // Tolérance de ±1 px en x pour une très légère inclinaison du scan.
-            let p0 = gray[y * width + x];
-            let p_left = if x > 0 { gray[y * width + x - 1] } else { 255 };
-            let p_right = if x + 1 < width { gray[y * width + x + 1] } else { 255 };
-            if p0.min(p_left).min(p_right) < threshold {
+            // Tolérance de ±2 px en x pour une très légère courbure ou grain du scan.
+            let mut min_px = 255u8;
+            let x_l = x.saturating_sub(2);
+            let x_r = (x + 2).min(width.saturating_sub(1));
+            let row = y * width;
+            for xx in x_l..=x_r {
+                min_px = min_px.min(gray[row + xx]);
+            }
+            if min_px < threshold {
                 dark_rows += 1;
             }
         }
-        if (dark_rows as f32) / (span_y as f32) >= 0.80 {
+        if (dark_rows as f32) / (span_y as f32) >= 0.72 {
             return true;
         }
     }
     false
+}
+
+/// Aligne les bornes horizontales `(x_min, x_max)` de toutes les portées d'un même système
+/// choral sur le bord gauche/droit commun du système, afin qu'un léger effacement d'encre sur
+/// une portée scannée ne tronque jamais la clef ni l'armure à gauche.
+fn align_system_staff_horizontal_bounds(
+    staves: &mut [DetectedStaff],
+    systems: &[Vec<usize>],
+    page_width: u32,
+) {
+    for sys in systems {
+        if sys.len() < 2 {
+            continue;
+        }
+        let mut xmins: Vec<u32> = sys.iter().map(|&idx| staves[idx].x_min).collect();
+        let mut xmaxs: Vec<u32> = sys.iter().map(|&idx| staves[idx].x_max).collect();
+        xmins.sort_unstable();
+        xmaxs.sort_unstable();
+
+        // Prend le 25e percentile (robuste contre 1 portée rognée à droite ou 1 artefact à gauche).
+        let target_xmin = xmins[xmins.len() / 4];
+        let target_xmax = xmaxs[(xmaxs.len() * 3) / 4];
+        if target_xmax <= target_xmin + 40 {
+            continue;
+        }
+        for &idx in sys {
+            let st = &mut staves[idx];
+            if st.x_min > target_xmin {
+                st.x_min = target_xmin;
+            }
+            if st.x_max < target_xmax {
+                st.x_max = target_xmax.min(page_width);
+            }
+        }
+    }
 }
 
 fn estimate_voice_count(pages: &[RasterizedPage]) -> usize {
@@ -2742,6 +2994,273 @@ fn count_decoded_measures(symbols: &[DecodedSymbol]) -> usize {
         count += 1;
     }
     count.max(1)
+}
+
+#[derive(Debug, Default)]
+struct StaffLeadingHeader {
+    clef_idx: Option<usize>,
+    clef_tok: Option<String>,
+    key_idx: Option<usize>,
+    key_fifths: Option<i8>,
+    time_idx: Option<usize>,
+    time_tok: Option<String>,
+}
+
+fn extract_leading_header(symbols: &[DecodedSymbol]) -> StaffLeadingHeader {
+    let mut hdr = StaffLeadingHeader::default();
+    for (i, sym) in symbols.iter().enumerate() {
+        let tok = sym.rhythm.as_str();
+        if tok.starts_with("note_")
+            || tok.starts_with("rest_")
+            || tok.contains("barline")
+            || tok.contains("repeat")
+        {
+            break;
+        }
+        if tok.starts_with("clef_") && hdr.clef_idx.is_none() {
+            hdr.clef_idx = Some(i);
+            hdr.clef_tok = Some(tok.to_string());
+        } else if let Some(k_str) = tok.strip_prefix("keySignature_") {
+            if let Ok(f) = k_str.parse::<i8>() {
+                if hdr.key_idx.is_none() {
+                    hdr.key_idx = Some(i);
+                    hdr.key_fifths = Some(f.clamp(-7, 7));
+                }
+            }
+        } else if tok.starts_with("timeSignature/") && hdr.time_idx.is_none() {
+            hdr.time_idx = Some(i);
+            hdr.time_tok = Some(tok.to_string());
+        }
+    }
+    hdr
+}
+
+fn make_header_symbol(rhythm: String) -> DecodedSymbol {
+    let is_clef = rhythm.starts_with("clef_");
+    DecodedSymbol {
+        rhythm,
+        pitch: if is_clef { "_".to_string() } else { ".".to_string() },
+        lift: if is_clef { "_".to_string() } else { ".".to_string() },
+        position: ".".to_string(),
+        articulation: ".".to_string(),
+        slur: ".".to_string(),
+        attention: None,
+    }
+}
+
+/// Harmonise les clefs (par pupitre à travers la partition) et les armures (par système entre
+/// toutes les voix, tout en préservant les vraies modulations en cours de morceau) AVANT la passe
+/// de correction pixel des hauteurs.
+fn reconcile_score_clefs_and_keys(
+    all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
+    voice_count: usize,
+) {
+    if all_systems.is_empty() || voice_count == 0 {
+        return;
+    }
+
+    // 1. Consensus de clef par pupitre (voix `0..voice_count`) sur l'ensemble des systèmes complets.
+    let mut voice_clef_votes: Vec<std::collections::HashMap<String, usize>> =
+        vec![std::collections::HashMap::new(); voice_count];
+    let has_full_systems = all_systems.iter().any(|s| s.len() == voice_count);
+    for sys in all_systems.iter() {
+        if has_full_systems && sys.len() != voice_count {
+            continue;
+        }
+        for (slot, staff_syms) in sys.iter().enumerate() {
+            let v = slot.min(voice_count - 1);
+            let hdr = extract_leading_header(staff_syms);
+            if let Some(clef) = hdr.clef_tok {
+                *voice_clef_votes[v].entry(clef).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let voice_consensus_clef: Vec<Option<String>> = voice_clef_votes
+        .into_iter()
+        .map(|votes| {
+            let total: usize = votes.values().sum();
+            let best = votes
+                .into_iter()
+                .max_by(|(ca, wa), (cb, wb)| wa.cmp(wb).then_with(|| ca.cmp(cb)));
+            match best {
+                // Exige une majorité claire (>= 55 %) sur au moins 2 systèmes.
+                Some((clef, count)) if total >= 2 && count * 100 >= total * 55 => Some(clef),
+                _ => None,
+            }
+        })
+        .collect();
+
+    // 2. Consensus d'armure par système (toutes les voix d'un même système partagent la même armure).
+    //    Les armures non-nulles explicites reçoivent un poids 2 (vs poids 1 pour 0/absent) afin qu'un
+    //    en-tête rogné sur un scan ne masque pas une armure à 3 ou 4 dièses ; en Do majeur, 100 % des
+    //    voix votent 0 donc le consensus reste 0.
+    let mut system_keys: Vec<Option<i8>> = Vec::with_capacity(all_systems.len());
+    for sys in all_systems.iter() {
+        let mut votes: std::collections::HashMap<i8, usize> = std::collections::HashMap::new();
+        for staff_syms in sys.iter() {
+            let hdr = extract_leading_header(staff_syms);
+            let k = hdr.key_fifths.unwrap_or(0);
+            let weight = if k != 0 { 2 } else { 1 };
+            *votes.entry(k).or_insert(0) += weight;
+        }
+        let best_k = votes
+            .into_iter()
+            .max_by(|(ka, wa), (kb, wb)| wa.cmp(wb).then_with(|| ka.abs().cmp(&kb.abs())))
+            .map(|(k, _)| k);
+        system_keys.push(best_k);
+    }
+
+    // Lisse les accidents d'armure isolés sur 1 seul système (ex. `4 -> 0 -> 4`), tout en laissant
+    // passer une vraie modulation persistante (2+ systèmes consécutifs dans la nouvelle tonalité).
+    let mut global_key_votes: std::collections::HashMap<i8, usize> =
+        std::collections::HashMap::new();
+    for k in system_keys.iter().flatten() {
+        *global_key_votes.entry(*k).or_insert(0) += 1;
+    }
+    let global_dominant_key = global_key_votes
+        .into_iter()
+        .max_by_key(|&(_, c)| c)
+        .filter(|&(_, c)| c * 100 >= system_keys.len().max(1) * 60)
+        .map(|(k, _)| k);
+
+    let n_sys = system_keys.len();
+    for idx in 0..n_sys {
+        let prev_k = if idx > 0 { system_keys[idx - 1] } else { None };
+        let next_k = if idx + 1 < n_sys { system_keys[idx + 1] } else { None };
+        if prev_k.is_some() && prev_k == next_k && system_keys[idx] != prev_k {
+            system_keys[idx] = prev_k;
+        } else if idx == 0 && n_sys >= 2 && system_keys[0] != next_k && next_k == global_dominant_key
+        {
+            // Système 1 très souvent indenté (titre/noms de voix) : s'il diverge du reste du morceau
+            // alors que le système 2 porte déjà la tonalité dominante, on l'aligne.
+            let sys0_non_zero = all_systems[0]
+                .iter()
+                .filter(|st| extract_leading_header(st).key_fifths == next_k)
+                .count();
+            if sys0_non_zero >= 1 || system_keys[0] == Some(0) {
+                system_keys[0] = next_k;
+            }
+        }
+    }
+
+    // 3. Consensus de chiffre de mesure sur le système 1.
+    let sys0_time_sig: Option<String> = if !all_systems.is_empty() {
+        let mut t_votes: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for staff_syms in all_systems[0].iter() {
+            if let Some(ts) = extract_leading_header(staff_syms).time_tok {
+                *t_votes.entry(ts).or_insert(0) += 1;
+            }
+        }
+        t_votes.into_iter().max_by_key(|&(_, c)| c).map(|(t, _)| t)
+    } else {
+        None
+    };
+
+    // 4. Applique les clefs, armures et chiffre de mesure consensuels à chaque portée.
+    for (sys_idx, sys) in all_systems.iter_mut().enumerate() {
+        let target_key = system_keys[sys_idx];
+        for (slot, staff_syms) in sys.iter_mut().enumerate() {
+            if staff_syms.is_empty() {
+                continue;
+            }
+            let voice_idx = slot.min(voice_count - 1);
+            let hdr = extract_leading_header(staff_syms);
+            let old_clef_tok = hdr.clef_tok.clone();
+            let old_key = hdr.key_fifths.unwrap_or(0);
+
+            // A. Correction de la clef si elle diverge du consensus du pupitre.
+            let mut clef_diatonic_delta = 0i32;
+            if let Some(ref target_clef) = voice_consensus_clef[voice_idx] {
+                if old_clef_tok.as_deref() != Some(target_clef.as_str()) {
+                    if let Some(old_c) = old_clef_tok.as_deref() {
+                        if let (Some(old_d), Some(new_d)) = (
+                            clef_bottom_line_diatonic(old_c),
+                            clef_bottom_line_diatonic(target_clef),
+                        ) {
+                            clef_diatonic_delta = new_d - old_d;
+                        }
+                    }
+                    if let Some(c_idx) = hdr.clef_idx {
+                        staff_syms[c_idx].rhythm = target_clef.clone();
+                    } else {
+                        staff_syms.insert(0, make_header_symbol(target_clef.clone()));
+                    }
+                }
+            }
+
+            // B. Correction de l'armure si elle diverge du consensus du système.
+            let hdr_after_clef = extract_leading_header(staff_syms);
+            let mut key_changed = false;
+            if let Some(tk) = target_key {
+                if hdr_after_clef.key_fifths != Some(tk) {
+                    key_changed = tk != old_key;
+                    let key_tok = format!("keySignature_{tk}");
+                    if let Some(k_idx) = hdr_after_clef.key_idx {
+                        staff_syms[k_idx].rhythm = key_tok;
+                    } else {
+                        let ins_pos = hdr_after_clef.clef_idx.map(|i| i + 1).unwrap_or(0);
+                        staff_syms.insert(ins_pos, make_header_symbol(key_tok));
+                    }
+                }
+            }
+
+            // C. Propagation du chiffre de mesure sur le système 1 s'il manque sur une voix.
+            if sys_idx == 0 {
+                if let Some(ref ts) = sys0_time_sig {
+                    let hdr_now = extract_leading_header(staff_syms);
+                    if hdr_now.time_idx.is_none() {
+                        let ins_pos = hdr_now
+                            .key_idx
+                            .or(hdr_now.clef_idx)
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        staff_syms.insert(ins_pos, make_header_symbol(ts.clone()));
+                    }
+                }
+            }
+
+            // D. Si la clef écrite ou l'armure a changé, remappe les hauteurs/altérations d'armure
+            //    de la portée avant l'alignement pixel.
+            if clef_diatonic_delta != 0 || key_changed {
+                let effective_key = target_key.unwrap_or(old_key);
+                let mut seen_header_clef = false;
+                for sym in staff_syms.iter_mut() {
+                    let tok = sym.rhythm.as_str();
+                    if tok.starts_with("clef_") {
+                        if seen_header_clef {
+                            // Un changement explicite de clef en milieu de portée arrête le décalage.
+                            break;
+                        }
+                        seen_header_clef = true;
+                        continue;
+                    }
+                    if !tok.starts_with("note_") {
+                        continue;
+                    }
+                    if let Some((old_step, old_oct)) = parse_simple_pitch(&sym.pitch) {
+                        let old_key_lift = key_signature_lift_str(old_key, old_step);
+                        let was_old_key_sig = sym.lift.as_str() == old_key_lift
+                            || (old_key == 0 && matches!(sym.lift.as_str(), "_" | "." | "N"));
+
+                        let new_step = if clef_diatonic_delta != 0 {
+                            let (ns, no) =
+                                diatonic_to_pitch(diatonic_index(old_step, old_oct) + clef_diatonic_delta);
+                            sym.pitch = format!("{ns}{no}");
+                            ns
+                        } else {
+                            old_step
+                        };
+
+                        if was_old_key_sig {
+                            sym.lift = key_signature_lift_str(effective_key, new_step).to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Calcule par vote majoritaire le nombre consensuel de mesures d'un système SATB ainsi que
@@ -5305,5 +5824,116 @@ mod tests {
         );
         assert_eq!(syms[2].pitch, "C4");
         assert_eq!(syms[2].lift, "#");
+    }
+
+    #[test]
+    fn deskew_straightens_tilted_five_line_staff_for_detection() {
+        // Génère une page synthétique inclinée de +1.4° (comme une page paire scannée de *Human*)
+        // où la projection horizontale brute échoue, puis vérifie que `deskew_gray_page_if_needed`
+        // redresse parfaitement les 5 lignes et permet leur détection.
+        let w = 1200usize;
+        let h = 600usize;
+        let mut gray = vec![255u8; w * h];
+        let slope = 1.4_f32.to_radians().tan();
+        let cx = (w as f32) * 0.5;
+        let base_ys = [240.0_f32, 256.0, 272.0, 288.0, 304.0];
+
+        for x in 100..(w - 100) {
+            let dx = x as f32 - cx;
+            for &by in &base_ys {
+                let yf = by + dx * slope;
+                let yi = yf.round() as isize;
+                for dy in -1isize..=1 {
+                    let yy = yi + dy;
+                    if yy >= 0 && (yy as usize) < h {
+                        gray[(yy as usize) * w + x] = 20;
+                    }
+                }
+            }
+        }
+
+        let thr = compute_otsu_threshold(&gray);
+        let raw_staves = detect_five_line_staves(&gray, w, h, thr);
+        assert!(
+            raw_staves.is_empty(),
+            "Tilted staff should fail raw horizontal projection before deskew"
+        );
+
+        let deskewed = deskew_gray_page_if_needed(&mut gray, w, h, thr);
+        assert!(deskewed, "Expected deskew to detect and correct 1.4° tilt");
+
+        let fixed_thr = compute_otsu_threshold(&gray);
+        let fixed_staves = detect_five_line_staves(&gray, w, h, fixed_thr);
+        assert_eq!(fixed_staves.len(), 1);
+        assert_eq!(fixed_staves[0].line_ys.len(), 5);
+        assert!(fixed_staves[0].x_min <= 130);
+        assert!(fixed_staves[0].x_max >= w as u32 - 130);
+    }
+
+    #[test]
+    fn reconcile_score_clefs_and_keys_fixes_outliers_and_preserves_modulations() {
+        let mk_staff = |clef: &str, key: Option<i8>, pitch: &str, lift: &str| -> Vec<DecodedSymbol> {
+            let mut v = vec![make_header_symbol(clef.to_string())];
+            if let Some(k) = key {
+                v.push(make_header_symbol(format!("keySignature_{k}")));
+            }
+            v.push(DecodedSymbol {
+                rhythm: "note_4".to_string(),
+                pitch: pitch.to_string(),
+                lift: lift.to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: None,
+            });
+            v
+        };
+
+        // 4 systèmes en 4 voix (S, A, T, B) :
+        // - Systèmes 0 & 1 : 4 dièses (Mi majeur / Do# mineur), mais Soprano syst. 0 a été lu par erreur
+        //   en `clef_F4` + `0` dièse et Ténor syst. 1 en `clef_C3` + `0` dièse.
+        // - Systèmes 2 & 3 : vraie modulation persistante vers 2 bémols (-2) sur toutes les voix.
+        let mut sys0 = vec![
+            mk_staff("clef_F4", Some(0), "E3", "_"),    // S corrompue -> doit devenir clef_G2, key 4, pitch C5#
+            mk_staff("clef_G2", Some(4), "G4", "#"),    // A ok
+            mk_staff("clef_G2_8vb", Some(4), "E4", "_"),// T ok
+            mk_staff("clef_F4", Some(4), "C3", "#"),    // B ok
+        ];
+        let mut sys1 = vec![
+            mk_staff("clef_G2", Some(4), "C5", "#"),    // S ok
+            mk_staff("clef_G2", Some(4), "G4", "#"),    // A ok
+            mk_staff("clef_C3", Some(0), "C4", "_"),    // T corrompue -> doit devenir clef_G2_8vb, key 4
+            mk_staff("clef_F4", Some(4), "C3", "#"),    // B ok
+        ];
+        let mut sys2 = vec![
+            mk_staff("clef_G2", Some(-2), "B4", "b"),   // modulation -2
+            mk_staff("clef_G2", Some(-2), "F4", "_"),
+            mk_staff("clef_G2_8vb", Some(-2), "D4", "_"),
+            mk_staff("clef_F4", Some(-2), "B2", "b"),
+        ];
+        let mut sys3 = vec![
+            mk_staff("clef_G2", Some(-2), "E5", "b"),
+            mk_staff("clef_G2", Some(-2), "G4", "_"),
+            mk_staff("clef_G2_8vb", Some(-2), "E4", "b"),
+            mk_staff("clef_F4", Some(-2), "E3", "b"),
+        ];
+
+        let mut refs: Vec<&mut Vec<Vec<DecodedSymbol>>> =
+            vec![&mut sys0, &mut sys1, &mut sys2, &mut sys3];
+        reconcile_score_clefs_and_keys(&mut refs, 4);
+
+        // Système 0 Soprano : corrigé en clef_G2, keySignature_4, et E3 (F4) -> C5# (G2)
+        assert_eq!(sys0[0][0].rhythm, "clef_G2");
+        assert_eq!(sys0[0][1].rhythm, "keySignature_4");
+        assert_eq!(sys0[0][2].pitch, "C5");
+        assert_eq!(sys0[0][2].lift, "#");
+
+        // Système 1 Ténor : corrigé en clef_G2_8vb + keySignature_4
+        assert_eq!(sys1[2][0].rhythm, "clef_G2_8vb");
+        assert_eq!(sys1[2][1].rhythm, "keySignature_4");
+
+        // Systèmes 2 & 3 : la vraie modulation à -2 bémols est intégralement préservée
+        assert_eq!(sys2[0][1].rhythm, "keySignature_-2");
+        assert_eq!(sys3[3][1].rhythm, "keySignature_-2");
     }
 }
