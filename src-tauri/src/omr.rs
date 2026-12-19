@@ -1237,7 +1237,12 @@ fn verify_and_correct_note_pitches_from_pixels(
             }
             continue;
         }
-        if aligned_by_measure[i] || is_in_chord[i] || !is_filled_note_rhythm(tok) {
+        if aligned_by_measure[i] {
+            continue;
+        }
+        let is_filled = is_filled_note_rhythm(tok);
+        let is_hollow = !is_filled && is_hollow_note_rhythm(tok);
+        if !is_filled && !is_hollow {
             continue;
         }
 
@@ -1260,6 +1265,158 @@ fn verify_and_correct_note_pitches_from_pixels(
         let pred_half_step = pred_diatonic - base_diatonic;
         let attn_half_step = ((staff.y_bottom as f32) - py) / (unit * 0.5);
         let y_pred = (staff.y_bottom as f32) - (pred_half_step as f32) * (unit * 0.5);
+        let vertical_mismatch = ((pred_half_step as f32) - attn_half_step).abs();
+        let is_extreme_off_staff = pred_half_step < -6 || pred_half_step > 13;
+
+        // Pour les notes en accord (divisi), on ne touche qu'aux dérives extrêmes de clef (±12 degrés
+        // diatoniques dans le vide hors portée, ex. `D3` au lieu de `B4` sous un `D5` en clef de Sol),
+        // en vérifiant strictement la position équivalente `pred_half_step ± 12`.
+        if is_in_chord[i] {
+            if is_extreme_off_staff {
+                let swap_step = if pred_half_step < -6 {
+                    pred_half_step + 12
+                } else {
+                    pred_half_step - 12
+                };
+                let swap_y = (staff.y_bottom as f32) - (swap_step as f32) * (unit * 0.5);
+                let (pred_score, swap_score, swap_cx) = if is_filled {
+                    let (pf, _) = best_notehead_fill_at_y(
+                        page_gray,
+                        page_width,
+                        page_height,
+                        px,
+                        y_pred,
+                        unit,
+                        1.35 * unit,
+                    );
+                    let (sf, scx) = best_notehead_fill_at_y(
+                        page_gray,
+                        page_width,
+                        page_height,
+                        px,
+                        swap_y,
+                        unit,
+                        2.20 * unit,
+                    );
+                    (pf, sf, scx)
+                } else {
+                    let (pr, _) = best_hollow_ring_at_y(
+                        page_gray,
+                        page_width,
+                        page_height,
+                        px,
+                        y_pred,
+                        unit,
+                        1.35 * unit,
+                    );
+                    let (sr, scx) = best_hollow_ring_at_y(
+                        page_gray,
+                        page_width,
+                        page_height,
+                        px,
+                        swap_y,
+                        unit,
+                        2.20 * unit,
+                    );
+                    (pr, sr, scx)
+                };
+                if pred_score < 0.42 && swap_score >= 0.55 {
+                    let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + swap_step);
+                    symbols[i].pitch = format!("{new_step}{new_oct}");
+                    let has_glyph = has_printed_accidental_left_of(
+                        page_gray,
+                        page_width,
+                        page_height,
+                        swap_cx,
+                        swap_y,
+                        unit,
+                    );
+                    if !has_glyph && !measure_printed_accidentals.contains(&new_step) {
+                        symbols[i].lift =
+                            key_signature_lift_str(key_fifths, new_step).to_string();
+                    } else if has_glyph {
+                        measure_printed_accidentals.insert(new_step);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Fallback pour les notes blanches/rondes (`note_2`, `note_1`) lors d'une dérive majeure de clef
+        // (ex. `D3` en clef de Sol au lieu de `B4`, ou `D5#` en clef de Fa au lieu de `F#3`).
+        if is_hollow {
+            if is_extreme_off_staff || (vertical_mismatch >= 4.5 && (pred_half_step < -5 || pred_half_step > 13)) {
+                let (pred_ring, _) = best_hollow_ring_at_y(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    px,
+                    y_pred,
+                    unit,
+                    1.35 * unit,
+                );
+                if pred_ring < 0.45 {
+                    let center_step = if is_extreme_off_staff {
+                        if pred_half_step < -6 {
+                            pred_half_step + 12
+                        } else {
+                            pred_half_step - 12
+                        }
+                    } else {
+                        attn_half_step.round() as i32
+                    };
+                    let min_step = (center_step - 4).max(-6);
+                    let max_step = (center_step + 4).min(14);
+                    let mut best: Option<(i32, f32, f32, f32)> = None;
+                    for s in min_step..=max_step {
+                        let cand_y = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+                        let (ring, cx) = best_hollow_ring_at_y(
+                            page_gray,
+                            page_width,
+                            page_height,
+                            px,
+                            cand_y,
+                            unit,
+                            2.20 * unit,
+                        );
+                        if ring < 0.58 {
+                            continue;
+                        }
+                        let ref_step = if is_extreme_off_staff {
+                            center_step as f32
+                        } else {
+                            attn_half_step
+                        };
+                        let score = ring - 0.015 * ((s as f32) - ref_step).abs();
+                        if best.map(|b| score > b.1).unwrap_or(true) {
+                            best = Some((s, score, ring, cx));
+                        }
+                    }
+                    if let Some((s, _, best_ring, best_cx)) = best {
+                        if s != pred_half_step && best_ring >= pred_ring + 0.18 {
+                            let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
+                            symbols[i].pitch = format!("{new_step}{new_oct}");
+                            let new_cy = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+                            let has_glyph = has_printed_accidental_left_of(
+                                page_gray,
+                                page_width,
+                                page_height,
+                                best_cx,
+                                new_cy,
+                                unit,
+                            );
+                            if !has_glyph && !measure_printed_accidentals.contains(&new_step) {
+                                symbols[i].lift =
+                                    key_signature_lift_str(key_fifths, new_step).to_string();
+                            } else if has_glyph {
+                                measure_printed_accidentals.insert(new_step);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         let (pred_fill, mut note_cx) = best_notehead_fill_at_y(
             page_gray,
@@ -1273,14 +1430,21 @@ fn verify_and_correct_note_pitches_from_pixels(
         let mut note_cy = y_pred;
         let mut pitch_was_corrected = false;
 
-        let vertical_mismatch = ((pred_half_step as f32) - attn_half_step).abs();
-
-        // Passe A : corrige les dérives majeures de clef (>= 4.5 demi-interlignes) lorsque aucune
-        // tête de note noire n'existe à la hauteur prédite (ex. `D4#` / `C5#` au lieu de `F2#` en clef de Fa).
-        if vertical_mismatch >= 4.5 && pred_fill < 0.42 {
-            let center_step = attn_half_step.round() as i32;
+        // Passe A : corrige les dérives majeures de clef (>= 4.5 demi-interlignes ou note hors portée
+        // à ±4 lignes supplémentaires sans aucune tête de note noire à la hauteur prédite).
+        if (vertical_mismatch >= 4.5 || is_extreme_off_staff) && pred_fill < 0.42 {
+            let center_step = if is_extreme_off_staff && vertical_mismatch < 4.5 {
+                if pred_half_step < -6 {
+                    pred_half_step + 12
+                } else {
+                    pred_half_step - 12
+                }
+            } else {
+                attn_half_step.round() as i32
+            };
             let min_step = (center_step - 4).max(-6);
             let max_step = (center_step + 4).min(14);
+            let dx_search = if is_extreme_off_staff { 2.40 * unit } else { 1.50 * unit };
 
             let mut best: Option<(i32, f32, f32, f32)> = None; // (step, score, fill, cx)
             for s in min_step..=max_step {
@@ -1292,12 +1456,17 @@ fn verify_and_correct_note_pitches_from_pixels(
                     px,
                     cand_y,
                     unit,
-                    1.50 * unit,
+                    dx_search,
                 );
                 if fill < 0.52 {
                     continue;
                 }
-                let score = fill - 0.012 * ((s as f32) - attn_half_step).abs();
+                let ref_step = if is_extreme_off_staff && vertical_mismatch < 4.5 {
+                    center_step as f32
+                } else {
+                    attn_half_step
+                };
+                let score = fill - 0.012 * ((s as f32) - ref_step).abs();
                 if best.map(|b| score > b.1).unwrap_or(true) {
                     best = Some((s, score, fill, cx));
                 }
@@ -1360,6 +1529,28 @@ fn is_filled_note_rhythm(tok: &str) -> bool {
     }
     let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
     matches!(digits.parse::<u32>(), Ok(n) if n >= 4)
+}
+
+fn is_half_note_rhythm(tok: &str) -> bool {
+    let Some(kern) = tok.strip_prefix("note_") else {
+        return false;
+    };
+    if kern.contains('G') {
+        return false;
+    }
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits == "2"
+}
+
+fn is_hollow_note_rhythm(tok: &str) -> bool {
+    let Some(kern) = tok.strip_prefix("note_") else {
+        return false;
+    };
+    if kern.contains('G') {
+        return false;
+    }
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits == "1" || digits == "2"
 }
 
 fn clef_bottom_line_diatonic(tok: &str) -> Option<i32> {
@@ -1592,22 +1783,24 @@ fn align_measure_noteheads_from_pixels(
 
     // 1. Découpe `symbols` en mesures selon les barres prédites par `homr`.
     struct SymMeasure {
-        indices: Vec<usize>,
+        filled_indices: Vec<usize>,
+        half_indices: Vec<usize>,
         clef_bottom: Option<i32>,
         key_fifths: i8,
         has_time_sig: bool,
-        has_chord_or_hollow: bool,
+        has_chord: bool,
     }
 
     let mut sym_measures: Vec<SymMeasure> = Vec::new();
     let mut cur_clef: Option<i32> = None;
     let mut cur_key: i8 = 0;
     let mut cur = SymMeasure {
-        indices: Vec::new(),
+        filled_indices: Vec::new(),
+        half_indices: Vec::new(),
         clef_bottom: None,
         key_fifths: 0,
         has_time_sig: false,
-        has_chord_or_hollow: false,
+        has_chord: false,
     };
     let mut saw_timed_in_cur = false;
 
@@ -1635,11 +1828,12 @@ fn align_measure_noteheads_from_pixels(
                 cur.key_fifths = cur_key;
                 sym_measures.push(cur);
                 cur = SymMeasure {
-                    indices: Vec::new(),
+                    filled_indices: Vec::new(),
+                    half_indices: Vec::new(),
                     clef_bottom: cur_clef,
                     key_fifths: cur_key,
                     has_time_sig: false,
-                    has_chord_or_hollow: false,
+                    has_chord: false,
                 };
                 saw_timed_in_cur = false;
             }
@@ -1648,10 +1842,12 @@ fn align_measure_noteheads_from_pixels(
         if tok.starts_with("note_") || tok.starts_with("rest_") {
             saw_timed_in_cur = true;
             if tok.starts_with("note_") {
-                if is_in_chord[idx] || !is_filled_note_rhythm(tok) {
-                    cur.has_chord_or_hollow = true;
-                } else {
-                    cur.indices.push(idx);
+                if is_in_chord[idx] {
+                    cur.has_chord = true;
+                } else if is_filled_note_rhythm(tok) {
+                    cur.filled_indices.push(idx);
+                } else if is_half_note_rhythm(tok) {
+                    cur.half_indices.push(idx);
                 }
             }
         }
@@ -1682,7 +1878,7 @@ fn align_measure_noteheads_from_pixels(
         let Some(base_diatonic) = sm.clef_bottom else {
             continue;
         };
-        if sm.has_chord_or_hollow || sm.indices.is_empty() {
+        if sm.has_chord || (sm.filled_indices.is_empty() && sm.half_indices.is_empty()) {
             continue;
         }
 
@@ -1699,15 +1895,44 @@ fn align_measure_noteheads_from_pixels(
             continue;
         }
 
-        let heads = detect_filled_noteheads_in_span(page_gray, page_width, page_height, staff, x0, x1);
-        if heads.len() != sm.indices.len() {
+        let filled_heads =
+            detect_filled_noteheads_in_span(page_gray, page_width, page_height, staff, x0, x1);
+
+        let mut matched: Vec<(usize, f32, f32)> = Vec::new();
+        if !sm.filled_indices.is_empty() && filled_heads.len() == sm.filled_indices.len() {
+            for (&sym_idx, &(hx, hy)) in sm.filled_indices.iter().zip(filled_heads.iter()) {
+                matched.push((sym_idx, hx, hy));
+            }
+        }
+
+        if !sm.half_indices.is_empty() {
+            let half_heads = detect_hollow_half_noteheads_in_span(
+                page_gray,
+                page_width,
+                page_height,
+                staff,
+                x0,
+                x1,
+                &filled_heads,
+            );
+            if half_heads.len() == sm.half_indices.len() {
+                for (&sym_idx, &(hx, hy)) in sm.half_indices.iter().zip(half_heads.iter()) {
+                    matched.push((sym_idx, hx, hy));
+                }
+            }
+        }
+
+        if matched.is_empty() {
             continue;
         }
+
+        // Trie dans l'ordre chronologique de la mesure pour propager correctement les altérations accidentelles.
+        matched.sort_by_key(|&(sym_idx, _, _)| sym_idx);
 
         let mut measure_printed_accidentals: std::collections::HashSet<char> =
             std::collections::HashSet::new();
 
-        for (&sym_idx, &(hx, hy)) in sm.indices.iter().zip(heads.iter()) {
+        for (sym_idx, hx, hy) in matched {
             let half_step = (((staff.y_bottom as f32) - hy) / (unit * 0.5)).round() as i32;
             let (true_step, true_oct) = diatonic_to_pitch(base_diatonic + half_step);
             let new_pitch = format!("{true_step}{true_oct}");
@@ -1863,6 +2088,303 @@ fn detect_internal_barlines_on_staff(
     bars
 }
 
+/// Vérifie qu'une hampe verticale droite (>= 1.55u) est rattachée au bord droit (montante)
+/// ou au bord gauche (descendante) d'une tête de note centrée en `(cx, cy)`.
+fn has_attached_stem_at(gray: &[u8], w: u32, h: u32, cx: i32, cy: i32, unit: f32) -> bool {
+    let pw = w as usize;
+    let stem_off_min = (0.34 * unit).round().max(2.0) as i32;
+    let stem_off_max = (0.82 * unit).round().max(4.0) as i32;
+    let stem_y_start = (0.20 * unit).round().max(2.0) as i32;
+    let stem_y_end = (1.75 * unit).round().max(8.0) as i32;
+    let min_total = ((stem_y_end - stem_y_start) as u32 * 3 / 4).max(6);
+
+    for &(side, dir) in &[(1i32, -1i32), (-1i32, 1i32)] {
+        for off in stem_off_min..=stem_off_max {
+            let sx = cx + side * off;
+            if sx < 0 || sx + 1 >= w as i32 {
+                continue;
+            }
+            let sxu = sx as usize;
+            let mut total = 0u32;
+            let mut dark = 0u32;
+            for dy in stem_y_start..=stem_y_end {
+                let sy = cy + dir * dy;
+                if sy < 0 || sy >= h as i32 {
+                    break;
+                }
+                total += 1;
+                let row = (sy as usize) * pw;
+                if gray[row + sxu] < 190 || gray[row + sxu + 1] < 190 {
+                    dark += 1;
+                }
+            }
+            if total >= min_total && dark * 100 >= total * 82 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Détecte une barre de ligature horizontale ou inclinée épaisse s'étendant à gauche (`dir = -1`)
+/// ou à droite (`dir = +1`) de `(cx, cy)`.
+fn is_thick_beam_side_at(gray: &[u8], w: u32, h: u32, cx: i32, cy: i32, unit: f32, dir: i32) -> bool {
+    let pw = w as usize;
+    let d1 = (0.85 * unit).round() as i32;
+    let d2 = (1.40 * unit).round() as i32;
+    let slope_band = (0.35 * unit).round().max(3.0) as i32;
+    let mut thick_cols = 0u32;
+    let mut checked = 0u32;
+    let mut d = d1;
+    while d <= d2 {
+        let sx = (cx + dir * d).clamp(0, w as i32 - 1) as usize;
+        let mut max_run = 0u32;
+        let mut cur_run = 0u32;
+        for oy in -slope_band..=slope_band {
+            let r = ((cy + oy).clamp(0, h as i32 - 1) as usize) * pw;
+            if gray[r + sx] < 155 {
+                cur_run += 1;
+                if cur_run > max_run {
+                    max_run = cur_run;
+                }
+            } else {
+                cur_run = 0;
+            }
+        }
+        if max_run >= 4 {
+            thick_cols += 1;
+        }
+        checked += 1;
+        d += 2;
+    }
+    checked > 0 && thick_cols * 4 >= checked * 3
+}
+
+/// Évalue la qualité d'un anneau ovale de note blanche (`note_2` / `note_1`) centré en `(cx, cy)` :
+/// intérieur clair (même si une ligne de portée traverse le centre), arcs haut/bas et parois
+/// gauche/droite fermées. Retourne `Some((score_0_1, y_centré_raffiné))`.
+fn evaluate_hollow_notehead_at(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    unit: f32,
+) -> Option<(f32, f32)> {
+    let margin_x = (0.70 * unit).ceil() as i32;
+    let margin_y = (0.58 * unit).ceil() as i32;
+    if cx < margin_x || cx + margin_x >= w as i32 || cy < margin_y || cy + margin_y >= h as i32 {
+        return None;
+    }
+    let pw = w as usize;
+
+    // 1. Intérieur ovale clair (tolère une ligne de portée fine de ~2 px passant au milieu).
+    let in_rx = (0.30 * unit).max(2.0);
+    let in_ry = (0.22 * unit).max(2.0);
+    let in_rx_i = in_rx.ceil() as i32;
+    let in_ry_i = in_ry.ceil() as i32;
+    let mut in_tot = 0u32;
+    let mut in_bright = 0u32;
+    let mut in_dark = 0u32;
+    for oy in -in_ry_i..=in_ry_i {
+        let ny = (oy as f32) / in_ry;
+        let row = ((cy + oy) as usize) * pw;
+        for ox in -in_rx_i..=in_rx_i {
+            let nx = (ox as f32) / in_rx;
+            if nx * nx + ny * ny <= 1.0 {
+                in_tot += 1;
+                let v = gray[row + ((cx + ox) as usize)];
+                if v >= 175 {
+                    in_bright += 1;
+                } else if v < 155 {
+                    in_dark += 1;
+                }
+            }
+        }
+    }
+    if in_tot == 0 {
+        return None;
+    }
+    let bright_frac = (in_bright as f32) / (in_tot as f32);
+    let dark_frac = (in_dark as f32) / (in_tot as f32);
+    if bright_frac < 0.30 || dark_frac > 0.62 {
+        return None;
+    }
+
+    // 2. Arcs supérieur et inférieur sombres de l'anneau ovale.
+    let arc_hx = (0.26 * unit).round().max(2.0) as i32;
+    let arc_y0 = (0.18 * unit).round().max(2.0) as i32;
+    let arc_y1 = (0.54 * unit).round().max(4.0) as i32;
+    let mut top_hits = 0u32;
+    let mut bot_hits = 0u32;
+    let mut top_y_sum = 0.0_f32;
+    let mut top_y_cnt = 0.0_f32;
+    let mut bot_y_sum = 0.0_f32;
+    let mut bot_y_cnt = 0.0_f32;
+    let cols = (2 * arc_hx + 1) as u32;
+    for ox in -arc_hx..=arc_hx {
+        let x = (cx + ox) as usize;
+        let mut t_dk = 0u32;
+        for dy in arc_y0..=arc_y1 {
+            let y = (cy - dy) as usize;
+            if gray[y * pw + x] < 165 {
+                t_dk += 1;
+                top_y_sum += y as f32;
+                top_y_cnt += 1.0;
+            }
+        }
+        if t_dk >= 2 {
+            top_hits += 1;
+        }
+        let mut b_dk = 0u32;
+        for dy in arc_y0..=arc_y1 {
+            let y = (cy + dy) as usize;
+            if gray[y * pw + x] < 165 {
+                b_dk += 1;
+                bot_y_sum += y as f32;
+                bot_y_cnt += 1.0;
+            }
+        }
+        if b_dk >= 2 {
+            bot_hits += 1;
+        }
+    }
+    let top_cov = (top_hits as f32) / (cols as f32);
+    let bot_cov = (bot_hits as f32) / (cols as f32);
+    if top_cov < 0.68 || bot_cov < 0.68 {
+        return None;
+    }
+
+    // 3. Parois gauche et droite sombres (ferme l'ovale et élimine les simples paires de lignes de portée).
+    let wall_hy = (0.24 * unit).round().max(2.0) as i32;
+    let wall_x0 = (0.30 * unit).round().max(2.0) as i32;
+    let wall_x1 = (0.68 * unit).round().max(4.0) as i32;
+    let rows = (2 * wall_hy + 1) as u32;
+    let mut left_hits = 0u32;
+    let mut right_hits = 0u32;
+    for oy in -wall_hy..=wall_hy {
+        let row = ((cy + oy) as usize) * pw;
+        if (wall_x0..=wall_x1).any(|dx| gray[row + ((cx - dx) as usize)] < 165) {
+            left_hits += 1;
+        }
+        if (wall_x0..=wall_x1).any(|dx| gray[row + ((cx + dx) as usize)] < 165) {
+            right_hits += 1;
+        }
+    }
+    let left_cov = (left_hits as f32) / (rows as f32);
+    let right_cov = (right_hits as f32) / (rows as f32);
+    if left_cov < 0.50 || right_cov < 0.50 {
+        return None;
+    }
+
+    let score = (top_cov + bot_cov + left_cov + right_cov) * 0.22 + bright_frac.min(0.85) * 0.14;
+    let refined_y = if top_y_cnt > 0.0 && bot_y_cnt > 0.0 {
+        0.5 * ((top_y_sum / top_y_cnt) + (bot_y_sum / bot_y_cnt))
+    } else {
+        cy as f32
+    };
+    Some((score, refined_y))
+}
+
+/// Recherche le meilleur score d'anneau de note blanche (`note_2`/`note_1`) à une ordonnée `py` donnée.
+fn best_hollow_ring_at_y(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    px: f32,
+    py: f32,
+    unit: f32,
+    dx_max: f32,
+) -> (f32, f32) {
+    let step_x = (unit * 0.18).max(1.5);
+    let y_center = py.round() as i32;
+    let mut best = 0.0_f32;
+    let mut best_cx = px;
+    let mut dx = -dx_max;
+    while dx <= dx_max + 0.1 {
+        let cx = (px + dx).round() as i32;
+        for dy_off in [-2i32, 0, 2] {
+            let cy = y_center + dy_off;
+            if let Some((score, _)) = evaluate_hollow_notehead_at(gray, w, h, cx, cy, unit) {
+                if score > best {
+                    best = score;
+                    best_cx = cx as f32;
+                }
+            }
+        }
+        dx += step_x;
+    }
+    (best, best_cx)
+}
+
+/// Détecte toutes les têtes de notes blanches (`note_2`, ovales creux munis d'une hampe) dans la
+/// tranche horizontale `[x0..x1]` d'une portée monophonique, en excluant les abscisses déjà occupées
+/// par des têtes de notes pleines.
+fn detect_hollow_half_noteheads_in_span(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    staff: &DetectedStaff,
+    x0: u32,
+    x1: u32,
+    filled_heads: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let unit = staff.unit_size();
+    let margin_x = (0.70 * unit).ceil() as i32;
+    let margin_y = (0.58 * unit).ceil() as i32;
+
+    let y_min = ((staff.y_top as f32) - 2.8 * unit)
+        .round()
+        .max(margin_y as f32) as i32;
+    let y_max = ((staff.y_bottom as f32) + 2.8 * unit)
+        .round()
+        .min((h as i32 - 1 - margin_y) as f32) as i32;
+    let x_lo = (x0 as i32).max(margin_x);
+    let x_hi = (x1 as i32).min(w as i32 - 1 - margin_x);
+    if x_hi <= x_lo || y_max <= y_min {
+        return Vec::new();
+    }
+
+    let excl_rx = 1.25 * unit;
+    let mut candidates: Vec<(f32, f32, f32)> = Vec::new(); // (score, cx, refined_y)
+
+    let mut cy = y_min;
+    while cy <= y_max {
+        let mut cx = x_lo;
+        while cx <= x_hi {
+            let near_filled = filled_heads
+                .iter()
+                .any(|&(fx, _)| (fx - (cx as f32)).abs() < excl_rx);
+            if !near_filled {
+                if let Some((score, refined_y)) =
+                    evaluate_hollow_notehead_at(gray, w, h, cx, cy, unit)
+                {
+                    if score >= 0.62
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, -1)
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, 1)
+                        && has_attached_stem_at(gray, w, h, cx, cy, unit)
+                    {
+                        candidates.push((score, cx as f32, refined_y));
+                    }
+                }
+            }
+            cx += 2;
+        }
+        cy += 2;
+    }
+
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let nms_rx = 1.25 * unit;
+    let mut peaks: Vec<(f32, f32)> = Vec::new();
+    for &(_, cx, ry) in &candidates {
+        if !peaks.iter().any(|&(px, _)| (px - cx).abs() < nms_rx) {
+            peaks.push((cx, ry));
+        }
+    }
+    peaks.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    peaks
+}
+
 /// Détecte toutes les têtes de notes pleines (noires, croches, doubles…) dans la tranche horizontale
 /// `[x0..x1]` d'une portée monophonique, triées strictement de gauche à droite (`cx`).
 fn detect_filled_noteheads_in_span(
@@ -1903,77 +2425,7 @@ fn detect_filled_noteheads_in_span(
         return Vec::new();
     }
 
-    // Vérifie qu'une hampe verticale droite (>= 1.55u) est bien rattachée au bord droit (vers le haut)
-    // ou au bord gauche (vers le bas) de la tête de note. Élimine immédiatement les silences
-    // (demi-pauses, soupirs), les ligatures isolées, les chiffres et les paroles.
-    let stem_off_min = (0.34 * unit).round().max(2.0) as i32;
-    let stem_off_max = (0.82 * unit).round().max(4.0) as i32;
-    let stem_y_start = (0.20 * unit).round().max(2.0) as i32;
-    let stem_y_end = (1.75 * unit).round().max(8.0) as i32;
-    let has_attached_stem = |cx: i32, cy: i32| -> bool {
-        // Hampe montante à droite ou descendante à gauche
-        for &(side, dir) in &[(1i32, -1i32), (-1i32, 1i32)] {
-            for off in stem_off_min..=stem_off_max {
-                let sx = cx + side * off;
-                if sx < 0 || sx + 1 >= w as i32 {
-                    continue;
-                }
-                let sxu = sx as usize;
-                let mut total = 0u32;
-                let mut dark = 0u32;
-                for dy in stem_y_start..=stem_y_end {
-                    let sy = cy + dir * dy;
-                    if sy < 0 || sy >= h as i32 {
-                        break;
-                    }
-                    total += 1;
-                    let row = (sy as usize) * pw;
-                    if gray[row + sxu] < 190 || gray[row + sxu + 1] < 190 {
-                        dark += 1;
-                    }
-                }
-                if total >= ((stem_y_end - stem_y_start) as u32 * 3 / 4).max(6)
-                    && dark * 100 >= total * 82
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-
     let min_center_h = (0.65 * unit).round().max(5.0) as i32;
-    let is_thick_beam_side = |cx: i32, cy: i32, dir: i32| -> bool {
-        let d1 = (0.85 * unit).round() as i32;
-        let d2 = (1.40 * unit).round() as i32;
-        let slope_band = (0.35 * unit).round().max(3.0) as i32;
-        let mut thick_cols = 0u32;
-        let mut checked = 0u32;
-        let mut d = d1;
-        while d <= d2 {
-            let sx = (cx + dir * d).clamp(0, w as i32 - 1) as usize;
-            let mut max_run = 0u32;
-            let mut cur_run = 0u32;
-            for oy in -slope_band..=slope_band {
-                let r = ((cy + oy).clamp(0, h as i32 - 1) as usize) * pw;
-                if gray[r + sx] < 155 {
-                    cur_run += 1;
-                    if cur_run > max_run {
-                        max_run = cur_run;
-                    }
-                } else {
-                    cur_run = 0;
-                }
-            }
-            if max_run >= 4 {
-                thick_cols += 1;
-            }
-            checked += 1;
-            d += 2;
-        }
-        checked > 0 && thick_cols * 4 >= checked * 3
-    };
-
     let step_x = 2i32;
     let step_y = 2i32;
     let mut candidates: Vec<(f32, f32, f32)> = Vec::new(); // (score, cx, cy)
@@ -2009,9 +2461,9 @@ fn detect_filled_noteheads_in_span(
                     }
                     let center_h = up + dn + 1;
                     if center_h >= min_center_h
-                        && !is_thick_beam_side(cx, cy, -1)
-                        && !is_thick_beam_side(cx, cy, 1)
-                        && has_attached_stem(cx, cy)
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, -1)
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, 1)
+                        && has_attached_stem_at(gray, w, h, cx, cy, unit)
                     {
                         // Score combinant remplissage ovale et épaisseur verticale (une vraie tête fait ~0.9u).
                         let h_bonus = ((center_h as f32) / unit).min(1.0) * 0.25;
@@ -2603,5 +3055,103 @@ mod tests {
         assert_eq!(syms[6].lift, "_");
         assert_eq!(syms[8].pitch, "C5");
         assert_eq!(syms[8].lift, "#");
+    }
+
+    #[test]
+    fn measure_aligner_handles_hollow_half_note_and_filled_notes_together() {
+        // Reproduit la mesure 9 des Ténors sur September (clef de Sol, 3 dièses) :
+        // 1 blanche creuse sur la 3e ligne (B4, y=140, traversée par la ligne de portée + hampe descendante)
+        // suivie de 4 croches pleines : B4 (y=140), C#5 (y=130), B4 (y=140), A4 (y=150).
+        let w = 640u32;
+        let h = 280u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for ly in [100u32, 120, 140, 160, 180] {
+            for dy in 0..2 {
+                for x in 20..620 {
+                    gray[((ly + dy) * w + x) as usize] = 20;
+                }
+            }
+        }
+
+        // Dessine la blanche creuse B4 à (x=250, y=140) avec contour ovale sombre, intérieur blanc et hampe descendante.
+        let hcx = 250i32;
+        let hcy = 140i32;
+        for oy in -10i32..=10 {
+            for ox in -12i32..=12 {
+                let outer = ((ox as f32) / 11.5).powi(2) + ((oy as f32) / 9.0).powi(2);
+                let inner = ((ox as f32) / 7.2).powi(2) + ((oy as f32) / 4.8).powi(2);
+                if outer <= 1.0 && inner >= 1.0 {
+                    gray[((hcy + oy) as u32 * w + (hcx + ox) as u32) as usize] = 10;
+                }
+            }
+        }
+        // Hampe descendante à gauche de la blanche.
+        for y in (hcy + 2)..=(hcy + 55) {
+            gray[(y as u32 * w + (hcx - 11) as u32) as usize] = 10;
+            gray[(y as u32 * w + (hcx - 10) as u32) as usize] = 10;
+        }
+
+        // Dessine les 4 croches pleines : B4 (380,140), C#5 (430,130), B4 (480,140), A4 (530,150).
+        let draw_filled = |buf: &mut [u8], cx: i32, cy: i32| {
+            for oy in -9i32..=9 {
+                for ox in -11i32..=11 {
+                    let nx = (ox as f32) / 10.5;
+                    let ny = (oy as f32) / 8.5;
+                    if nx * nx + ny * ny <= 1.0 {
+                        buf[((cy + oy) as u32 * w + (cx + ox) as u32) as usize] = 10;
+                    }
+                }
+            }
+            for y in (cy + 2)..=(cy + 55) {
+                buf[(y as u32 * w + (cx - 10) as u32) as usize] = 10;
+                buf[(y as u32 * w + (cx - 9) as u32) as usize] = 10;
+            }
+        };
+        draw_filled(&mut gray, 380, 140);
+        draw_filled(&mut gray, 430, 130);
+        draw_filled(&mut gray, 480, 140);
+        draw_filled(&mut gray, 530, 150);
+
+        let staff = DetectedStaff {
+            x_min: 20,
+            x_max: 620,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+        let make_sym = |rhythm: &str, pitch: &str, lift: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: "lower".to_string(),
+            articulation: "_".to_string(),
+            slur: "_".to_string(),
+            attention: None,
+        };
+
+        let mut syms = vec![
+            make_sym("clef_G2", "_", "_"),
+            make_sym("keySignature_3", ".", "."),
+            make_sym("note_2", "D3", "_"),  // dérive de clef Fa -> Sol sur la blanche
+            make_sym("note_8", "D3", "_"),  // dérive sur la 1re croche
+            make_sym("note_8", "C5", "#"),
+            make_sym("note_8", "D3", "_"),  // dérive sur la 3e croche
+            make_sym("note_8", "A4", "#"),  // altération fantôme hors armure
+        ];
+
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+
+        assert_eq!((syms[2].pitch.as_str(), syms[2].lift.as_str()), ("B4", "_"));
+        assert_eq!((syms[3].pitch.as_str(), syms[3].lift.as_str()), ("B4", "_"));
+        assert_eq!((syms[4].pitch.as_str(), syms[4].lift.as_str()), ("C5", "#"));
+        assert_eq!((syms[5].pitch.as_str(), syms[5].lift.as_str()), ("B4", "_"));
+        assert_eq!((syms[6].pitch.as_str(), syms[6].lift.as_str()), ("A4", "_"));
     }
 }
