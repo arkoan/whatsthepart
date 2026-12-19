@@ -179,7 +179,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         ),
                     });
 
-                    let tensor = prepare_clean_staff_tensor(
+                    let (tensor, canvas_xform) = prepare_clean_staff_tensor(
                         &page.gray,
                         page.width,
                         page.height,
@@ -188,6 +188,14 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     );
 
                     let mut decoded = session.predict_staff(tensor)?;
+                    verify_and_correct_note_pitches_from_pixels(
+                        &page.gray,
+                        page.width,
+                        page.height,
+                        &page.staves[staff_idx],
+                        &canvas_xform,
+                        &mut decoded,
+                    );
                     let voice_idx = slot_in_system.min(voice_count - 1);
                     if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
                         let ends_with_barline = part_symbols[voice_idx]
@@ -202,6 +210,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                                 position: ".".to_string(),
                                 articulation: ".".to_string(),
                                 slur: ".".to_string(),
+                                attention: None,
                             });
                         }
                     }
@@ -1070,10 +1079,31 @@ pub fn compute_staff_crop_bounds(
     (x_min, y_min, x_max, y_max.max(y_min + 1))
 }
 
+/// Transformation géométrique exacte entre le canevas `1280×256` de `homr`
+/// et les coordonnées pixels 300 DPI de la page d'origine.
+#[derive(Debug, Clone, Copy)]
+struct StaffCanvasTransform {
+    src_x0: u32,
+    src_y0: u32,
+    scale_x: f32,
+    scale_y: f32,
+    y_offset: f32,
+}
+
+impl StaffCanvasTransform {
+    fn canvas_to_page(&self, ax: f32, ay: f32) -> (f32, f32) {
+        (
+            (self.src_x0 as f32) + ax * self.scale_x,
+            (self.src_y0 as f32) + (ay - self.y_offset) * self.scale_y,
+        )
+    }
+}
+
 /// Prépare le tenseur `1280×256` nettoyé pour `homr` :
 /// - Coupe verticalement sur les coutures blanches inter-portées (`compute_staff_crop_bounds`).
-/// - Ajoute des marges latérales blanches propres (`1.5 × unit`) à gauche/droite pour exclure
-///   totalement les accolades chorales `[` / `{` et les noms de pupitres.
+/// - Recadre horizontalement au ras de la portée (`staff.x_min..staff.x_max`) pour exclure
+///   totalement les accolades chorales `[` / `{` et noms de pupitres tout en maximisant
+///   la résolution des têtes de notes dans le canevas `1280×256`.
 /// - Supprime les prolongements verticaux de la barre de système au-dessus de `y_top` et
 ///   en dessous de `y_bottom` sur le bord gauche de la portée.
 fn prepare_clean_staff_tensor(
@@ -1082,17 +1112,14 @@ fn prepare_clean_staff_tensor(
     page_height: u32,
     staves: &[DetectedStaff],
     staff_idx: usize,
-) -> Vec<f32> {
+) -> (Vec<f32>, StaffCanvasTransform) {
     let staff = &staves[staff_idx];
-    let unit = staff.unit_size();
     let (_, y_min, _, y_max) =
         compute_staff_crop_bounds(page_gray, page_width, page_height, staves, staff_idx);
 
-    let pad_lr = (1.5 * unit).round().max(4.0) as u32;
     let src_x0 = staff.x_min.saturating_sub(1).min(page_width.saturating_sub(1));
     let src_x1 = (staff.x_max + 2).min(page_width).max(src_x0 + 1);
-    let content_w = src_x1 - src_x0;
-    let crop_w = content_w + 2 * pad_lr;
+    let crop_w = src_x1 - src_x0;
     let crop_h = y_max.saturating_sub(y_min).max(1);
 
     let mut clean_buf = vec![255u8; (crop_w as usize) * (crop_h as usize)];
@@ -1106,17 +1133,354 @@ fn prepare_clean_staff_tensor(
         let is_outside_staff_y =
             src_y + 2 < staff.y_top || src_y > staff.y_bottom + 2;
 
-        for cx in 0..content_w {
+        for cx in 0..crop_w {
             // Coupe les prolongements verticaux de la barre de liaison inter-portées sur le bord gauche.
             if is_outside_staff_y && cx <= 6 {
                 continue;
             }
             let src_x = (src_x0 + cx) as usize;
-            clean_buf[dst_row + (pad_lr + cx) as usize] = page_gray[src_row + src_x];
+            clean_buf[dst_row + (cx as usize)] = page_gray[src_row + src_x];
         }
     }
 
-    prepare_staff_tensor(&clean_buf, crop_w, crop_h, 0, 0, crop_w, crop_h)
+    // Reproduit le ratio exact de `prepare_staff_tensor` pour la rétro-projection des coordonnées d'attention.
+    let tr_ratio = 256.0_f32 / 1280.0_f32;
+    let crop_ratio = (crop_h as f32) / (crop_w as f32);
+    let (new_w, new_h) = if crop_ratio > tr_ratio {
+        (
+            ((crop_w as f32 / crop_h as f32) * 256.0).round().clamp(1.0, 1280.0),
+            256.0_f32,
+        )
+    } else {
+        (
+            1280.0_f32,
+            ((crop_h as f32 / crop_w as f32) * 1280.0).round().clamp(1.0, 256.0),
+        )
+    };
+    let y_offset = ((256.0 - new_h) / 2.0).floor();
+    let xform = StaffCanvasTransform {
+        src_x0,
+        src_y0: y_min,
+        scale_x: (crop_w as f32) / new_w,
+        scale_y: (crop_h as f32) / new_h,
+        y_offset,
+    };
+
+    let tensor = prepare_staff_tensor(&clean_buf, crop_w, crop_h, 0, 0, crop_w, crop_h);
+    (tensor, xform)
+}
+
+/// Vérifie la cohérence visuelle entre la hauteur prédite par le Transformer `homr` et
+/// la position réelle de la tête de note noire sur le raster 300 DPI (via les coordonnées
+/// d'attention `(x, y)` + les 5 lignes de portée détectées).
+///
+/// Corrige en particulier les dérives de clef (ex. notes graves en clef de Fa lues en clef de Sol
+/// comme `D4#` ou `C5#` dans le vide au-dessus de la portée alors que la tête de note réelle
+/// se trouve sous la ligne 1 en `F2#`).
+fn verify_and_correct_note_pitches_from_pixels(
+    page_gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    staff: &DetectedStaff,
+    xform: &StaffCanvasTransform,
+    symbols: &mut [DecodedSymbol],
+) {
+    let unit = staff.unit_size();
+    if unit < 6.0 || symbols.is_empty() {
+        return;
+    }
+
+    // Identifie les symboles faisant partie d'un accord (plusieurs têtes à la même abscisse) pour ne pas y toucher.
+    let mut is_in_chord = vec![false; symbols.len()];
+    for i in 0..symbols.len() {
+        if symbols[i].rhythm == "chord" {
+            if i > 0 {
+                is_in_chord[i - 1] = true;
+            }
+            if i + 1 < symbols.len() {
+                is_in_chord[i + 1] = true;
+            }
+        }
+    }
+
+    // Indice diatonique de la ligne 1 (bas de portée) selon la clef courante :
+    // G2 -> E4 (30), F4 -> G2 (18), C3 -> F3 (24), C4 -> D3 (22).
+    let mut bottom_line_diatonic: Option<i32> = None;
+    let mut key_fifths: i8 = 0;
+
+    for i in 0..symbols.len() {
+        let tok = symbols[i].rhythm.as_str();
+        if let Some(d) = clef_bottom_line_diatonic(tok) {
+            bottom_line_diatonic = Some(d);
+            continue;
+        }
+        if let Some(k) = tok.strip_prefix("keySignature_") {
+            if let Ok(f) = k.parse::<i8>() {
+                key_fifths = f.clamp(-7, 7);
+            }
+            continue;
+        }
+        if is_in_chord[i] || !is_filled_note_rhythm(tok) {
+            continue;
+        }
+
+        let Some(base_diatonic) = bottom_line_diatonic else {
+            continue;
+        };
+        let Some((ax, ay)) = symbols[i].attention else {
+            continue;
+        };
+        let Some((pred_step, pred_oct)) = parse_simple_pitch(&symbols[i].pitch) else {
+            continue;
+        };
+
+        let (px, py) = xform.canvas_to_page(ax, ay);
+        if px < (staff.x_min as f32) || px > (staff.x_max as f32) {
+            continue;
+        }
+
+        let pred_diatonic = diatonic_index(pred_step, pred_oct);
+        let pred_half_step = pred_diatonic - base_diatonic;
+        let attn_half_step = ((staff.y_bottom as f32) - py) / (unit * 0.5);
+
+        // N'intervient que sur une incohérence verticale manifeste entre la hauteur prédite
+        // et la zone d'attention réelle (>= 4.8 demi-interlignes = >= 2.4 interlignes complets,
+        // typique d'une dérive de clef Fa -> Sol comme `D4#` / `C5#` au lieu de `F2#`).
+        if ((pred_half_step as f32) - attn_half_step).abs() < 4.8 {
+            continue;
+        }
+
+        let y_pred = (staff.y_bottom as f32) - (pred_half_step as f32) * (unit * 0.5);
+        let pred_fill = best_notehead_fill_at_y(
+            page_gray,
+            page_width,
+            page_height,
+            px,
+            y_pred,
+            unit,
+            1.25 * unit,
+        );
+
+        // Si une vraie tête de note noire est présente là où `homr` a prédit, on conserve tel quel.
+        if pred_fill >= 0.42 {
+            continue;
+        }
+
+        // Aucune tête de note à la hauteur prédite : recherche locale autour de `attn_y` (±4 demi-interlignes).
+        let center_step = attn_half_step.round() as i32;
+        let min_step = (center_step - 4).max(-6);
+        let max_step = (center_step + 4).min(14);
+
+        let mut best_step: Option<i32> = None;
+        let mut best_fill = 0.0_f32;
+        let mut best_score = f32::NEG_INFINITY;
+
+        for s in min_step..=max_step {
+            let cand_y = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+            let fill = best_notehead_fill_at_y(
+                page_gray,
+                page_width,
+                page_height,
+                px,
+                cand_y,
+                unit,
+                1.50 * unit,
+            );
+            if fill < 0.52 {
+                continue;
+            }
+            let score = fill - 0.012 * ((s as f32) - attn_half_step).abs();
+            if score > best_score {
+                best_score = score;
+                best_fill = fill;
+                best_step = Some(s);
+            }
+        }
+
+        if let Some(s) = best_step {
+            if s != pred_half_step && best_fill >= pred_fill + 0.20 {
+                let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
+                symbols[i].pitch = format!("{new_step}{new_oct}");
+                // Réaligne `lift` sur l'armure courante (évite qu'un `#` hérité de la fausse hauteur ne subsiste).
+                symbols[i].lift = key_signature_lift_str(key_fifths, new_step).to_string();
+            }
+        }
+    }
+}
+
+fn is_filled_note_rhythm(tok: &str) -> bool {
+    let Some(kern) = tok.strip_prefix("note_") else {
+        return false;
+    };
+    if kern.contains('G') {
+        return false;
+    }
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    matches!(digits.parse::<u32>(), Ok(n) if n >= 4)
+}
+
+fn clef_bottom_line_diatonic(tok: &str) -> Option<i32> {
+    let rest = tok.strip_prefix("clef_")?;
+    let base = rest
+        .strip_suffix("_8vb")
+        .or_else(|| rest.strip_suffix("_8va"))
+        .unwrap_or(rest);
+    match base {
+        "G2" => Some(diatonic_index('E', 4)),
+        "G1" => Some(diatonic_index('G', 4)),
+        "F4" => Some(diatonic_index('G', 2)),
+        "F3" => Some(diatonic_index('B', 2)),
+        "C1" => Some(diatonic_index('C', 4)),
+        "C2" => Some(diatonic_index('A', 3)),
+        "C3" => Some(diatonic_index('F', 3)),
+        "C4" => Some(diatonic_index('D', 3)),
+        _ => None,
+    }
+}
+
+fn diatonic_index(step: char, octave: i32) -> i32 {
+    let offset = match step {
+        'C' => 0,
+        'D' => 1,
+        'E' => 2,
+        'F' => 3,
+        'G' => 4,
+        'A' => 5,
+        'B' => 6,
+        _ => 0,
+    };
+    octave * 7 + offset
+}
+
+fn diatonic_to_pitch(idx: i32) -> (char, i32) {
+    let oct = idx.div_euclid(7);
+    let step = match idx.rem_euclid(7) {
+        0 => 'C',
+        1 => 'D',
+        2 => 'E',
+        3 => 'F',
+        4 => 'G',
+        5 => 'A',
+        _ => 'B',
+    };
+    (step, oct)
+}
+
+fn parse_simple_pitch(tok: &str) -> Option<(char, i32)> {
+    let mut chars = tok.chars();
+    let step = chars.next()?;
+    if !matches!(step, 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G') {
+        return None;
+    }
+    let oct = chars.as_str().parse::<i32>().ok()?;
+    Some((step, oct))
+}
+
+fn key_signature_lift_str(fifths: i8, step: char) -> &'static str {
+    const SHARPS: [char; 7] = ['F', 'C', 'G', 'D', 'A', 'E', 'B'];
+    const FLATS: [char; 7] = ['B', 'E', 'A', 'D', 'G', 'C', 'F'];
+    if fifths > 0 {
+        let n = (fifths as usize).min(7);
+        if SHARPS[..n].contains(&step) {
+            return "#";
+        }
+    } else if fifths < 0 {
+        let n = ((-fifths) as usize).min(7);
+        if FLATS[..n].contains(&step) {
+            return "b";
+        }
+    }
+    "_"
+}
+
+/// Évalue la densité d'encre d'une tête de note pleine (ovale compact `0.38u × 0.28u`) autour de `(px, py)`,
+/// en pénalisant les barres de ligature horizontales continues qui s'étendent des deux côtés.
+fn best_notehead_fill_at_y(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    px: f32,
+    py: f32,
+    unit: f32,
+    dx_max: f32,
+) -> f32 {
+    let rx = (0.38 * unit).max(2.0);
+    let ry = (0.28 * unit).max(2.0);
+    let rx_i = rx.ceil() as i32;
+    let ry_i = ry.ceil() as i32;
+    let step_x = (unit * 0.18).max(1.5);
+    let y_center = py.round() as i32;
+
+    if y_center - ry_i < 0 || y_center + ry_i >= (h as i32) {
+        return 0.0;
+    }
+
+    let mut best = 0.0_f32;
+    let mut dx = -dx_max;
+    while dx <= dx_max + 0.1 {
+        let cx = (px + dx).round() as i32;
+        if cx - rx_i >= 0 && cx + rx_i < (w as i32) {
+            for dy_off in [-1i32, 0, 1] {
+                let cy = y_center + dy_off;
+                if cy - ry_i < 0 || cy + ry_i >= (h as i32) {
+                    continue;
+                }
+                let mut total = 0u32;
+                let mut dark = 0u32;
+                for oy in -ry_i..=ry_i {
+                    let ny = (oy as f32) / ry;
+                    let row = ((cy + oy) as usize) * (w as usize);
+                    for ox in -rx_i..=rx_i {
+                        let nx = (ox as f32) / rx;
+                        if nx * nx + ny * ny <= 1.0 {
+                            total += 1;
+                            if gray[row + ((cx + ox) as usize)] < 175 {
+                                dark += 1;
+                            }
+                        }
+                    }
+                }
+                if total == 0 {
+                    continue;
+                }
+                let fill = (dark as f32) / (total as f32);
+                if fill > best {
+                    // Écarte les ligatures horizontales épaisses (même aux extrémités d'une ligature de 2 croches) :
+                    // une ligature reste épaisse (>= 4 px en hauteur) loin à gauche OU loin à droite.
+                    let is_thick_beam_side = |dir: i32| -> bool {
+                        let d1 = (0.85 * unit).round() as i32;
+                        let d2 = (1.35 * unit).round() as i32;
+                        let mut thick_cols = 0u32;
+                        let mut checked = 0u32;
+                        let mut d = d1;
+                        while d <= d2 {
+                            let sx = (cx + dir * d).clamp(0, w as i32 - 1) as usize;
+                            let mut col_dark = 0u32;
+                            for oy in -3i32..=3 {
+                                let r = ((cy + oy).clamp(0, h as i32 - 1) as usize) * (w as usize);
+                                if gray[r + sx] < 150 {
+                                    col_dark += 1;
+                                }
+                            }
+                            if col_dark >= 4 {
+                                thick_cols += 1;
+                            }
+                            checked += 1;
+                            d += 2;
+                        }
+                        checked > 0 && thick_cols * 4 >= checked * 3
+                    };
+                    if is_thick_beam_side(-1) || is_thick_beam_side(1) {
+                        continue;
+                    }
+                    best = fill;
+                }
+            }
+        }
+        dx += step_x;
+    }
+
+    best
 }
 
 /// Recherche la ligne horizontale la plus blanche entre la portée supérieure (`prev_bottom`)
@@ -1458,5 +1822,94 @@ mod tests {
         assert_eq!(staves[0].line_ys.len(), 5);
         assert!((staves[0].y_top as i32 - 100).abs() <= 2);
         assert!((staves[0].y_bottom as i32 - 168).abs() <= 2);
+    }
+
+    #[test]
+    fn pixel_grounder_corrects_bass_clef_drift_without_touching_valid_notes() {
+        // Portée clef de Fa (lignes y = 100, 120, 140, 160, 180 -> unit = 20, 1 demi-interligne = 10 px).
+        let w = 400u32;
+        let h = 260u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for ly in [100u32, 120, 140, 160, 180] {
+            for x in 20..380 {
+                gray[(ly * w + x) as usize] = 20;
+            }
+        }
+        // Dessine 2 vraies têtes de notes pleines :
+        // 1) D3 sur la ligne centrale (x=150, y=140, step=+4)
+        // 2) F2 sous la ligne 1 (x=250, y=190, step=-1)
+        for &(cx, cy) in &[(150i32, 140i32), (250i32, 190i32)] {
+            for oy in -8i32..=8 {
+                for ox in -10i32..=10 {
+                    let nx = (ox as f32) / 9.5;
+                    let ny = (oy as f32) / 7.5;
+                    if nx * nx + ny * ny <= 1.0 {
+                        gray[((cy + oy) as u32 * w + (cx + ox) as u32) as usize] = 10;
+                    }
+                }
+            }
+        }
+
+        let staff = DetectedStaff {
+            x_min: 20,
+            x_max: 380,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+
+        let mut syms = vec![
+            DecodedSymbol {
+                rhythm: "clef_F4".to_string(),
+                pitch: "_".to_string(),
+                lift: "_".to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: Some((30.0, 120.0)),
+            },
+            DecodedSymbol {
+                rhythm: "keySignature_3".to_string(),
+                pitch: ".".to_string(),
+                lift: ".".to_string(),
+                position: ".".to_string(),
+                articulation: ".".to_string(),
+                slur: ".".to_string(),
+                attention: None,
+            },
+            // Note valide D3 (doit rester intacte)
+            DecodedSymbol {
+                rhythm: "note_8".to_string(),
+                pitch: "D3".to_string(),
+                lift: "_".to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: Some((150.0, 142.0)),
+            },
+            // Dérive de clef Fa -> Sol : `D4#` prédit au-dessus de la portée alors que la tête est en `F2#`
+            DecodedSymbol {
+                rhythm: "note_8".to_string(),
+                pitch: "D4".to_string(),
+                lift: "#".to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: Some((252.0, 184.0)),
+            },
+        ];
+
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms);
+        assert_eq!(syms[2].pitch, "D3");
+        assert_eq!(syms[2].lift, "_");
+        assert_eq!(syms[3].pitch, "F2");
+        assert_eq!(syms[3].lift, "#");
     }
 }

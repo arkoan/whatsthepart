@@ -60,6 +60,8 @@ pub struct DecodedSymbol {
     pub position: String,
     pub articulation: String,
     pub slur: String,
+    /// Coordonnées `(x, y)` prédites par la tête d'attention dans le canevas `1280×256`.
+    pub attention: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +571,7 @@ impl HomrOnnxSession {
             let next_pos = argmax_last_step(&outputs["out_positions"], 0)?;
             let next_art = argmax_last_step(&outputs["out_articulations"], 0)?;
             let next_slur = argmax_last_step(&outputs["out_slurs"], 0)?;
+            let attention = extract_attention_xy(&outputs["attention"]);
 
             if next_rhythm as i64 == EOS_TOKEN {
                 break;
@@ -591,6 +594,7 @@ impl HomrOnnxSession {
                 position,
                 articulation: HomrVocabulary::lookup(&self.vocab.articulation, next_art),
                 slur: HomrVocabulary::lookup(&self.vocab.slur, next_slur),
+                attention,
             });
 
             cur_rhythm = next_rhythm as i64;
@@ -628,6 +632,20 @@ fn argmax_last_step(value: &DynValue, start_idx: usize) -> Result<usize, String>
         }
     }
     Ok(best_idx)
+}
+
+fn extract_attention_xy(value: &DynValue) -> Option<(f32, f32)> {
+    let (_, data) = value.try_extract_tensor::<f32>().ok()?;
+    if data.len() < 2 {
+        return None;
+    }
+    let x = data[data.len() - 2];
+    let y = data[data.len() - 1];
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
 }
 
 /// Télécharge en une fois les deux modèles ONNX `homr` (`encoder.onnx` + `decoder.onnx`)

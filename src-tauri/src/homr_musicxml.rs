@@ -1114,6 +1114,7 @@ mod tests {
             position: "upper".to_string(),
             articulation: "_".to_string(),
             slur: "_".to_string(),
+            attention: None,
         }
     }
 
