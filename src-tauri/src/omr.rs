@@ -167,7 +167,12 @@ impl OmrBackend for LocalOnnxOmrBackend {
             };
 
             for system in &page_systems {
-                for (slot_in_system, &staff_idx) in system.iter().enumerate() {
+                // 1. Reconnaît toutes les portées du système + détecte leurs barres de mesure visuelles.
+                let mut sys_decoded: Vec<Vec<DecodedSymbol>> = Vec::with_capacity(system.len());
+                let mut sys_xforms: Vec<StaffCanvasTransform> = Vec::with_capacity(system.len());
+                let mut sys_pix_bars: Vec<Vec<u32>> = Vec::with_capacity(system.len());
+
+                for &staff_idx in system {
                     processed_staves += 1;
                     let pct = 45 + ((processed_staves * 48) / total_staves.max(1)) as u8;
                     on_progress(OmrProgressEvent {
@@ -189,19 +194,57 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         staff_idx,
                     );
 
-                    let mut decoded = session.predict_staff(tensor)?;
+                    let decoded = session.predict_staff(tensor)?;
                     if let Some(inferred) = infer_staff_expected_measure_ticks(&decoded) {
                         expected_measure_ticks = inferred;
                     }
-                    verify_and_correct_note_pitches_from_pixels(
+                    let pix_bars = detect_internal_barlines_on_staff(
                         &page.gray,
                         page.width,
                         page.height,
                         &page.staves[staff_idx],
-                        &canvas_xform,
-                        &mut decoded,
+                    );
+
+                    sys_decoded.push(decoded);
+                    sys_xforms.push(canvas_xform);
+                    sys_pix_bars.push(pix_bars);
+                }
+
+                // 2. Verrouille le nombre de mesures consensuel du système entre toutes les voix SATB
+                //    pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
+                //    tout le reste du morceau.
+                let (consensus_m, consensus_bars) =
+                    compute_system_consensus_barlines(&sys_decoded, &sys_pix_bars);
+
+                for (slot_in_system, &staff_idx) in system.iter().enumerate() {
+                    let staff = &page.staves[staff_idx];
+                    let decoded = &mut sys_decoded[slot_in_system];
+                    let xform = &sys_xforms[slot_in_system];
+
+                    reconcile_staff_measure_count(
+                        decoded,
+                        xform,
+                        staff,
+                        &consensus_bars,
+                        consensus_m,
                         expected_measure_ticks,
                     );
+
+                    verify_and_correct_note_pitches_from_pixels(
+                        &page.gray,
+                        page.width,
+                        page.height,
+                        staff,
+                        xform,
+                        decoded,
+                        expected_measure_ticks,
+                        if consensus_bars.len() + 1 == consensus_m {
+                            Some(consensus_bars.as_slice())
+                        } else {
+                            None
+                        },
+                    );
+
                     let voice_idx = slot_in_system.min(voice_count - 1);
                     if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
                         let ends_with_barline = part_symbols[voice_idx]
@@ -220,7 +263,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                             });
                         }
                     }
-                    part_symbols[voice_idx].append(&mut decoded);
+                    part_symbols[voice_idx].append(decoded);
                 }
             }
         }
@@ -1191,6 +1234,7 @@ fn verify_and_correct_note_pitches_from_pixels(
     xform: &StaffCanvasTransform,
     symbols: &mut Vec<DecodedSymbol>,
     expected_measure_ticks: u32,
+    override_internal_bars: Option<&[u32]>,
 ) {
     let unit = staff.unit_size();
     if unit < 6.0 || symbols.is_empty() {
@@ -1221,6 +1265,7 @@ fn verify_and_correct_note_pitches_from_pixels(
         symbols,
         &is_in_chord,
         expected_measure_ticks,
+        override_internal_bars,
     );
 
     // Recalcule `is_in_chord` si des notes manquantes ont été insérées par la passe 0.
@@ -1347,6 +1392,7 @@ fn verify_and_correct_note_pitches_from_pixels(
                         page_gray,
                         page_width,
                         page_height,
+                        staff,
                         swap_cx,
                         swap_y,
                         unit,
@@ -1362,19 +1408,31 @@ fn verify_and_correct_note_pitches_from_pixels(
             continue;
         }
 
-        // Fallback pour les notes blanches/rondes (`note_2`, `note_1`) lors d'une dérive majeure de clef
-        // (ex. `D3` en clef de Sol au lieu de `B4`, ou `D5#` en clef de Fa au lieu de `F#3`).
+        // Fallback pour les notes blanches/rondes (`note_2`, `note_1`) :
+        // 1) corrige les dérives majeures de clef (`D3` au lieu de `B4`, `D5#` au lieu de `F#3`),
+        // 2) vérifie aussi les altérations hors armure (ex. bécarre fantôme sur une ronde `G♮4` -> `G♯4` en mes. 24).
         if is_hollow {
-            if is_extreme_off_staff || (vertical_mismatch >= 4.5 && (pred_half_step < -5 || pred_half_step > 13)) {
-                let (pred_ring, _) = best_hollow_ring_at_y(
-                    page_gray,
-                    page_width,
-                    page_height,
-                    px,
-                    y_pred,
-                    unit,
-                    1.35 * unit,
-                );
+            let mut hollow_cx = px;
+            let mut hollow_cy = y_pred;
+            let mut hollow_step = cur_step;
+            let mut hollow_pitch_corrected = false;
+
+            let (pred_ring, pred_ring_cx) = best_hollow_ring_at_y(
+                page_gray,
+                page_width,
+                page_height,
+                px,
+                y_pred,
+                unit,
+                2.0 * unit,
+            );
+            if pred_ring >= 0.45 {
+                hollow_cx = pred_ring_cx;
+            }
+
+            if is_extreme_off_staff
+                || (vertical_mismatch >= 4.5 && (pred_half_step < -5 || pred_half_step > 13))
+            {
                 if pred_ring < 0.45 {
                     let center_step = if is_extreme_off_staff {
                         if pred_half_step < -6 {
@@ -1416,23 +1474,39 @@ fn verify_and_correct_note_pitches_from_pixels(
                         if s != pred_half_step && best_ring >= pred_ring + 0.18 {
                             let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
                             symbols[i].pitch = format!("{new_step}{new_oct}");
-                            let new_cy = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
-                            let has_glyph = has_printed_accidental_left_of(
-                                page_gray,
-                                page_width,
-                                page_height,
-                                best_cx,
-                                new_cy,
-                                unit,
-                            );
-                            if !has_glyph && !measure_printed_accidentals.contains(&new_step) {
-                                symbols[i].lift =
-                                    key_signature_lift_str(key_fifths, new_step).to_string();
-                            } else if has_glyph {
-                                measure_printed_accidentals.insert(new_step);
-                            }
+                            hollow_step = new_step;
+                            hollow_cx = best_cx;
+                            hollow_cy = (staff.y_bottom as f32) - (s as f32) * (unit * 0.5);
+                            hollow_pitch_corrected = true;
                         }
                     }
+                }
+            }
+
+            // Passe B sur blanches/rondes : vérifie qu'une altération contredisant l'armure est bien imprimée.
+            let key_lift = key_signature_lift_str(key_fifths, hollow_step);
+            let cur_lift = symbols[i].lift.as_str();
+            let contradicts_key = match cur_lift {
+                "#" | "##" | "b" | "bb" => cur_lift != key_lift,
+                "N" | "_" | "." => key_lift != "_",
+                _ => false,
+            };
+            if (hollow_pitch_corrected || contradicts_key)
+                && !measure_printed_accidentals.contains(&hollow_step)
+            {
+                let has_glyph = has_printed_accidental_left_of(
+                    page_gray,
+                    page_width,
+                    page_height,
+                    staff,
+                    hollow_cx,
+                    hollow_cy,
+                    unit,
+                );
+                if has_glyph {
+                    measure_printed_accidentals.insert(hollow_step);
+                } else {
+                    symbols[i].lift = key_lift.to_string();
                 }
             }
             continue;
@@ -1450,21 +1524,23 @@ fn verify_and_correct_note_pitches_from_pixels(
         let mut note_cy = y_pred;
         let mut pitch_was_corrected = false;
 
-        // Passe A : corrige les dérives majeures de clef (>= 4.5 demi-interlignes ou note hors portée
-        // à ±4 lignes supplémentaires sans aucune tête de note noire à la hauteur prédite).
-        if (vertical_mismatch >= 4.5 || is_extreme_off_staff) && pred_fill < 0.42 {
-            let center_step = if is_extreme_off_staff && vertical_mismatch < 4.5 {
-                if pred_half_step < -6 {
-                    pred_half_step + 12
-                } else {
-                    pred_half_step - 12
-                }
+        // Passe A : corrige les dérives majeures de clef (>= 4.5 demi-interlignes) ou les notes
+        // projetées hors portée (±4 lignes supplémentaires, dont `y_pred` tombe souvent dans les
+        // paroles de la portée voisine).
+        let can_try_clef_fix = (vertical_mismatch >= 4.5 && pred_fill < 0.42)
+            || (is_extreme_off_staff && (pred_fill < 0.42 || vertical_mismatch >= 4.5));
+        if can_try_clef_fix {
+            let swap_step = if pred_half_step < -6 {
+                pred_half_step + 12
             } else {
-                attn_half_step.round() as i32
+                pred_half_step - 12
             };
-            let min_step = (center_step - 4).max(-6);
-            let max_step = (center_step + 4).min(14);
-            let dx_search = if is_extreme_off_staff { 2.40 * unit } else { 1.50 * unit };
+            let (min_step, max_step, ref_step, dx_search) = if is_extreme_off_staff {
+                (-3, 11, swap_step as f32, 3.2 * unit)
+            } else {
+                let c = attn_half_step.round() as i32;
+                ((c - 4).max(-6), (c + 4).min(14), attn_half_step, 1.50 * unit)
+            };
 
             let mut best: Option<(i32, f32, f32, f32)> = None; // (step, score, fill, cx)
             for s in min_step..=max_step {
@@ -1481,11 +1557,6 @@ fn verify_and_correct_note_pitches_from_pixels(
                 if fill < 0.52 {
                     continue;
                 }
-                let ref_step = if is_extreme_off_staff && vertical_mismatch < 4.5 {
-                    center_step as f32
-                } else {
-                    attn_half_step
-                };
                 let score = fill - 0.012 * ((s as f32) - ref_step).abs();
                 if best.map(|b| score > b.1).unwrap_or(true) {
                     best = Some((s, score, fill, cx));
@@ -1493,7 +1564,12 @@ fn verify_and_correct_note_pitches_from_pixels(
             }
 
             if let Some((s, _, best_fill, best_cx)) = best {
-                if s != pred_half_step && best_fill >= pred_fill + 0.20 {
+                let beats_pred = if is_extreme_off_staff && vertical_mismatch >= 4.5 {
+                    best_fill >= 0.72
+                } else {
+                    best_fill >= pred_fill + 0.20
+                };
+                if s != pred_half_step && beats_pred {
                     let (new_step, new_oct) = diatonic_to_pitch(base_diatonic + s);
                     cur_step = new_step;
                     symbols[i].pitch = format!("{new_step}{new_oct}");
@@ -1524,6 +1600,7 @@ fn verify_and_correct_note_pitches_from_pixels(
                     page_gray,
                     page_width,
                     page_height,
+                    staff,
                     note_cx,
                     note_cy,
                     unit,
@@ -1560,6 +1637,17 @@ fn is_half_note_rhythm(tok: &str) -> bool {
     }
     let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits == "2"
+}
+
+fn is_whole_note_rhythm(tok: &str) -> bool {
+    let Some(kern) = tok.strip_prefix("note_") else {
+        return false;
+    };
+    if kern.contains('G') {
+        return false;
+    }
+    let digits: String = kern.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits == "1"
 }
 
 fn is_hollow_note_rhythm(tok: &str) -> bool {
@@ -1742,12 +1830,13 @@ fn best_notehead_fill_at_y(
 
 /// Vérifie la présence visuelle d'un signe d'altération imprimé (`♮`, `♯`, `♭`) immédiatement
 /// à gauche d'une tête de note `(note_cx, note_cy)` : un glyphe d'altération comporte au moins
-/// une colonne avec un trait vertical continu d'au moins `0.70 × unit` de hauteur (les lignes
-/// horizontales de portée ne faisant que ~2–3 px d'épaisseur).
+/// une colonne avec un trait vertical continu d'au moins `0.65 × unit` de hauteur, SANS être
+/// une barre de mesure verticale traversant les 5 lignes de la portée.
 fn has_printed_accidental_left_of(
     gray: &[u8],
     w: u32,
     h: u32,
+    staff: &DetectedStaff,
     note_cx: f32,
     note_cy: f32,
     unit: f32,
@@ -1762,6 +1851,9 @@ fn has_printed_accidental_left_of(
 
     let min_vertical_run = (0.65 * unit).round().max(6.0) as usize;
     let pw = w as usize;
+    let sy0 = (staff.y_top as usize).min(h as usize - 1);
+    let sy1 = (staff.y_bottom as usize).min(h as usize - 1);
+    let staff_span = sy1.saturating_sub(sy0) + 1;
 
     for x in x0..=x1 {
         let mut cur_run = 0usize;
@@ -1777,6 +1869,18 @@ fn has_printed_accidental_left_of(
             }
         }
         if max_run >= min_vertical_run {
+            // Exclut les barres de mesure verticales (trait sombre traversant >= 85% des 5 lignes).
+            if staff_span >= 12 {
+                let mut staff_dark = 0usize;
+                for y in sy0..=sy1 {
+                    if gray[y * pw + x] < 170 {
+                        staff_dark += 1;
+                    }
+                }
+                if staff_dark * 100 >= staff_span * 85 {
+                    continue;
+                }
+            }
             return true;
         }
     }
@@ -1973,6 +2077,322 @@ fn transfer_slur_beam_on_drop(symbols: &mut [DecodedSymbol], drop_idx: usize, ke
     }
 }
 
+/// Compte le nombre de mesures non vides dans une séquence décodée `homr` d'une portée.
+fn count_decoded_measures(symbols: &[DecodedSymbol]) -> usize {
+    let mut count = 0usize;
+    let mut saw_timed = false;
+    for sym in symbols {
+        let tok = sym.rhythm.as_str();
+        if tok.contains("barline") || tok.contains("repeat") {
+            if saw_timed {
+                count += 1;
+                saw_timed = false;
+            }
+        } else if tok.starts_with("note_") || tok.starts_with("rest_") {
+            saw_timed = true;
+        }
+    }
+    if saw_timed {
+        count += 1;
+    }
+    count.max(1)
+}
+
+/// Calcule par vote majoritaire le nombre consensuel de mesures d'un système SATB ainsi que
+/// les abscisses médianes des barres de mesure internes (poids 2 pour les barres visuelles du
+/// raster 300 DPI, poids 1 pour le comptage `homr` de chaque voix).
+fn compute_system_consensus_barlines(
+    sys_decoded: &[Vec<DecodedSymbol>],
+    sys_pix_bars: &[Vec<u32>],
+) -> (usize, Vec<u32>) {
+    let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for bars in sys_pix_bars {
+        *votes.entry(bars.len() + 1).or_insert(0) += 2;
+    }
+    for syms in sys_decoded {
+        let c = count_decoded_measures(syms);
+        *votes.entry(c).or_insert(0) += 1;
+    }
+
+    let consensus_m = votes
+        .into_iter()
+        .max_by(|(m_a, w_a), (m_b, w_b)| w_a.cmp(w_b).then_with(|| m_a.cmp(m_b)))
+        .map(|(m, _)| m)
+        .unwrap_or(1)
+        .max(1);
+
+    let need_bars = consensus_m.saturating_sub(1);
+    if need_bars == 0 {
+        return (consensus_m, Vec::new());
+    }
+
+    let matching: Vec<&Vec<u32>> = sys_pix_bars
+        .iter()
+        .filter(|b| b.len() == need_bars)
+        .collect();
+    if matching.is_empty() {
+        return (consensus_m, Vec::new());
+    }
+
+    let mut median_bars = Vec::with_capacity(need_bars);
+    for b_idx in 0..need_bars {
+        let mut xs: Vec<u32> = matching.iter().map(|b| b[b_idx]).collect();
+        xs.sort_unstable();
+        median_bars.push(xs[xs.len() / 2]);
+    }
+    (consensus_m, median_bars)
+}
+
+fn make_barline_symbol() -> DecodedSymbol {
+    DecodedSymbol {
+        rhythm: "barline".to_string(),
+        pitch: ".".to_string(),
+        lift: ".".to_string(),
+        position: ".".to_string(),
+        articulation: ".".to_string(),
+        slur: ".".to_string(),
+        attention: None,
+    }
+}
+
+fn make_whole_rest_symbol() -> DecodedSymbol {
+    DecodedSymbol {
+        rhythm: "rest_1".to_string(),
+        pitch: ".".to_string(),
+        lift: ".".to_string(),
+        position: ".".to_string(),
+        articulation: ".".to_string(),
+        slur: ".".to_string(),
+        attention: None,
+    }
+}
+
+/// Aligne le nombre de mesures d'une portée sur le consensus du système (`target_m`) :
+/// - Si `homr` a oublié une ou plusieurs barres (`cur_m < target_m`, ex. Basse mes. 21-22),
+///   insère la barre manquante au croisement exact de la barre visuelle du système (via `attention_x`)
+///   ou à la frontière de durée `expected_measure_ticks`, ou ajoute une mesure de silence si une
+///   tranche visuelle entière a été omise.
+/// - Si `homr` a halluciné une barre en trop (`cur_m > target_m`), fusionne les deux demi-mesures
+///   dont la somme est la plus proche de `expected_measure_ticks`.
+fn reconcile_staff_measure_count(
+    symbols: &mut Vec<DecodedSymbol>,
+    xform: &StaffCanvasTransform,
+    staff: &DetectedStaff,
+    consensus_bars: &[u32],
+    target_m: usize,
+    expected_measure_ticks: u32,
+) {
+    let target_ticks = if expected_measure_ticks >= 48 {
+        expected_measure_ticks
+    } else {
+        192
+    };
+    let unit = staff.unit_size();
+
+    // 1. Cas `homr` a oublié au moins une barre de mesure -> scission guidée par les barres visuelles.
+    let mut safety = 0usize;
+    while count_decoded_measures(symbols) < target_m && safety < 8 {
+        safety += 1;
+        // Identifie les plages de chaque mesure actuelle dans `symbols`.
+        let mut measure_spans: Vec<(usize, usize, u32)> = Vec::new();
+        let mut start = 0usize;
+        let mut ticks = 0u32;
+        let mut saw_timed = false;
+        let mut next_chord = false;
+
+        for (i, sym) in symbols.iter().enumerate() {
+            let tok = sym.rhythm.as_str();
+            if tok == "chord" {
+                next_chord = true;
+                continue;
+            }
+            if tok.contains("barline") || tok.contains("repeat") {
+                if saw_timed {
+                    measure_spans.push((start, i, ticks));
+                    saw_timed = false;
+                    ticks = 0;
+                    next_chord = false;
+                }
+                start = i + 1;
+                continue;
+            }
+            if tok.starts_with("note_") || tok.starts_with("rest_") {
+                saw_timed = true;
+                if !next_chord {
+                    ticks += symbol_duration_ticks(tok, target_ticks);
+                }
+                next_chord = false;
+            }
+        }
+        if saw_timed {
+            measure_spans.push((start, symbols.len(), ticks));
+        }
+
+        // Priorité A : cherche une mesure dont les coordonnées `attention_x` franchissent une barre consensuelle `bar_x`.
+        let mut best_split: Option<(usize, i32)> = None; // (insert_idx, score)
+        if !consensus_bars.is_empty() {
+            for &(s, e, m_ticks) in &measure_spans {
+                // Collecte les symboles chronologiques (hors accords secondaires) avec leur abscisse page `px`.
+                let mut timed_with_x: Vec<(usize, f32, u32)> = Vec::new();
+                let mut cum_t = 0u32;
+                let mut is_ch = false;
+                for idx in s..e {
+                    let tok = symbols[idx].rhythm.as_str();
+                    if tok == "chord" {
+                        is_ch = true;
+                        continue;
+                    }
+                    if tok.starts_with("note_") || tok.starts_with("rest_") {
+                        if !is_ch {
+                            let px = symbols[idx]
+                                .attention
+                                .map(|(ax, ay)| xform.canvas_to_page(ax, ay).0);
+                            if let Some(x) = px {
+                                timed_with_x.push((idx, x, cum_t));
+                            }
+                            cum_t += symbol_duration_ticks(tok, target_ticks);
+                        }
+                        is_ch = false;
+                    }
+                }
+
+                if timed_with_x.len() < 2 {
+                    continue;
+                }
+
+                for &bar_x in consensus_bars {
+                    let bx = bar_x as f32;
+                    let left_cnt = timed_with_x.iter().filter(|&&(_, x, _)| x < bx - 0.4 * unit).count();
+                    let right_pos = timed_with_x.iter().position(|&(_, x, _)| x > bx + 0.2 * unit);
+                    if left_cnt > 0 {
+                        if let Some(r_pos) = right_pos {
+                            let right_cnt = timed_with_x.len() - r_pos;
+                            if right_cnt > 0 && r_pos > 0 {
+                                let (split_idx, _, left_ticks) = timed_with_x[r_pos];
+                                let right_ticks = m_ticks.saturating_sub(left_ticks);
+                                // Privilégie une scission dont les deux moitiés se rapprochent de `target_ticks`.
+                                let err = ((left_ticks as i32) - (target_ticks as i32)).abs()
+                                    + ((right_ticks as i32) - (target_ticks as i32)).abs();
+                                let overflow_bonus = if m_ticks > target_ticks { 300 } else { 0 };
+                                let score = overflow_bonus - err;
+                                if best_split.map(|(_, bs)| score > bs).unwrap_or(true) {
+                                    best_split = Some((split_idx, score));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((split_idx, _)) = best_split {
+            symbols.insert(split_idx, make_barline_symbol());
+            continue;
+        }
+
+        // Priorité B : si aucune coordonnée d'attention ne croise la barre, scinde la mesure la plus longue (> target_ticks)
+        // à l'endroit où la somme cumulée est la plus proche de `target_ticks`.
+        if let Some(&(s, e, m_ticks)) = measure_spans
+            .iter()
+            .filter(|&&(_, _, t)| t > target_ticks)
+            .max_by_key(|&&(_, _, t)| t)
+        {
+            let mut cum_t = 0u32;
+            let mut best_pos: Option<(usize, i32)> = None;
+            let mut is_ch = false;
+            for idx in s..e {
+                let tok = symbols[idx].rhythm.as_str();
+                if tok == "chord" {
+                    is_ch = true;
+                    continue;
+                }
+                if tok.starts_with("note_") || tok.starts_with("rest_") {
+                    if !is_ch {
+                        if cum_t > 0 && cum_t < m_ticks {
+                            let diff = ((cum_t as i32) - (target_ticks as i32)).abs();
+                            if best_pos.map(|(_, bd)| diff < bd).unwrap_or(true) {
+                                best_pos = Some((idx, diff));
+                            }
+                        }
+                        cum_t += symbol_duration_ticks(tok, target_ticks);
+                    }
+                    is_ch = false;
+                }
+            }
+            if let Some((split_idx, _)) = best_pos {
+                symbols.insert(split_idx, make_barline_symbol());
+                continue;
+            }
+        }
+
+        // Priorité C : une mesure entière de silence a été omise par `homr` -> ajoute `rest_1` en fin de portée.
+        let ends_bar = symbols
+            .last()
+            .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
+            .unwrap_or(false);
+        if !ends_bar && !symbols.is_empty() {
+            symbols.push(make_barline_symbol());
+        }
+        symbols.push(make_whole_rest_symbol());
+        symbols.push(make_barline_symbol());
+    }
+
+    // 2. Cas `homr` a halluciné une barre de mesure en trop -> fusionne les deux demi-mesures adjacentes.
+    let mut merge_safety = 0usize;
+    while count_decoded_measures(symbols) > target_m && merge_safety < 8 {
+        merge_safety += 1;
+        let mut bar_indices: Vec<(usize, u32, u32)> = Vec::new(); // (bar_idx, left_ticks, right_ticks)
+        let mut measure_ticks_list: Vec<(usize, u32)> = Vec::new(); // (end_bar_idx_or_len, ticks)
+        let mut ticks = 0u32;
+        let mut saw_timed = false;
+        let mut next_chord = false;
+
+        for (i, sym) in symbols.iter().enumerate() {
+            let tok = sym.rhythm.as_str();
+            if tok == "chord" {
+                next_chord = true;
+                continue;
+            }
+            if tok.contains("barline") || tok.contains("repeat") {
+                if saw_timed {
+                    measure_ticks_list.push((i, ticks));
+                    saw_timed = false;
+                    ticks = 0;
+                    next_chord = false;
+                }
+                continue;
+            }
+            if tok.starts_with("note_") || tok.starts_with("rest_") {
+                saw_timed = true;
+                if !next_chord {
+                    ticks += symbol_duration_ticks(tok, target_ticks);
+                }
+                next_chord = false;
+            }
+        }
+        if saw_timed {
+            measure_ticks_list.push((symbols.len(), ticks));
+        }
+
+        for k in 0..measure_ticks_list.len().saturating_sub(1) {
+            let (bar_idx, left_t) = measure_ticks_list[k];
+            let (_, right_t) = measure_ticks_list[k + 1];
+            if bar_idx < symbols.len() {
+                bar_indices.push((bar_idx, left_t, right_t));
+            }
+        }
+
+        if let Some(&(drop_bar_idx, _, _)) = bar_indices
+            .iter()
+            .min_by_key(|&&(_, lt, rt)| ((lt + rt) as i32 - target_ticks as i32).abs())
+        {
+            symbols.remove(drop_bar_idx);
+        } else {
+            break;
+        }
+    }
+}
+
 /// Aligne 1-à-1, mesure par mesure, les notes pleines et blanches (non-accords) de `homr` avec les
 /// têtes de notes réellement détectées sur le raster 300 DPI.
 /// Répare aussi, lorsque le compte visuel et la signature rythmique concordent :
@@ -1988,6 +2408,7 @@ fn align_measure_noteheads_from_pixels(
     symbols: &mut Vec<DecodedSymbol>,
     is_in_chord: &[bool],
     expected_measure_ticks: u32,
+    override_internal_bars: Option<&[u32]>,
 ) -> Vec<bool> {
     let mut handled = vec![false; symbols.len()];
     let unit = staff.unit_size();
@@ -2004,6 +2425,7 @@ fn align_measure_noteheads_from_pixels(
     struct SymMeasure {
         filled_indices: Vec<usize>,
         half_indices: Vec<usize>,
+        whole_indices: Vec<usize>,
         measure_ticks: u32,
         clef_bottom: Option<i32>,
         key_fifths: i8,
@@ -2017,6 +2439,7 @@ fn align_measure_noteheads_from_pixels(
     let mut cur = SymMeasure {
         filled_indices: Vec::new(),
         half_indices: Vec::new(),
+        whole_indices: Vec::new(),
         measure_ticks: 0,
         clef_bottom: None,
         key_fifths: 0,
@@ -2057,6 +2480,7 @@ fn align_measure_noteheads_from_pixels(
                 cur = SymMeasure {
                     filled_indices: Vec::new(),
                     half_indices: Vec::new(),
+                    whole_indices: Vec::new(),
                     measure_ticks: 0,
                     clef_bottom: cur_clef,
                     key_fifths: cur_key,
@@ -2081,6 +2505,8 @@ fn align_measure_noteheads_from_pixels(
                     cur.filled_indices.push(idx);
                 } else if is_half_note_rhythm(tok) {
                     cur.half_indices.push(idx);
+                } else if is_whole_note_rhythm(tok) {
+                    cur.whole_indices.push(idx);
                 }
             }
         }
@@ -2095,11 +2521,17 @@ fn align_measure_noteheads_from_pixels(
         return handled;
     }
 
-    // 2. Détecte les barres de mesure verticales internes sur le raster 300 DPI.
-    let internal_bars = detect_internal_barlines_on_staff(page_gray, page_width, page_height, staff);
+    // 2. Détecte les barres de mesure verticales internes sur le raster 300 DPI (ou utilise le consensus du système).
+    let detected_bars;
+    let internal_bars: &[u32] = if let Some(bars) = override_internal_bars {
+        bars
+    } else {
+        detected_bars = detect_internal_barlines_on_staff(page_gray, page_width, page_height, staff);
+        &detected_bars
+    };
     let mut boundaries: Vec<u32> = Vec::with_capacity(internal_bars.len() + 2);
     boundaries.push(staff.x_min);
-    boundaries.extend_from_slice(&internal_bars);
+    boundaries.extend_from_slice(internal_bars);
     boundaries.push(staff.x_max);
 
     // Exige exactement le même nombre de mesures entre le raster et `homr` pour une correspondance 1-à-1 sûre.
@@ -2113,7 +2545,11 @@ fn align_measure_noteheads_from_pixels(
         let Some(base_diatonic) = sm.clef_bottom else {
             continue;
         };
-        if sm.has_chord || (sm.filled_indices.is_empty() && sm.half_indices.is_empty()) {
+        if sm.has_chord
+            || (sm.filled_indices.is_empty()
+                && sm.half_indices.is_empty()
+                && sm.whole_indices.is_empty())
+        {
             continue;
         }
 
@@ -2335,8 +2771,9 @@ fn align_measure_noteheads_from_pixels(
             }
         }
 
+        let mut half_heads: Vec<(f32, f32)> = Vec::new();
         if !sm.half_indices.is_empty() {
-            let half_heads = detect_hollow_half_noteheads_in_span(
+            half_heads = detect_hollow_half_noteheads_in_span(
                 page_gray,
                 page_width,
                 page_height,
@@ -2347,6 +2784,25 @@ fn align_measure_noteheads_from_pixels(
             );
             if half_heads.len() == sm.half_indices.len() {
                 for (&sym_idx, &(hx, hy)) in sm.half_indices.iter().zip(half_heads.iter()) {
+                    matched.push((sym_idx, hx, hy));
+                }
+            }
+        }
+
+        if !sm.whole_indices.is_empty() {
+            let mut excluded = filled_heads.clone();
+            excluded.extend_from_slice(&half_heads);
+            let whole_heads = detect_whole_noteheads_in_span(
+                page_gray,
+                page_width,
+                page_height,
+                staff,
+                x0,
+                x1,
+                &excluded,
+            );
+            if whole_heads.len() == sm.whole_indices.len() {
+                for (&sym_idx, &(hx, hy)) in sm.whole_indices.iter().zip(whole_heads.iter()) {
                     matched.push((sym_idx, hx, hy));
                 }
             }
@@ -2385,6 +2841,7 @@ fn align_measure_noteheads_from_pixels(
                     page_gray,
                     page_width,
                     page_height,
+                    staff,
                     hx,
                     hy,
                     unit,
@@ -2399,6 +2856,7 @@ fn align_measure_noteheads_from_pixels(
                     page_gray,
                     page_width,
                     page_height,
+                    staff,
                     hx,
                     hy,
                     unit,
@@ -2695,10 +3153,10 @@ fn evaluate_hollow_notehead_at(
         return None;
     }
 
-    // 3. Parois gauche et droite sombres (ferme l'ovale et élimine les simples paires de lignes de portée).
+    // 3. Parois gauche et droite sombres (ferme l'ovale pour blanches ET rondes plus larges).
     let wall_hy = (0.24 * unit).round().max(2.0) as i32;
     let wall_x0 = (0.30 * unit).round().max(2.0) as i32;
-    let wall_x1 = (0.68 * unit).round().max(4.0) as i32;
+    let wall_x1 = (0.88 * unit).round().max(5.0) as i32;
     let rows = (2 * wall_hy + 1) as u32;
     let mut left_hits = 0u32;
     let mut right_hits = 0u32;
@@ -2815,6 +3273,73 @@ fn detect_hollow_half_noteheads_in_span(
 
     candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let nms_rx = 1.25 * unit;
+    let mut peaks: Vec<(f32, f32)> = Vec::new();
+    for &(_, cx, ry) in &candidates {
+        if !peaks.iter().any(|&(px, _)| (px - cx).abs() < nms_rx) {
+            peaks.push((cx, ry));
+        }
+    }
+    peaks.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    peaks
+}
+
+/// Détecte les têtes de rondes (`note_1`, ovales creux larges sans hampe) dans `[x0..x1]`,
+/// en excluant les abscisses déjà occupées par des têtes pleines ou des blanches.
+fn detect_whole_noteheads_in_span(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    staff: &DetectedStaff,
+    x0: u32,
+    x1: u32,
+    excluded_heads: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let unit = staff.unit_size();
+    let margin_x = (0.90 * unit).ceil() as i32;
+    let margin_y = (0.58 * unit).ceil() as i32;
+
+    let y_min = ((staff.y_top as f32) - 2.6 * unit)
+        .round()
+        .max(margin_y as f32) as i32;
+    let y_max = ((staff.y_bottom as f32) + 2.6 * unit)
+        .round()
+        .min((h as i32 - 1 - margin_y) as f32) as i32;
+    let x_lo = (x0 as i32).max(margin_x);
+    let x_hi = (x1 as i32).min(w as i32 - 1 - margin_x);
+    if x_hi <= x_lo || y_max <= y_min {
+        return Vec::new();
+    }
+
+    let excl_rx = 1.40 * unit;
+    let mut candidates: Vec<(f32, f32, f32)> = Vec::new();
+
+    let mut cy = y_min;
+    while cy <= y_max {
+        let mut cx = x_lo;
+        while cx <= x_hi {
+            let near_excl = excluded_heads
+                .iter()
+                .any(|&(fx, _)| (fx - (cx as f32)).abs() < excl_rx);
+            if !near_excl {
+                if let Some((score, refined_y)) =
+                    evaluate_hollow_notehead_at(gray, w, h, cx, cy, unit)
+                {
+                    if score >= 0.68
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, -1)
+                        && !is_thick_beam_side_at(gray, w, h, cx, cy, unit, 1)
+                        && !has_attached_stem_at(gray, w, h, cx, cy, unit)
+                    {
+                        candidates.push((score, cx as f32, refined_y));
+                    }
+                }
+            }
+            cx += 2;
+        }
+        cy += 2;
+    }
+
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let nms_rx = 1.50 * unit;
     let mut peaks: Vec<(f32, f32)> = Vec::new();
     for &(_, cx, ry) in &candidates {
         if !peaks.iter().any(|&(px, _)| (px - cx).abs() < nms_rx) {
@@ -3381,7 +3906,7 @@ mod tests {
             },
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
         assert_eq!(syms[2].pitch, "D3");
         assert_eq!(syms[2].lift, "_");
         assert_eq!(syms[3].pitch, "F2");
@@ -3485,7 +4010,7 @@ mod tests {
             make_sym("note_4", "C5", "_"), // Altération à la clef oubliée (C5_ au lieu de C5#).
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
 
         assert_eq!(syms[4].pitch, "F4");
         assert_eq!(syms[4].lift, "#");
@@ -3586,7 +4111,7 @@ mod tests {
             make_sym("note_8", "A4", "#"),  // altération fantôme hors armure
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
 
         assert_eq!((syms[2].pitch.as_str(), syms[2].lift.as_str()), ("B4", "_"));
         assert_eq!((syms[3].pitch.as_str(), syms[3].lift.as_str()), ("B4", "_"));
@@ -3681,7 +4206,7 @@ mod tests {
             make_sym("note_8", "B2", "_", "slurStart"),  // erreur fine B2 -> C#3
         ];
 
-        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192);
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
 
         let active_notes: Vec<(&str, &str, &str)> = syms
             .iter()
@@ -3700,5 +4225,122 @@ mod tests {
                 ("note_8", "C3", "#"),
             ]
         );
+    }
+
+    #[test]
+    fn reconcile_staff_measure_count_splits_missed_barline_at_consensus_x() {
+        let staff = DetectedStaff {
+            x_min: 50,
+            x_max: 850,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+        let make_n = |r: &str, p: &str, x: f32| DecodedSymbol {
+            rhythm: r.to_string(),
+            pitch: p.to_string(),
+            lift: "_".to_string(),
+            position: "upper".to_string(),
+            articulation: "_".to_string(),
+            slur: "_".to_string(),
+            attention: Some((x, 140.0)),
+        };
+
+        // `homr` a oublié la barre de mesure à x = 450 (fusionnant 2 mesures en 1).
+        let mut syms = vec![
+            make_n("clef_F4", ".", 60.0),
+            make_n("note_2", "C3", 180.0),
+            make_n("note_2", "F2", 330.0),
+            make_n("note_2", "E3", 520.0),
+            make_n("note_2", "D3", 680.0),
+            make_barline_symbol(),
+        ];
+        assert_eq!(count_decoded_measures(&syms), 1);
+
+        reconcile_staff_measure_count(&mut syms, &xform, &staff, &[450], 2, 192);
+        assert_eq!(count_decoded_measures(&syms), 2);
+        assert_eq!(syms[3].rhythm, "barline");
+    }
+
+    #[test]
+    fn whole_note_detector_snaps_m24_whole_note_pitch_and_removes_spurious_natural() {
+        // Reproduit la ronde A4 en mesure 24 Soprano (clef de Sol, 3 dièses) lue par erreur `G4_` (G bécarre).
+        let w = 420u32;
+        let h = 260u32;
+        let mut gray = vec![255u8; (w * h) as usize];
+        for ly in [100u32, 120, 140, 160, 180] {
+            for dy in 0..2 {
+                for x in 20..400 {
+                    gray[((ly + dy) * w + x) as usize] = 20;
+                }
+            }
+        }
+        // Dessine une ronde creuse (sans hampe) en espace 2 = A4 (y = 150, s = +3).
+        let cx = 200i32;
+        let cy = 150i32;
+        for oy in -10i32..=10 {
+            for ox in -15i32..=15 {
+                let outer = ((ox as f32) / 14.5).powi(2) + ((oy as f32) / 9.2).powi(2);
+                let inner = ((ox as f32) / 8.0).powi(2) + ((oy as f32) / 4.8).powi(2);
+                if outer <= 1.0 && inner >= 1.0 {
+                    gray[((cy + oy) as u32 * w + (cx + ox) as u32) as usize] = 10;
+                }
+            }
+        }
+
+        let staff = DetectedStaff {
+            x_min: 20,
+            x_max: 400,
+            y_top: 100,
+            y_bottom: 180,
+            line_ys: vec![100, 120, 140, 160, 180],
+        };
+        let xform = StaffCanvasTransform {
+            src_x0: 0,
+            src_y0: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            y_offset: 0.0,
+        };
+        let mut syms = vec![
+            DecodedSymbol {
+                rhythm: "clef_G2".to_string(),
+                pitch: "_".to_string(),
+                lift: "_".to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: None,
+            },
+            DecodedSymbol {
+                rhythm: "keySignature_3".to_string(),
+                pitch: ".".to_string(),
+                lift: ".".to_string(),
+                position: ".".to_string(),
+                articulation: ".".to_string(),
+                slur: ".".to_string(),
+                attention: None,
+            },
+            DecodedSymbol {
+                rhythm: "note_1".to_string(),
+                pitch: "G4".to_string(), // erreur de 1 demi-interligne (G♮4 au lieu de A4)
+                lift: "_".to_string(),
+                position: "upper".to_string(),
+                articulation: "_".to_string(),
+                slur: "_".to_string(),
+                attention: Some((200.0, 150.0)),
+            },
+        ];
+
+        verify_and_correct_note_pitches_from_pixels(&gray, w, h, &staff, &xform, &mut syms, 192, None);
+        assert_eq!(syms[2].pitch, "A4");
+        assert_eq!(syms[2].lift, "_");
     }
 }

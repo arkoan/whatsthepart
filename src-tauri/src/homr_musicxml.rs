@@ -945,7 +945,10 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
 
     for group_opt in groups {
         let Some(cur_group) = group_opt else {
+            // Un silence (même un demi-soupir) interrompt toute liaison de phrasé ouverte :
+            // permet ainsi à un `slurStop` syncopé après le silence d'être reconnu comme `<tie>`.
             prev_group = None;
+            open_phrase_slur = false;
             continue;
         };
 
@@ -1054,26 +1057,26 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
     }
 }
 
-/// Supprime les `<slur>` orphelins (début sans fin ou fin sans début) ou aberrants
-/// (> 4 mesures d'écart) afin d'éviter des arcs erronés ou inter-portées dans Verovio.
+/// Supprime les `<slur>` orphelins (début sans fin ou fin sans début), ceux traversant un
+/// silence, ou les arcs aberrants (> 1 barre de mesure ou > 6 notes) afin d'éviter des arcs
+/// parasites multi-mesures dans Verovio.
 fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
-    const MAX_SLUR_MEASURE_SPAN: usize = 4;
-    let mut open_start: Option<(usize, usize)> = None;
+    const MAX_SLUR_MEASURE_SPAN: usize = 1;
+    const MAX_SLUR_NOTE_SPAN: usize = 6;
+    let mut open_start: Option<(usize, usize, usize)> = None; // (m_idx, e_idx, notes_seen)
 
     for m_idx in 0..measures.len() {
         for e_idx in 0..measures[m_idx].events.len() {
-            let (has_start, has_stop) = match &measures[m_idx].events[e_idx] {
+            let (has_start, has_stop, is_chord) = match &measures[m_idx].events[e_idx] {
                 MeasureEvent::Note {
                     slur_start,
                     slur_stop,
+                    is_chord,
                     ..
-                } => (*slur_start, *slur_stop),
-                MeasureEvent::Rest {
-                    is_measure_rest: true,
-                    ..
-                } => {
-                    // Une mesure entière de silence interrompt tout phrasé ouvert.
-                    if let Some((om, oe)) = open_start.take() {
+                } => (*slur_start, *slur_stop, *is_chord),
+                MeasureEvent::Rest { .. } => {
+                    // Tout silence (même court) interrompt une liaison vocale ouverte : évite les arcs fantômes.
+                    if let Some((om, oe, _)) = open_start.take() {
                         if let MeasureEvent::Note { slur_start, .. } =
                             &mut measures[om].events[oe]
                         {
@@ -1082,12 +1085,19 @@ fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
                     }
                     continue;
                 }
-                MeasureEvent::Rest { .. } => continue,
             };
 
+            if !is_chord {
+                if let Some((_, _, ref mut note_span)) = open_start {
+                    *note_span += 1;
+                }
+            }
+
             if has_stop {
-                if let Some((om, oe)) = open_start.take() {
-                    if m_idx.saturating_sub(om) > MAX_SLUR_MEASURE_SPAN {
+                if let Some((om, oe, note_span)) = open_start.take() {
+                    if m_idx.saturating_sub(om) > MAX_SLUR_MEASURE_SPAN
+                        || note_span > MAX_SLUR_NOTE_SPAN
+                    {
                         // Écart trop grand : probablement deux extrémités orphelines distinctes.
                         if let MeasureEvent::Note { slur_start, .. } =
                             &mut measures[om].events[oe]
@@ -1108,18 +1118,18 @@ fn sanitize_slurs(measures: &mut [ParsedMeasure]) {
             }
 
             if has_start {
-                if let Some((om, oe)) = open_start {
+                if let Some((om, oe, _)) = open_start {
                     // Ferme proprement un ancien début resté orphelin.
                     if let MeasureEvent::Note { slur_start, .. } = &mut measures[om].events[oe] {
                         *slur_start = false;
                     }
                 }
-                open_start = Some((m_idx, e_idx));
+                open_start = Some((m_idx, e_idx, 0));
             }
         }
     }
 
-    if let Some((om, oe)) = open_start {
+    if let Some((om, oe, _)) = open_start {
         if let MeasureEvent::Note { slur_start, .. } = &mut measures[om].events[oe] {
             *slur_start = false;
         }
@@ -1696,5 +1706,44 @@ mod tests {
         assert_eq!(measure_events_ticks(&measures[1].events), 192);
         // La liaison E3->E3 doit être intacte et la croche dupliquée supprimée (7 notes en M1).
         assert_eq!(measures[0].events.len(), 7);
+    }
+
+    #[test]
+    fn slurs_do_not_cross_rests_and_allow_syncopated_tie_after_rest() {
+        let parts = vec![PartConfig {
+            part_id: "P2".to_string(),
+            label: "Alto".to_string(),
+            midi_channel: 1,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+
+        // Un `slurStart` orphelin en mesure 1 ne doit pas traverser les silences de mesure 2
+        // ni empêcher la liaison de prolongation syncopée `G4 -> G4` après le demi-soupir.
+        let mut orphan_start = sym("note_2", "E4", "_");
+        orphan_start.slur = "slurStart".to_string();
+        let mut sync_stop = sym("note_8", "G4", "#");
+        sync_stop.slur = "slurStop".to_string();
+
+        let tokens = vec![
+            sym("clef_G2", ".", "."),
+            sym("keySignature_3", ".", "."),
+            sym("timeSignature/4", ".", "."),
+            orphan_start,
+            sym("note_2", "F4", "#"),
+            sym("barline", ".", "."),
+            sym("rest_8", ".", "."),
+            sym("note_8", "G4", "#"),
+            sync_stop,
+            sym("note_2", "A4", "_"),
+            sym("note_8", "B4", "_"),
+            sym("barline", ".", "."),
+        ];
+
+        let (xml, _) = build_musicxml_from_homr_parts("SlurRest", &parts, &[tokens], 122);
+        assert!(!xml.contains("<slur "), "Aucune liaison de phrasé ne doit traverser un silence: {xml}");
+        assert_eq!(xml.matches("<tie type=\"start\"/>").count(), 1);
+        assert_eq!(xml.matches("<tie type=\"stop\"/>").count(), 1);
     }
 }
