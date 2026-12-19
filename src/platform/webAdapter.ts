@@ -329,13 +329,17 @@ export class WebAdapter implements PlatformAdapter {
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const releaseSec = immediate ? 0.015 : existing.releaseSec;
-    existing.gain.gain.cancelScheduledValues(now);
-    existing.gain.gain.setValueAtTime(
-      Math.max(existing.gain.gain.value, 0.0001),
-      now,
-    );
-    existing.gain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+    const releaseSec = immediate ? 0.018 : existing.releaseSec;
+    const gainParam = existing.gain.gain as AudioParam & {
+      cancelAndHoldAtTime?: (t: number) => void;
+    };
+    if (typeof gainParam.cancelAndHoldAtTime === "function") {
+      gainParam.cancelAndHoldAtTime(now);
+    } else {
+      gainParam.cancelScheduledValues(now);
+      gainParam.setValueAtTime(Math.max(gainParam.value, 0.0001), now);
+    }
+    gainParam.exponentialRampToValueAtTime(0.0001, now + releaseSec);
     for (const osc of existing.oscillators) {
       try {
         osc.stop(now + releaseSec + 0.02);

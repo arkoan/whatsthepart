@@ -378,7 +378,6 @@ struct FallbackVoice {
     key: i32,
     program: u8,
     velocity: f32,
-    freq: f32,
     phase: f32,
     phase_detune_lo: f32,
     phase_detune_hi: f32,
@@ -466,15 +465,18 @@ struct FallbackSynth {
     sample_rate: f32,
     voices: [FallbackVoice; MAX_FALLBACK_VOICES],
     channel_volumes: [f32; 16],
+    smoothed_channel_volumes: [f32; 16],
     channel_programs: [u8; 16],
 }
 
 impl FallbackSynth {
     fn new(sample_rate: u32) -> Self {
+        let default_vol = VOLUME_NORMAL as f32 / 127.0;
         Self {
             sample_rate: (sample_rate.max(8000)) as f32,
             voices: [FallbackVoice::default(); MAX_FALLBACK_VOICES],
-            channel_volumes: [VOLUME_NORMAL as f32 / 127.0; 16],
+            channel_volumes: [default_vol; 16],
+            smoothed_channel_volumes: [default_vol; 16],
             channel_programs: [0; 16],
         }
     }
@@ -487,17 +489,41 @@ impl FallbackSynth {
         let program = self.channel_programs[ch];
         let harm_amps = compute_program_harmonics(program, freq);
 
-        // Réutilise la même note si déjà active sur ce canal, sinon slot libre, sinon voix la plus ancienne.
+        // Si la même note sonne encore (ou termine son relâchement) sur ce canal, on la bascule
+        // en extinction rapide douce (~8 ms) AU LIEU d'écraser son slot brutalement (évite tout clic).
+        for voice in &mut self.voices {
+            if voice.active && voice.channel == ch && voice.key == key {
+                voice.releasing = true;
+                voice.fast_release = true;
+            }
+        }
+
+        // Alloue un slot libre, ou à défaut la voix la plus silencieuse (en priorité en cours de relâchement).
         let slot_idx = self
             .voices
             .iter()
-            .position(|v| v.active && v.channel == ch && v.key == key)
-            .or_else(|| self.voices.iter().position(|v| !v.active))
+            .position(|v| !v.active)
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.releasing)
+                    .min_by(|(_, a), (_, b)| {
+                        a.env
+                            .partial_cmp(&b.env)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+            })
             .unwrap_or_else(|| {
                 self.voices
                     .iter()
                     .enumerate()
-                    .max_by_key(|(_, v)| v.age_samples)
+                    .min_by(|(_, a), (_, b)| {
+                        a.env
+                            .partial_cmp(&b.env)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .map(|(i, _)| i)
                     .unwrap_or(0)
             });
@@ -509,7 +535,6 @@ impl FallbackSynth {
             key,
             program,
             velocity: vel,
-            freq,
             phase: 0.0,
             phase_detune_lo: 1.7,
             phase_detune_hi: 3.9,
@@ -546,15 +571,8 @@ impl FallbackSynth {
         if command == MIDI_CC_COMMAND && data1 == MIDI_CC_VOLUME {
             self.channel_volumes[ch] = (data2.clamp(0, 127) as f32) / 127.0;
         } else if command == MIDI_PROGRAM_CHANGE {
-            let new_prog = data1.clamp(0, 127) as u8;
-            self.channel_programs[ch] = new_prog;
-            // Met aussi à jour les voix déjà en cours sur ce canal pour un retour immédiat.
-            for voice in &mut self.voices {
-                if voice.active && voice.channel == ch {
-                    voice.program = new_prog;
-                    voice.harm_amps = compute_program_harmonics(new_prog, voice.freq);
-                }
-            }
+            // Applique le nouveau programme aux prochaines notes sans perturber la forme d'onde en cours (zéro clic).
+            self.channel_programs[ch] = data1.clamp(0, 127) as u8;
         }
     }
 
@@ -563,33 +581,57 @@ impl FallbackSynth {
         right.fill(0.0);
 
         let sr = self.sample_rate;
-        let fast_release = (-1.0 / (0.012 * sr)).exp();
+        let fast_release = (-1.0 / (0.008 * sr)).exp();
+        let vol_smooth = 1.0 - (-1.0 / (0.008 * sr)).exp();
+
+        // Lisse les volumes de canal sur le bloc courant (évite tout clic lors d'un Solo/Focus/Mute).
+        let mut ch_vol_start = self.smoothed_channel_volumes;
+        let mut ch_vol_step = [0.0_f32; 16];
+        let n_frames = left.len().max(1) as f32;
+        for ch in 0..16 {
+            let target = self.channel_volumes[ch];
+            let mut cur = self.smoothed_channel_volumes[ch];
+            if (target - cur).abs() < 1e-5 {
+                cur = target;
+                ch_vol_start[ch] = target;
+                ch_vol_step[ch] = 0.0;
+            } else {
+                let end = cur + (target - cur) * (1.0 - (1.0 - vol_smooth).powf(n_frames));
+                ch_vol_start[ch] = cur;
+                ch_vol_step[ch] = (end - cur) / n_frames;
+                cur = end;
+            }
+            self.smoothed_channel_volumes[ch] = cur;
+        }
 
         for voice in &mut self.voices {
             if !voice.active {
                 continue;
             }
 
-            let ch_vol = self.channel_volumes[voice.channel];
             let prog = voice.program;
 
             let (attack_sec, release_sec, lfo_hz, lfo_depth, detune_ratio, sustain_level) =
                 match prog {
-                    19 => (0.016_f32, 0.075_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.88_f32), // Orgue
-                    52 => (0.070, 0.20, 5.3, 0.0055, 0.0028, 0.86),                    // Chœur Aah
-                    53 => (0.090, 0.22, 4.9, 0.0042, 0.0020, 0.88),                    // Voix Ooh
-                    48 => (0.125, 0.28, 5.8, 0.0048, 0.0042, 0.85),                    // Cordes
-                    _ => (0.0025, 0.095, 0.0, 0.0, 0.0011, 0.06),                      // Piano
+                    19 => (0.018_f32, 0.065_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.88_f32), // Orgue
+                    52 => (0.070, 0.16, 5.3, 0.0055, 0.0028, 0.86),                    // Chœur Aah
+                    53 => (0.090, 0.18, 4.9, 0.0042, 0.0020, 0.88),                    // Voix Ooh
+                    48 => (0.125, 0.24, 5.8, 0.0048, 0.0042, 0.85),                    // Cordes
+                    _ => (0.005, 0.085, 0.0, 0.0, 0.0011, 0.06),                       // Piano
                 };
 
             let attack_samples = (attack_sec * sr).max(1.0) as u32;
-            let attack_step = 1.0 / (attack_samples as f32);
+            let is_piano = prog != 19 && prog != 52 && prog != 53 && prog != 48;
+            let attack_target = if is_piano { 1.0 } else { sustain_level };
+            let attack_step = attack_target / (attack_samples as f32);
             let normal_release = (-1.0 / (release_sec * sr)).exp();
             let lfo_inc = TAU * lfo_hz / sr;
             // Décroissance pianistique naturelle (plus longue dans le grave, plus courte dans l'aigu).
             let piano_decay_sec = (1.15 - (voice.key.clamp(36, 96) as f32 - 36.0) * 0.012).max(0.32);
             let piano_decay = (-1.0 / (piano_decay_sec * sr)).exp();
-            let is_piano = prog != 19 && prog != 52 && prog != 53 && prog != 48;
+            let sustain_smooth = (-1.0 / (0.025 * sr)).exp();
+            let mut ch_vol = ch_vol_start[voice.channel];
+            let vol_inc = ch_vol_step[voice.channel];
 
             for i in 0..left.len() {
                 if !voice.active {
@@ -602,16 +644,17 @@ impl FallbackSynth {
                     } else {
                         normal_release
                     };
-                    if voice.env < 0.0005 {
+                    if voice.env < 0.0002 {
                         voice.active = false;
                         break;
                     }
                 } else if voice.age_samples < attack_samples {
-                    voice.env = (voice.env + attack_step).min(1.0);
+                    voice.env = (voice.env + attack_step).min(attack_target);
                 } else if is_piano {
                     voice.env = sustain_level + (voice.env - sustain_level) * piano_decay;
                 } else {
-                    voice.env = sustain_level;
+                    // Convergence continue sans aucun saut de niveau.
+                    voice.env = sustain_level + (voice.env - sustain_level) * sustain_smooth;
                 }
 
                 // Vibrato progressif (chœur / cordes)
@@ -666,10 +709,9 @@ impl FallbackSynth {
                         sum * 0.92
                     }
                     _ => {
-                        // Piano acoustique : brillance d'attaque qui s'adoucit + double corde subtile
+                        // Piano acoustique : brillance d'attaque qui s'adoucit + double corde subtile (sans clic numérique)
                         let t_sec = (voice.age_samples as f32) / sr;
                         let brightness = (-t_sec / 0.22).exp().clamp(0.15, 1.0);
-                        let hammer = (-t_sec / 0.012).exp();
                         let mut sum = 0.0_f32;
                         for (k, &amp) in voice.harm_amps.iter().enumerate() {
                             if amp > 0.001 {
@@ -685,14 +727,14 @@ impl FallbackSynth {
                         let second_string = 0.16
                             * (voice.harm_amps[0] * voice.phase_detune_hi.sin()
                                 + 0.45 * voice.harm_amps[1] * (2.0 * voice.phase_detune_hi).sin());
-                        let perc_click = 0.10 * hammer * (7.0 * p).sin();
-                        0.86 * sum + second_string + perc_click
+                        0.88 * sum + second_string
                     }
                 };
 
                 let sample = sample_core * voice.env * voice.velocity * ch_vol * 0.28;
                 left[i] += sample;
                 right[i] += sample;
+                ch_vol += vol_inc;
 
                 let inc = voice.phase_inc * vib_mod;
                 voice.phase += inc;
@@ -1025,9 +1067,51 @@ mod tests {
             data2: 0,
         })
         .unwrap();
+        // Attend que le lissage de volume (~8 ms, ~90 ms pour atteindre -80 dB) coupe proprement sans clic.
+        let mut mute_buf = vec![0.0_f32; 8192];
+        cb.render_buffer(&mut mute_buf);
         cb.render_buffer(&mut buf);
         let muted_peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        assert!(muted_peak < 1e-6, "CC 7 = 0 doit couper le canal (peak={muted_peak})");
+        assert!(muted_peak < 1e-4, "CC 7 = 0 doit couper le canal (peak={muted_peak})");
+    }
+
+    #[test]
+    fn fallback_synth_repeated_note_transitions_are_click_free() {
+        for &prog in &[0i32, 19, 52, 53, 48] {
+            let (tx, rx) = mpsc::channel();
+            let mut cb = AudioCallbackState::new(rx, 44100, 1);
+            tx.send(AudioCommand::MidiMessage {
+                channel: 0,
+                command: MIDI_PROGRAM_CHANGE,
+                data1: prog,
+                data2: 0,
+            })
+            .unwrap();
+
+            let mut all_samples: Vec<f32> = Vec::with_capacity(44100);
+            // Déclenche 3 fois de suite la même note (La 4) à 180 ms d'intervalle alors qu'elle résonne encore.
+            for rep in 0..3 {
+                tx.send(AudioCommand::NoteOn {
+                    channel: 0,
+                    key: 69,
+                    velocity: 100,
+                    duration_ms: Some(170),
+                })
+                .unwrap();
+                let mut chunk = vec![0.0_f32; if rep < 2 { 7938 } else { 12000 }];
+                cb.render_buffer(&mut chunk);
+                all_samples.extend_from_slice(&chunk);
+            }
+
+            let max_step = all_samples
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_step < 0.09,
+                "Discontinuité (clic) détectée sur le programme GM {prog} (max_step={max_step:.4})"
+            );
+        }
     }
 
     #[test]
