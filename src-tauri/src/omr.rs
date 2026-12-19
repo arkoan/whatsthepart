@@ -78,6 +78,7 @@ pub struct OmrRecognitionOutput {
     pub used_onnx_recognition: bool,
     pub recognized_notes: usize,
     pub warnings: Vec<String>,
+    pub omr_map: OmrMeasureMap,
 }
 
 /// Interface modulaire permettant de basculer sans friction entre :
@@ -148,6 +149,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     "Les modèles IA ONNX (encoder.onnx et decoder.onnx, ~100 Mo) ne sont pas encore installés : seul un squelette de mesures vides a été généré. Cliquez sur « Télécharger les modèles OMR » ci-dessus puis relancez l'import pour lire les notes."
                         .to_string(),
                 ],
+                omr_map: OmrMeasureMap::default(),
             });
         }
 
@@ -161,6 +163,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     "Aucune portée 5 lignes n'a été détectée sur les pages du PDF (vérifiez la qualité du scan ou l'inclinaison)."
                         .to_string(),
                 ],
+                omr_map: OmrMeasureMap::default(),
             });
         }
 
@@ -401,9 +404,21 @@ impl OmrBackend for LocalOnnxOmrBackend {
         // Suivi chronologique de la durée de mesure attendue (par système, sans jamais
         // écraser rétroactivement un système 4/4 par un changement 3/4 plus loin dans la pièce).
         let mut current_expected_ticks: u32 = 192;
+        let mut map_measure_cursor = vec![0usize; voice_count];
+        let mut map_locations: Vec<OmrMeasureLocation> = Vec::new();
+        let mut page_sys_counters: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
 
         for mut sys in all_systems {
             let page = &pages[sys.page_idx];
+            let sys_idx_on_page = {
+                let entry = page_sys_counters.entry(sys.page_idx).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let pw = (page.width as f32).max(1.0);
+            let ph = (page.height as f32).max(1.0);
 
             // Détermine la durée de mesure attendue pour ce système (majorité des voix ayant un
             // changement explicite de chiffrage ; en cas de changement en milieu de système,
@@ -475,6 +490,51 @@ impl OmrBackend for LocalOnnxOmrBackend {
                 );
 
                 let voice_idx = slot_in_system.min(voice_count - 1);
+                let part_id = parts
+                    .get(voice_idx)
+                    .map(|p| p.part_id.clone())
+                    .unwrap_or_else(|| format!("P{}", voice_idx + 1));
+
+                // Enregistre dans `omr_map` les bornes EXACTES (`consensus_m`, `consensus_bars`)
+                // utilisées pour produire `score.musicxml` (garantit une correspondance 1:1).
+                let mut bounds: Vec<u32> = Vec::with_capacity(consensus_m + 1);
+                bounds.push(staff.x_min);
+                if consensus_bars.len() + 1 == consensus_m {
+                    bounds.extend_from_slice(&consensus_bars);
+                } else {
+                    let span = staff.x_max.saturating_sub(staff.x_min);
+                    for k in 1..consensus_m {
+                        bounds.push(staff.x_min + (span * (k as u32)) / (consensus_m as u32));
+                    }
+                }
+                bounds.push(staff.x_max);
+
+                let hdr_info = extract_leading_header(decoded);
+                let map_clef = hdr_info
+                    .clef_tok
+                    .unwrap_or_else(|| "clef_G2".to_string());
+                let map_key = hdr_info.key_fifths.unwrap_or(0);
+                for m_in_staff in 0..consensus_m {
+                    map_measure_cursor[voice_idx] += 1;
+                    map_locations.push(OmrMeasureLocation {
+                        part_id: part_id.clone(),
+                        measure_number: map_measure_cursor[voice_idx],
+                        page_number: page.page_number,
+                        system_index: sys_idx_on_page,
+                        staff_index: staff_idx,
+                        measure_in_staff: m_in_staff,
+                        total_measures_in_staff: consensus_m,
+                        x0_norm: (bounds[m_in_staff] as f32 / pw).clamp(0.0, 1.0),
+                        x1_norm: (bounds[m_in_staff + 1] as f32 / pw).clamp(0.0, 1.0),
+                        y_top_norm: (staff.y_top as f32 / ph).clamp(0.0, 1.0),
+                        y_bottom_norm: (staff.y_bottom as f32 / ph).clamp(0.0, 1.0),
+                        clef: map_clef.clone(),
+                        key_fifths: map_key,
+                        time_beats: 4,
+                        time_beat_type: 4,
+                    });
+                }
+
                 if !part_symbols[voice_idx].is_empty() && !decoded.is_empty() {
                     let ends_with_barline = part_symbols[voice_idx]
                         .last()
@@ -512,6 +572,9 @@ impl OmrBackend for LocalOnnxOmrBackend {
             used_onnx_recognition: true,
             recognized_notes,
             warnings,
+            omr_map: OmrMeasureMap {
+                locations: map_locations,
+            },
         })
     }
 }
@@ -974,7 +1037,11 @@ where
         parts: parts.clone(),
     };
 
-    let omr_map = build_omr_measure_map_from_pages(&rasterized_pages, &parts);
+    let omr_map = if !recognition.omr_map.locations.is_empty() {
+        recognition.omr_map
+    } else {
+        build_omr_measure_map_from_pages(&rasterized_pages, &parts)
+    };
 
     save_project_full(
         &choral_path,
@@ -5941,10 +6008,77 @@ fn detect_internal_barlines_on_staff(
                 }
             }
 
+            // Vérifie que le trait vertical est bien une barre de mesure dégagée et non le fût
+            // vertical d'un chiffrage `4/4` (ou d'un dièse `#` d'armure) entouré d'encre dans
+            // plusieurs interlignes (ex. *Dreams* p. 1 système 1 : `4♯` + `4/4`).
+            let mut is_glyph_stroke = false;
+            if bar_w <= 8 && !touches_notehead && staff.line_ys.len() == 5 {
+                let gap_w = (0.48 * unit).round().max(3.0) as u32;
+                let run_end = x.saturating_sub(1);
+                let mut cluttered_left = 0usize;
+                let mut cluttered_right = 0usize;
+
+                for k in 0..4 {
+                    let ly0 = staff.line_ys[k] as usize;
+                    let ly1 = staff.line_ys[k + 1] as usize;
+                    let margin = ((ly1.saturating_sub(ly0)) / 4).max(1);
+                    let sy0 = (ly0 + margin).min(h as usize - 1);
+                    let sy1 = ly1.saturating_sub(margin).max(sy0);
+
+                    // Zone immédiatement à gauche de `run_start`.
+                    let lx0 = run_start.saturating_sub(gap_w + 1);
+                    let lx1 = run_start.saturating_sub(1);
+                    if lx1 > lx0 {
+                        let mut tot = 0u32;
+                        let mut dk = 0u32;
+                        for yy in sy0..=sy1 {
+                            let row = yy * pw;
+                            for xx in lx0..lx1 {
+                                tot += 1;
+                                if gray[row + (xx as usize)] < 165 {
+                                    dk += 1;
+                                }
+                            }
+                        }
+                        if tot > 0 && dk * 100 >= tot * 32 {
+                            cluttered_left += 1;
+                        }
+                    }
+
+                    // Zone immédiatement à droite de `run_end`.
+                    let rx0 = (run_end + 1).min(w);
+                    let rx1 = (run_end + 1 + gap_w).min(w);
+                    if rx1 > rx0 {
+                        let mut tot = 0u32;
+                        let mut dk = 0u32;
+                        for yy in sy0..=sy1 {
+                            let row = yy * pw;
+                            for xx in rx0..rx1 {
+                                tot += 1;
+                                if gray[row + (xx as usize)] < 165 {
+                                    dk += 1;
+                                }
+                            }
+                        }
+                        if tot > 0 && dk * 100 >= tot * 32 {
+                            cluttered_right += 1;
+                        }
+                    }
+                }
+
+                // Un chiffre `4/4` remplit au moins 2 interlignes à gauche (les deux `4`) et
+                // souvent 1–2 à droite ; une barre simple ou double `||` garde au moins un côté libre.
+                if (cluttered_left >= 2 && (cluttered_right >= 1 || cluttered_left >= 3))
+                    || (cluttered_right >= 2 && (cluttered_left >= 1 || cluttered_right >= 3))
+                {
+                    is_glyph_stroke = true;
+                }
+            }
+
             // Vérifie que les lignes de portée continuent réellement à droite de `bar_center`
             // (exclut toute barre finale ou double-barre en fin de système).
             let mut staff_continues_right = true;
-            if bar_w <= 8 && !touches_notehead && staff.line_ys.len() == 5 {
+            if bar_w <= 8 && !touches_notehead && !is_glyph_stroke && staff.line_ys.len() == 5 {
                 let r_lo = (bar_center + (1.0 * unit).round().max(8.0) as u32).min(w.saturating_sub(1));
                 let r_hi = (bar_center + (3.2 * unit).round().max(24.0) as u32).min(w.saturating_sub(1));
                 if r_hi <= r_lo + 4 {
@@ -5972,7 +6106,7 @@ fn detect_internal_barlines_on_staff(
                 }
             }
 
-            if bar_w <= 8 && !touches_notehead && staff_continues_right {
+            if bar_w <= 8 && !touches_notehead && !is_glyph_stroke && staff_continues_right {
                 bars.push(bar_center);
                 x = bar_center + (2.5 * unit).round() as u32;
                 continue;
@@ -7986,5 +8120,57 @@ mod tests {
             );
         }
         assert_eq!(extract_leading_header(&sys2[0]).key_fifths, Some(4));
+    }
+
+    #[test]
+    fn detect_internal_barlines_ignores_four_four_time_signature_and_keeps_real_barlines() {
+        let w = 900usize;
+        let h = 140usize;
+        let mut gray = vec![255u8; w * h];
+        let line_ys = vec![30u32, 46, 62, 78, 94]; // unit = 16 px
+        for &ly in &line_ys {
+            for x in 40..860 {
+                gray[(ly as usize) * w + x] = 20;
+            }
+        }
+        let staff = DetectedStaff {
+            x_min: 40,
+            x_max: 860,
+            y_top: 30,
+            y_bottom: 94,
+            line_ys: line_ys.clone(),
+        };
+
+        // Simule un chiffrage `4/4` à x = 180 (tige verticale continue de y=30..94 + barres
+        // obliques/horizontales épaisses à gauche et à droite dans les interlignes supérieurs et inférieurs).
+        for y in 30..=94 {
+            gray[y * w + 180] = 15;
+            gray[y * w + 181] = 15;
+        }
+        for &(yy0, yy1) in &[(34usize, 58usize), (66, 90)] {
+            for y in yy0..=yy1 {
+                for x in 172..180 {
+                    gray[y * w + x] = 15;
+                }
+            }
+            for y in (yy1 - 5)..=yy1 {
+                for x in 182..187 {
+                    gray[y * w + x] = 15;
+                }
+            }
+        }
+
+        // Deux vraies barres de mesure propres à x = 420 et x = 660.
+        for &bx in &[420usize, 660usize] {
+            for y in 30..=94 {
+                gray[y * w + bx] = 15;
+                gray[y * w + bx + 1] = 15;
+            }
+        }
+
+        let bars = detect_internal_barlines_on_staff(&gray, w as u32, h as u32, &staff);
+        assert_eq!(bars.len(), 2, "4/4 ne doit pas être détecté comme barre interne: {bars:?}");
+        assert!((bars[0] as i32 - 420).abs() <= 2);
+        assert!((bars[1] as i32 - 660).abs() <= 2);
     }
 }

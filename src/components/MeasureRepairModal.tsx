@@ -266,8 +266,12 @@ export function MeasureRepairModal({
       targetPartId: string,
       targetMeasure: number,
       targetOptions: OmrReanalyzeOptions,
+      clearPreviousResult = false,
     ) => {
       const seq = ++requestSeqRef.current;
+      if (clearPreviousResult) {
+        setResult(null);
+      }
       setIsAnalyzing(true);
       setError(null);
       try {
@@ -317,7 +321,7 @@ export function MeasureRepairModal({
 
   useEffect(() => {
     if (!isOpen || !selectedPartId) return;
-    void runAnalysis(selectedPartId, measureNumber, options);
+    void runAnalysis(selectedPartId, measureNumber, options, true);
     // Déclenche automatiquement à l'ouverture ou lors d'un changement de voix/mesure.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, selectedPartId, measureNumber]);
@@ -770,6 +774,22 @@ export function MeasureRepairModal({
         </div>
 
         <div className="modal-body repair-modal-body">
+          {isAnalyzing && (
+            <div className="repair-busy-banner" role="status" aria-live="polite">
+              <div className="repair-busy-head">
+                <Loader2 size={16} className="spin" />
+                <span>
+                  Rastérisation 500 DPI et analyse IA en cours (4 passes
+                  parallèles) — {selectedPart?.label ?? selectedPartId}, mesure{" "}
+                  {measureNumber}…
+                </span>
+              </div>
+              <div className="repair-progress-track">
+                <div className="repair-progress-bar" />
+              </div>
+            </div>
+          )}
+
           {error && (
             <div className="omr-warning-box error">
               <AlertTriangle size={15} />
@@ -803,11 +823,17 @@ export function MeasureRepairModal({
                 </span>
               </div>
             ) : result?.crop_image_data_url ? (
-              <div className="repair-crop-frame">
+              <div className={`repair-crop-frame ${isAnalyzing ? "is-loading" : ""}`}>
                 <img
                   src={result.crop_image_data_url}
                   alt={`Extrait PDF original mesure ${measureNumber}`}
                 />
+                {isAnalyzing && (
+                  <div className="repair-loading-overlay">
+                    <Loader2 size={20} className="spin" />
+                    <span>Réanalyse 500 DPI…</span>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="repair-crop-empty">
@@ -906,7 +932,7 @@ export function MeasureRepairModal({
               )}
 
               {result && result.candidates.length > 0 && (
-                <div className="repair-candidates-list">
+                <div className={`repair-candidates-list ${isAnalyzing ? "is-loading" : ""}`}>
                   {result.candidates.map((cand) => (
                     <div key={cand.id} className="repair-candidate-card">
                       <div className="repair-candidate-info">
