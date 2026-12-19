@@ -3,12 +3,15 @@ import type {
   BookSummary,
   DriveFileItem,
   DriveRole,
+  EditableMeasureEvent,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
+  OmrReanalyzeMeasureResult,
+  OmrReanalyzeOptions,
   OmrStatus,
   PartConfig,
   PlatformCapabilities,
@@ -40,6 +43,20 @@ export interface PlatformAdapter {
     path: string,
     showGuides?: boolean,
   ): Promise<SourcePdfPagePreview[]>;
+  omrReanalyzeMeasure(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    options?: OmrReanalyzeOptions,
+    musicxmlFallback?: string,
+  ): Promise<OmrReanalyzeMeasureResult>;
+  replaceMeasureInProject(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    events: EditableMeasureEvent[],
+    musicxmlFallback?: string,
+  ): Promise<string>;
   onOmrProgress(
     listener: (event: OmrProgressEvent) => void,
   ): Promise<() => void>;

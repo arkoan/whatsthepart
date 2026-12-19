@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::homr_onnx::DecodedSymbol;
-use crate::models::PartConfig;
+use crate::models::{EditableMeasureEvent, PartConfig};
 
 /// 48 divisions par noire : divisible par 2, 3, 4, 6, 8, 12, 16, 24 et 48
 /// (couvre notes pointées, doubles-pointées et triolets sans arrondi).
@@ -1600,6 +1600,505 @@ fn escape_xml(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+// ============================================================================
+// Extraction & remplacement chirurgical d'une seule mesure dans un MusicXML
+// (utilisés par la ré-analyse localisée haute précision et l'éditeur manuel).
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ExtractedMeasureContext {
+    pub clef_token: String,
+    pub key_fifths: i8,
+    pub time_beats: u8,
+    pub time_beat_type: u8,
+    pub divisions: u32,
+    pub events: Vec<EditableMeasureEvent>,
+}
+
+fn find_xml_tag_range(haystack: &str, tag: &str, start_from: usize) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut pos = start_from;
+    while let Some(rel) = haystack[pos..].find(&open_prefix) {
+        let start = pos + rel;
+        let after = start + open_prefix.len();
+        let next = haystack.as_bytes().get(after).copied();
+        if !matches!(next, Some(b'>') | Some(b' ') | Some(b'\n') | Some(b'\t')) {
+            pos = after;
+            continue;
+        }
+        let end_rel = haystack[after..].find(&close_tag)?;
+        let end = after + end_rel + close_tag.len();
+        return Some((start, end));
+    }
+    None
+}
+
+fn xml_inner_text<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = block.find(&open)? + open.len();
+    let e = block[s..].find(&close)? + s;
+    Some(block[s..e].trim())
+}
+
+fn find_part_range(xml: &str, part_id: &str) -> Option<(usize, usize)> {
+    let target_attr = format!("id=\"{part_id}\"");
+    let mut pos = 0usize;
+    while let Some((s, e)) = find_xml_tag_range(xml, "part", pos) {
+        let header_end = xml[s..e].find('>').map(|d| s + d).unwrap_or(e);
+        if xml[s..header_end].contains(&target_attr) {
+            return Some((s, e));
+        }
+        pos = e;
+    }
+    None
+}
+
+fn clef_to_homr_token(sign: &str, line: u8, octave_change: i8) -> String {
+    match (sign, line, octave_change) {
+        ("G", 2, -1) => "clef_G2_8vb".to_string(),
+        ("G", 2, 1) => "clef_G2_8va".to_string(),
+        ("F", 4, _) => "clef_F4".to_string(),
+        ("C", 3, _) => "clef_C3".to_string(),
+        ("C", 4, _) => "clef_C4".to_string(),
+        _ => "clef_G2".to_string(),
+    }
+}
+
+/// Extrait le contexte musical actif (clef, armure, chiffrage, divisions) et la liste éditable
+/// des notes/silences pour `(part_id, measure_number)` dans `xml`.
+pub fn extract_editable_measure_from_musicxml(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+) -> Result<ExtractedMeasureContext, String> {
+    if measure_number == 0 {
+        return Err("Le numéro de mesure doit être >= 1.".to_string());
+    }
+    let (ps, pe) = find_part_range(xml, part_id)
+        .ok_or_else(|| format!("Voix '{part_id}' introuvable dans la partition MusicXML."))?;
+    let part_xml = &xml[ps..pe];
+
+    let mut divisions: u32 = DIVISIONS_PER_QUARTER;
+    let mut key_fifths: i8 = 0;
+    let mut time_beats: u8 = 4;
+    let mut time_beat_type: u8 = 4;
+    let mut clef_token = "clef_G2".to_string();
+
+    let mut pos = 0usize;
+    let mut cur_m = 0usize;
+    let mut target_measure_xml: Option<&str> = None;
+
+    while let Some((ms, me)) = find_xml_tag_range(part_xml, "measure", pos) {
+        cur_m += 1;
+        let m_xml = &part_xml[ms..me];
+
+        if let Some((as_, ae)) = find_xml_tag_range(m_xml, "attributes", 0) {
+            let attr = &m_xml[as_..ae];
+            if let Some(d) = xml_inner_text(attr, "divisions").and_then(|s| s.parse::<u32>().ok()) {
+                if d > 0 {
+                    divisions = d;
+                }
+            }
+            if let Some((ks, ke)) = find_xml_tag_range(attr, "key", 0) {
+                if let Some(f) = xml_inner_text(&attr[ks..ke], "fifths").and_then(|s| s.parse::<i8>().ok()) {
+                    key_fifths = f.clamp(-7, 7);
+                }
+            }
+            if let Some((ts, te)) = find_xml_tag_range(attr, "time", 0) {
+                let tb = &attr[ts..te];
+                if let Some(b) = xml_inner_text(tb, "beats").and_then(|s| s.parse::<u8>().ok()) {
+                    time_beats = b;
+                }
+                if let Some(bt) = xml_inner_text(tb, "beat-type").and_then(|s| s.parse::<u8>().ok()) {
+                    time_beat_type = bt;
+                }
+            }
+            if let Some((cs, ce)) = find_xml_tag_range(attr, "clef", 0) {
+                let cb = &attr[cs..ce];
+                let sign = xml_inner_text(cb, "sign").unwrap_or("G");
+                let line = xml_inner_text(cb, "line")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(if sign == "F" { 4 } else { 2 });
+                let oct = xml_inner_text(cb, "clef-octave-change")
+                    .and_then(|s| s.parse::<i8>().ok())
+                    .unwrap_or(0);
+                clef_token = clef_to_homr_token(sign, line, oct);
+            }
+        }
+
+        if cur_m == measure_number {
+            target_measure_xml = Some(m_xml);
+            break;
+        }
+        pos = me;
+    }
+
+    let m_xml = target_measure_xml.ok_or_else(|| {
+        format!("Mesure {measure_number} introuvable dans la voix '{part_id}' ({cur_m} mesure(s)).")
+    })?;
+
+    let mut events = Vec::new();
+    let mut n_pos = 0usize;
+    while let Some((ns, ne)) = find_xml_tag_range(m_xml, "note", n_pos) {
+        let n_xml = &m_xml[ns..ne];
+        n_pos = ne;
+        if n_xml.contains("<grace") {
+            continue;
+        }
+        let is_rest = n_xml.contains("<rest");
+        let is_chord = n_xml.contains("<chord");
+        let raw_dur = xml_inner_text(n_xml, "duration")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(divisions);
+        let ticks = ((raw_dur as u64 * DIVISIONS_PER_QUARTER as u64 + (divisions as u64 / 2))
+            / (divisions.max(1) as u64))
+            .max(6) as u32;
+
+        let dots = n_xml.matches("<dot/>").count().min(2) as u8;
+        let note_type = xml_inner_text(n_xml, "type")
+            .map(str::to_string)
+            .or_else(|| ticks_to_note_type_and_dots(ticks).map(|(t, _)| t.to_string()))
+            .unwrap_or_else(|| "quarter".to_string());
+
+        let (step, alter, octave) = if is_rest {
+            ("R".to_string(), 0, 4)
+        } else {
+            let step = xml_inner_text(n_xml, "step")
+                .unwrap_or("C")
+                .to_string();
+            let alter = xml_inner_text(n_xml, "alter")
+                .and_then(|s| s.parse::<i8>().ok())
+                .unwrap_or(0);
+            let octave = xml_inner_text(n_xml, "octave")
+                .and_then(|s| s.parse::<i8>().ok())
+                .unwrap_or(4);
+            (step, alter, octave)
+        };
+
+        let tie_start =
+            n_xml.contains("<tie type=\"start\"") || n_xml.contains("<tied type=\"start\"");
+        let tie_stop =
+            n_xml.contains("<tie type=\"stop\"") || n_xml.contains("<tied type=\"stop\"");
+
+        events.push(EditableMeasureEvent {
+            is_rest,
+            is_chord,
+            step,
+            alter,
+            octave,
+            duration_ticks: ticks,
+            note_type,
+            dots,
+            tie_start,
+            tie_stop,
+        });
+    }
+
+    Ok(ExtractedMeasureContext {
+        clef_token,
+        key_fifths,
+        time_beats,
+        time_beat_type,
+        divisions,
+        events,
+    })
+}
+
+/// Convertit une tranche de symboles `DecodedSymbol` (une mesure isolée reconnue par `homr`)
+/// en événements éditables normalisés selon la clef, l'armure et la signature rythmique connues.
+/// Retourne `(events, naturally_exact_duration)`.
+pub fn convert_decoded_symbols_to_editable_measure(
+    symbols: &[DecodedSymbol],
+    clef_token: &str,
+    key_fifths: i8,
+    time_sig: (u8, u8),
+    force_monophonic: bool,
+) -> (Vec<EditableMeasureEvent>, bool) {
+    let clef = parse_clef_token(clef_token).unwrap_or_default();
+    let target_ticks = measure_duration_ticks(time_sig);
+
+    let mut prefixed = Vec::with_capacity(symbols.len() + 3);
+    prefixed.push(DecodedSymbol {
+        rhythm: clef_token.to_string(),
+        pitch: "_".to_string(),
+        lift: "_".to_string(),
+        position: ".".to_string(),
+        articulation: ".".to_string(),
+        slur: ".".to_string(),
+        attention: None,
+    });
+    prefixed.push(DecodedSymbol {
+        rhythm: format!("keySignature_{key_fifths}"),
+        pitch: ".".to_string(),
+        lift: ".".to_string(),
+        position: ".".to_string(),
+        articulation: ".".to_string(),
+        slur: ".".to_string(),
+        attention: None,
+    });
+
+    let mut skip_next_chord_note = false;
+    for s in symbols {
+        let tok = s.rhythm.as_str();
+        if tok.starts_with("clef_")
+            || tok.starts_with("keySignature_")
+            || tok.starts_with("timeSignature/")
+            || tok.contains("barline")
+            || tok.contains("repeat")
+        {
+            continue;
+        }
+        if force_monophonic {
+            if tok == "chord" {
+                skip_next_chord_note = true;
+                continue;
+            }
+            if skip_next_chord_note {
+                skip_next_chord_note = false;
+                continue;
+            }
+        }
+        prefixed.push(s.clone());
+    }
+
+    let (measures, _) = parse_voice_symbols(&prefixed, clef);
+    let Some(mut measure) = measures.into_iter().next() else {
+        return (
+            vec![EditableMeasureEvent {
+                is_rest: true,
+                is_chord: false,
+                step: "R".to_string(),
+                alter: 0,
+                octave: 4,
+                duration_ticks: target_ticks,
+                note_type: "whole".to_string(),
+                dots: 0,
+                tie_start: false,
+                tie_stop: false,
+            }],
+            false,
+        );
+    };
+
+    let raw_ticks = measure_events_ticks(&measure.events);
+    let naturally_exact = raw_ticks == target_ticks;
+    repair_measure_duration(&mut measure, target_ticks);
+
+    let mut single = vec![measure];
+    convert_same_pitch_slurs_to_ties(&mut single);
+    let final_m = single.remove(0);
+
+    let editable: Vec<EditableMeasureEvent> = final_m
+        .events
+        .into_iter()
+        .map(|ev| match ev {
+            MeasureEvent::Note {
+                step,
+                alter,
+                octave,
+                duration_ticks,
+                note_type,
+                dots,
+                is_chord,
+                tie_start,
+                tie_stop,
+                ..
+            } => EditableMeasureEvent {
+                is_rest: false,
+                is_chord,
+                step: step.to_string(),
+                alter,
+                octave,
+                duration_ticks,
+                note_type: note_type.to_string(),
+                dots,
+                tie_start,
+                tie_stop,
+            },
+            MeasureEvent::Rest {
+                duration_ticks,
+                note_type,
+                dots,
+                ..
+            } => EditableMeasureEvent {
+                is_rest: true,
+                is_chord: false,
+                step: "R".to_string(),
+                alter: 0,
+                octave: 4,
+                duration_ticks,
+                note_type: note_type.to_string(),
+                dots,
+                tie_start: false,
+                tie_stop: false,
+            },
+        })
+        .collect();
+
+    (editable, naturally_exact)
+}
+
+/// Remplace chirurgicalement uniquement les notes/silences de `(part_id, measure_number)` dans
+/// `xml`, en préservant intégralement `<attributes>`, `<barline>` et toutes les autres mesures/voix.
+pub fn replace_measure_in_musicxml(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+    new_events: &[EditableMeasureEvent],
+) -> Result<String, String> {
+    let ctx = extract_editable_measure_from_musicxml(xml, part_id, measure_number)?;
+    let (ps, pe) = find_part_range(xml, part_id)
+        .ok_or_else(|| format!("Voix '{part_id}' introuvable."))?;
+    let part_xml = &xml[ps..pe];
+
+    let mut pos = 0usize;
+    let mut cur_m = 0usize;
+    let mut target_range: Option<(usize, usize)> = None;
+    while let Some((ms, me)) = find_xml_tag_range(part_xml, "measure", pos) {
+        cur_m += 1;
+        if cur_m == measure_number {
+            target_range = Some((ps + ms, ps + me));
+            break;
+        }
+        pos = me;
+    }
+
+    let (abs_ms, abs_me) = target_range
+        .ok_or_else(|| format!("Mesure {measure_number} introuvable dans '{part_id}'."))?;
+    let m_xml = &xml[abs_ms..abs_me];
+
+    // Préserve la balise ouvrante `<measure ...>`, le bloc `<attributes>` et d'éventuelles `<barline>`.
+    let open_end = m_xml
+        .find('>')
+        .ok_or_else(|| "Balise <measure> malformée.".to_string())?
+        + 1;
+    let open_tag = &m_xml[..open_end];
+
+    let mut preserved_attributes = Vec::new();
+    let mut a_pos = open_end;
+    while let Some((s, e)) = find_xml_tag_range(m_xml, "attributes", a_pos) {
+        preserved_attributes.push(m_xml[s..e].to_string());
+        a_pos = e;
+    }
+
+    let mut preserved_barlines = Vec::new();
+    let mut b_pos = open_end;
+    while let Some((s, e)) = find_xml_tag_range(m_xml, "barline", b_pos) {
+        preserved_barlines.push(m_xml[s..e].to_string());
+        b_pos = e;
+    }
+
+    let mut rebuilt = String::new();
+    rebuilt.push_str(open_tag);
+    rebuilt.push('\n');
+    for attr in preserved_attributes {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(attr.trim());
+        rebuilt.push('\n');
+    }
+
+    let target_ticks = measure_duration_ticks((ctx.time_beats, ctx.time_beat_type));
+    let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
+
+    if new_events.is_empty() {
+        let dur_scaled = ((target_ticks as u64 * ctx.divisions as u64)
+            / DIVISIONS_PER_QUARTER as u64)
+            .max(1);
+        rebuilt.push_str(&format!(
+            "      <note><rest measure=\"yes\"/><duration>{dur_scaled}</duration><voice>1</voice><type>whole</type></note>\n"
+        ));
+    } else {
+        for ev in new_events {
+            let dur_scaled = ((ev.duration_ticks as u64 * ctx.divisions as u64
+                + (DIVISIONS_PER_QUARTER as u64 / 2))
+                / DIVISIONS_PER_QUARTER as u64)
+                .max(1);
+            let dots_xml = "<dot/>".repeat(ev.dots.min(2) as usize);
+
+            if ev.is_rest {
+                let is_whole_m = new_events.len() == 1 && ev.duration_ticks >= target_ticks;
+                rebuilt.push_str(&format!(
+                    "      <note><rest{}/><duration>{dur_scaled}</duration><voice>1</voice><type>{}</type>{dots_xml}</note>\n",
+                    if is_whole_m { " measure=\"yes\"" } else { "" },
+                    ev.note_type
+                ));
+                continue;
+            }
+
+            let step_char = ev
+                .step
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .filter(|c| matches!(c, 'A'..='G'))
+                .unwrap_or('C');
+            let alter = ev.alter.clamp(-2, 2);
+            let octave = ev.octave.clamp(0, 8);
+
+            let expected_alter = measure_accidentals
+                .get(&(step_char, octave))
+                .copied()
+                .unwrap_or_else(|| key_signature_alter(ctx.key_fifths, step_char));
+            let acc_xml = if alter != expected_alter {
+                measure_accidentals.insert((step_char, octave), alter);
+                let name = match alter {
+                    2 => "double-sharp",
+                    1 => "sharp",
+                    0 => "natural",
+                    -1 => "flat",
+                    -2 => "flat-flat",
+                    _ => "natural",
+                };
+                format!("<accidental>{name}</accidental>")
+            } else {
+                String::new()
+            };
+
+            let chord_xml = if ev.is_chord { "<chord/>" } else { "" };
+            let alter_xml = if alter != 0 {
+                format!("<alter>{alter}</alter>")
+            } else {
+                String::new()
+            };
+            let tie_stop_xml = if ev.tie_stop { "<tie type=\"stop\"/>" } else { "" };
+            let tie_start_xml = if ev.tie_start { "<tie type=\"start\"/>" } else { "" };
+
+            let mut notations = String::new();
+            if ev.tie_stop {
+                notations.push_str("<tied type=\"stop\"/>");
+            }
+            if ev.tie_start {
+                notations.push_str("<tied type=\"start\"/>");
+            }
+            let notations_xml = if notations.is_empty() {
+                String::new()
+            } else {
+                format!("<notations>{notations}</notations>")
+            };
+
+            rebuilt.push_str(&format!(
+                "      <note>{chord_xml}<pitch><step>{step_char}</step>{alter_xml}<octave>{octave}</octave></pitch><duration>{dur_scaled}</duration>{tie_stop_xml}{tie_start_xml}<voice>1</voice><type>{}</type>{dots_xml}{acc_xml}{notations_xml}</note>\n",
+                ev.note_type
+            ));
+        }
+    }
+
+    for bl in preserved_barlines {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(bl.trim());
+        rebuilt.push('\n');
+    }
+    rebuilt.push_str("    </measure>");
+
+    let mut out = String::with_capacity(xml.len() + rebuilt.len());
+    out.push_str(&xml[..abs_ms]);
+    out.push_str(&rebuilt);
+    out.push_str(&xml[abs_me..]);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1821,5 +2320,47 @@ mod tests {
         assert!(!xml.contains("<slur "), "Aucune liaison de phrasé ne doit traverser un silence: {xml}");
         assert_eq!(xml.matches("<tie type=\"start\"/>").count(), 1);
         assert_eq!(xml.matches("<tie type=\"stop\"/>").count(), 1);
+    }
+
+    #[test]
+    fn extract_and_replace_single_measure_preserves_attributes_and_other_measures() {
+        let xml = r#"<score-partwise version="3.1">
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>48</divisions><key><fifths>3</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>B</step><alter>1</alter><octave>5</octave></pitch><duration>192</duration><voice>1</voice><type>whole</type><accidental>sharp</accidental></note>
+      <barline location="right"><bar-style>light-heavy</bar-style></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let ctx = extract_editable_measure_from_musicxml(xml, "P1", 2).expect("extract M2");
+        assert_eq!(ctx.clef_token, "clef_G2");
+        assert_eq!(ctx.key_fifths, 3);
+        assert_eq!(ctx.time_beats, 4);
+        assert_eq!(ctx.events.len(), 1);
+        assert_eq!(ctx.events[0].step, "B");
+        assert_eq!(ctx.events[0].alter, 1);
+
+        let fixed = vec![EditableMeasureEvent {
+            is_rest: false,
+            is_chord: false,
+            step: "C".to_string(),
+            alter: 1,
+            octave: 4,
+            duration_ticks: 192,
+            note_type: "whole".to_string(),
+            dots: 0,
+            tie_start: false,
+            tie_stop: true,
+        }];
+        let updated = replace_measure_in_musicxml(xml, "P1", 2, &fixed).expect("replace M2");
+        assert!(updated.contains("<step>A</step><octave>4</octave>")); // M1 intacte
+        assert!(updated.contains("<step>C</step><alter>1</alter><octave>4</octave>"));
+        assert!(!updated.contains("<accidental>sharp</accidental>")); // C# est dans l'armure 3#!
+        assert!(updated.contains("<bar-style>light-heavy</bar-style>")); // barre finale préservée
     }
 }

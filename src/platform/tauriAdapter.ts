@@ -5,12 +5,15 @@ import type {
   BookSummary,
   DriveFileItem,
   DriveRole,
+  EditableMeasureEvent,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
+  OmrReanalyzeMeasureResult,
+  OmrReanalyzeOptions,
   OmrStatus,
   PartConfig,
   PlatformCapabilities,
@@ -68,6 +71,38 @@ export class TauriAdapter implements PlatformAdapter {
     return invoke<SourcePdfPagePreview[]>("get_project_source_pdf_pages", {
       path,
       showGuides,
+    });
+  }
+
+  async omrReanalyzeMeasure(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    options?: OmrReanalyzeOptions,
+    musicxmlFallback?: string,
+  ): Promise<OmrReanalyzeMeasureResult> {
+    return invoke<OmrReanalyzeMeasureResult>("omr_reanalyze_measure", {
+      path,
+      partId,
+      measureNumber,
+      options: options ?? null,
+      musicxmlFallback: musicxmlFallback ?? null,
+    });
+  }
+
+  async replaceMeasureInProject(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    events: EditableMeasureEvent[],
+    musicxmlFallback?: string,
+  ): Promise<string> {
+    return invoke<string>("replace_measure_in_project", {
+      path,
+      partId,
+      measureNumber,
+      events,
+      musicxmlFallback: musicxmlFallback ?? null,
     });
   }
 

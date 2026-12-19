@@ -4,12 +4,15 @@ import type {
   BookSummary,
   DriveFileItem,
   DriveRole,
+  EditableMeasureEvent,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
+  OmrReanalyzeMeasureResult,
+  OmrReanalyzeOptions,
   OmrStatus,
   PartConfig,
   PlatformCapabilities,
@@ -411,6 +414,55 @@ export class WebAdapter implements PlatformAdapter {
     return [];
   }
 
+  async omrReanalyzeMeasure(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    _options?: OmrReanalyzeOptions,
+    musicxmlFallback?: string,
+  ): Promise<OmrReanalyzeMeasureResult> {
+    const projects = this.readProjectsMap();
+    const xml = (path ? projects[path]?.musicxml : null) ?? musicxmlFallback ?? "";
+    const parsed = parseWebMeasureFromXml(xml, partId, measureNumber);
+    return {
+      part_id: partId,
+      measure_number: measureNumber,
+      page_number: null,
+      clef: parsed.clef,
+      key_fifths: parsed.keyFifths,
+      time_beats: parsed.timeBeats,
+      time_beat_type: parsed.timeBeatType,
+      crop_image_data_url: null,
+      current_events: parsed.events,
+      candidates: [],
+      elapsed_ms: 0,
+      warnings: [
+        "La réanalyse IA 500 DPI est disponible sur l'application native ; l'éditeur manuel de mesure reste pleinement actif ici.",
+      ],
+    };
+  }
+
+  async replaceMeasureInProject(
+    path: string,
+    partId: string,
+    measureNumber: number,
+    events: EditableMeasureEvent[],
+    musicxmlFallback?: string,
+  ): Promise<string> {
+    const projects = this.readProjectsMap();
+    const existing = path ? projects[path] : undefined;
+    const baseXml = existing?.musicxml ?? musicxmlFallback;
+    if (!baseXml) {
+      throw new Error("Aucune partition MusicXML disponible pour la mise à jour.");
+    }
+    const updatedXml = replaceWebMeasureInXml(baseXml, partId, measureNumber, events);
+    if (path && existing) {
+      projects[path] = { ...existing, musicxml: updatedXml };
+      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
+    }
+    return updatedXml;
+  }
+
   async onOmrProgress(
     _listener: (event: OmrProgressEvent) => void,
   ): Promise<() => void> {
@@ -702,4 +754,197 @@ export class WebAdapter implements PlatformAdapter {
       return {};
     }
   }
+}
+
+function parseWebMeasureFromXml(
+  xml: string,
+  partId: string,
+  measureNumber: number,
+): {
+  clef: string;
+  keyFifths: number;
+  timeBeats: number;
+  timeBeatType: number;
+  events: EditableMeasureEvent[];
+} {
+  let clef = "clef_G2";
+  let keyFifths = 0;
+  let timeBeats = 4;
+  let timeBeatType = 4;
+  const events: EditableMeasureEvent[] = [];
+  if (!xml || typeof DOMParser === "undefined") {
+    return { clef, keyFifths, timeBeats, timeBeatType, events };
+  }
+
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  const partEl = doc.querySelector(`part[id="${CSS.escape(partId)}"]`);
+  if (!partEl) {
+    return { clef, keyFifths, timeBeats, timeBeatType, events };
+  }
+
+  let divisions = 8;
+  const measures = Array.from(partEl.querySelectorAll(":scope > measure"));
+  for (let i = 0; i < measures.length; i += 1) {
+    const mEl = measures[i];
+    const mNum = Number(mEl.getAttribute("number")) || i + 1;
+    const divTxt = mEl.querySelector("attributes > divisions")?.textContent;
+    if (divTxt && Number(divTxt) > 0) divisions = Number(divTxt);
+    const fifthsTxt = mEl.querySelector("attributes > key > fifths")?.textContent;
+    if (fifthsTxt !== null && fifthsTxt !== undefined) keyFifths = Number(fifthsTxt) || 0;
+    const beatsTxt = mEl.querySelector("attributes > time > beats")?.textContent;
+    const beatTypeTxt = mEl.querySelector("attributes > time > beat-type")?.textContent;
+    if (beatsTxt && beatTypeTxt) {
+      timeBeats = Number(beatsTxt) || 4;
+      timeBeatType = Number(beatTypeTxt) || 4;
+    }
+    const sign = mEl.querySelector("attributes > clef > sign")?.textContent?.trim();
+    const line = mEl.querySelector("attributes > clef > line")?.textContent?.trim();
+    const octCh = mEl.querySelector("attributes > clef > clef-octave-change")?.textContent?.trim();
+    if (sign === "F") clef = "clef_F4";
+    else if (sign === "C") clef = line === "4" ? "clef_C4" : "clef_C3";
+    else if (sign === "G") clef = octCh === "-1" ? "clef_G2_8vb" : "clef_G2";
+
+    if (mNum === measureNumber) {
+      const notes = Array.from(mEl.querySelectorAll(":scope > note"));
+      for (const nEl of notes) {
+        const isRest = Boolean(nEl.querySelector(":scope > rest"));
+        const isChord = Boolean(nEl.querySelector(":scope > chord"));
+        const rawDur = Number(nEl.querySelector(":scope > duration")?.textContent) || divisions;
+        const durationTicks = Math.max(1, Math.round((rawDur * 8) / divisions));
+        const noteType = nEl.querySelector(":scope > type")?.textContent?.trim() || "quarter";
+        const dots = nEl.querySelectorAll(":scope > dot").length;
+        const step = nEl.querySelector(":scope > pitch > step")?.textContent?.trim() || "C";
+        const alter = Number(nEl.querySelector(":scope > pitch > alter")?.textContent) || 0;
+        const octave = Number(nEl.querySelector(":scope > pitch > octave")?.textContent) || 4;
+        const ties = Array.from(nEl.querySelectorAll(":scope > tie")).map((t) =>
+          t.getAttribute("type"),
+        );
+        events.push({
+          is_rest: isRest,
+          is_chord: isChord,
+          step,
+          alter,
+          octave,
+          duration_ticks: durationTicks,
+          note_type: noteType,
+          dots,
+          tie_start: ties.includes("start"),
+          tie_stop: ties.includes("stop"),
+        });
+      }
+      break;
+    }
+  }
+  return { clef, keyFifths, timeBeats, timeBeatType, events };
+}
+
+function replaceWebMeasureInXml(
+  xml: string,
+  partId: string,
+  measureNumber: number,
+  events: EditableMeasureEvent[],
+): string {
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  const partEl = doc.querySelector(`part[id="${CSS.escape(partId)}"]`);
+  if (!partEl) {
+    throw new Error(`Pupitre ${partId} introuvable dans le MusicXML.`);
+  }
+  let divisions = 8;
+  const measures = Array.from(partEl.querySelectorAll(":scope > measure"));
+  let targetMeasure: Element | null = null;
+  for (let i = 0; i < measures.length; i += 1) {
+    const mEl = measures[i];
+    const divTxt = mEl.querySelector("attributes > divisions")?.textContent;
+    if (divTxt && Number(divTxt) > 0) divisions = Number(divTxt);
+    const mNum = Number(mEl.getAttribute("number")) || i + 1;
+    if (mNum === measureNumber) {
+      targetMeasure = mEl;
+      break;
+    }
+  }
+  if (!targetMeasure) {
+    throw new Error(`Mesure ${measureNumber} introuvable pour ${partId}.`);
+  }
+
+  for (const child of Array.from(targetMeasure.children)) {
+    if (child.tagName === "note" || child.tagName === "backup" || child.tagName === "forward") {
+      targetMeasure.removeChild(child);
+    }
+  }
+
+  const barline = targetMeasure.querySelector(":scope > barline");
+  for (const ev of events) {
+    const noteEl = doc.createElement("note");
+    if (ev.is_chord && !ev.is_rest) {
+      noteEl.appendChild(doc.createElement("chord"));
+    }
+    if (ev.is_rest) {
+      noteEl.appendChild(doc.createElement("rest"));
+    } else {
+      const pitchEl = doc.createElement("pitch");
+      const stepEl = doc.createElement("step");
+      stepEl.textContent = ev.step;
+      pitchEl.appendChild(stepEl);
+      if (ev.alter !== 0) {
+        const alterEl = doc.createElement("alter");
+        alterEl.textContent = String(ev.alter);
+        pitchEl.appendChild(alterEl);
+      }
+      const octEl = doc.createElement("octave");
+      octEl.textContent = String(ev.octave);
+      pitchEl.appendChild(octEl);
+      noteEl.appendChild(pitchEl);
+    }
+    const durEl = doc.createElement("duration");
+    durEl.textContent = String(Math.max(1, Math.round((ev.duration_ticks * divisions) / 8)));
+    noteEl.appendChild(durEl);
+
+    if (!ev.is_rest) {
+      if (ev.tie_stop) {
+        const t = doc.createElement("tie");
+        t.setAttribute("type", "stop");
+        noteEl.appendChild(t);
+      }
+      if (ev.tie_start) {
+        const t = doc.createElement("tie");
+        t.setAttribute("type", "start");
+        noteEl.appendChild(t);
+      }
+    }
+
+    const voiceEl = doc.createElement("voice");
+    voiceEl.textContent = "1";
+    noteEl.appendChild(voiceEl);
+
+    const typeEl = doc.createElement("type");
+    typeEl.textContent = ev.note_type || "quarter";
+    noteEl.appendChild(typeEl);
+
+    for (let d = 0; d < (ev.dots || 0); d += 1) {
+      noteEl.appendChild(doc.createElement("dot"));
+    }
+
+    if (!ev.is_rest && (ev.tie_start || ev.tie_stop)) {
+      const notations = doc.createElement("notations");
+      if (ev.tie_stop) {
+        const t = doc.createElement("tied");
+        t.setAttribute("type", "stop");
+        notations.appendChild(t);
+      }
+      if (ev.tie_start) {
+        const t = doc.createElement("tied");
+        t.setAttribute("type", "start");
+        notations.appendChild(t);
+      }
+      noteEl.appendChild(notations);
+    }
+
+    if (barline) {
+      targetMeasure.insertBefore(noteEl, barline);
+    } else {
+      targetMeasure.appendChild(noteEl);
+    }
+  }
+
+  return new XMLSerializer().serializeToString(doc);
 }

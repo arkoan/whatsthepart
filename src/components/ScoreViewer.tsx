@@ -11,6 +11,7 @@ import {
   RotateCcw,
   ScanLine,
   ScrollText,
+  Sparkles,
   Sun,
   ZoomIn,
   ZoomOut,
@@ -48,6 +49,7 @@ export interface ScoreViewerProps {
   onNoteTap: (note: NoteEntry) => void;
   onSeekBeat: (beat: number) => void;
   onCursorDragStateChange?: (isDragging: boolean) => void;
+  onRequestMeasureRepair?: (partId: string, measureNumber: number) => void;
 }
 
 interface BeatAnchorRect {
@@ -150,6 +152,7 @@ export function ScoreViewer({
   onNoteTap,
   onSeekBeat,
   onCursorDragStateChange,
+  onRequestMeasureRepair,
 }: ScoreViewerProps) {
   const [verovioZoom, setVerovioZoom] = useState<number>(100);
   const [rasterZoom, setRasterZoom] = useState<number>(100);
@@ -677,6 +680,78 @@ export function ScoreViewer({
     }
   };
 
+  const defaultRepairPartId = useMemo(() => {
+    const preferred =
+      parts.find((p) => p.mix_mode === "solo") ??
+      parts.find((p) => p.mix_mode === "focus") ??
+      parts[0];
+    return preferred?.part_id ?? "P1";
+  }, [parts]);
+
+  const activePlayheadMeasureNumber = useMemo(() => {
+    if (measures.length === 0) return 1;
+    let found = measures[0].measureNumber;
+    for (const m of measures) {
+      if (m.startBeat <= currentBeat + 0.02) {
+        found = m.measureNumber;
+      } else {
+        break;
+      }
+    }
+    return found;
+  }, [measures, currentBeat]);
+
+  const handleSvgContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!onRequestMeasureRepair) return;
+    const target = event.target as Element | null;
+    if (!target || target.closest(".cursor-grab-handle")) return;
+
+    const noteGroup = target.closest("g.note");
+    if (noteGroup) {
+      const noteId = noteGroup.getAttribute("id");
+      const entry = noteId ? noteIndex.get(noteId) : undefined;
+      if (entry) {
+        event.preventDefault();
+        onRequestMeasureRepair(entry.partId, entry.measureNumber);
+        return;
+      }
+    }
+
+    const measureEl = target.closest("g.measure");
+    if (!measureEl) return;
+
+    const measureId = measureEl.getAttribute("id");
+    const matchedMeasure = measureId ? measureById.get(measureId) : undefined;
+    const resolvedMeasureNum =
+      matchedMeasure?.measureNumber ?? activePlayheadMeasureNumber;
+
+    let resolvedPartId = defaultRepairPartId;
+    const staffEls = Array.from(measureEl.querySelectorAll("g.staff"));
+    if (staffEls.length > 0 && parts.length > 0) {
+      const directStaff = target.closest("g.staff");
+      let staffIdx = directStaff ? staffEls.indexOf(directStaff) : -1;
+      if (staffIdx < 0) {
+        // Si le clic droit tombe entre deux portées de la mesure, choisit la portée la plus proche en Y.
+        let bestDist = Number.POSITIVE_INFINITY;
+        staffEls.forEach((stEl, idx) => {
+          const rect = stEl.getBoundingClientRect();
+          const midY = (rect.top + rect.bottom) / 2;
+          const dist = Math.abs(event.clientY - midY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            staffIdx = idx;
+          }
+        });
+      }
+      if (staffIdx >= 0 && staffIdx < parts.length) {
+        resolvedPartId = parts[staffIdx].part_id;
+      }
+    }
+
+    event.preventDefault();
+    onRequestMeasureRepair(resolvedPartId, resolvedMeasureNum);
+  };
+
   const renderVerovioSheets = () => (
     <div
       className="verovio-pages-stack"
@@ -699,6 +774,7 @@ export function ScoreViewer({
             className={`verovio-page-sheet ${darkStandMode ? "dark-stand" : ""}`}
             onPointerDown={handleSvgPointerDown}
             onDoubleClick={handleSvgDoubleClick}
+            onContextMenu={handleSvgContextMenu}
           >
             <div
               className="verovio-svg-host"
@@ -791,11 +867,27 @@ export function ScoreViewer({
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Mode Oreille — cliquez une note pour l'entendre, double-cliquez ou glissez la poignée rouge pour déplacer le marqueur."
-            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, ou glissez la poignée rouge."}
+            ? "Mode Oreille — cliquez une note pour l'entendre, double-cliquez pour déplacer le marqueur, clic droit sur une mesure pour la corriger."
+            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, clic droit sur une mesure pour la corriger."}
         </span>
 
         <div className="viewer-controls">
+          {onRequestMeasureRepair && parts.length > 0 && (
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={() =>
+                onRequestMeasureRepair(
+                  defaultRepairPartId,
+                  activePlayheadMeasureNumber,
+                )
+              }
+              title="Réanalyser une mesure à 500 DPI ou corriger ses notes manuellement (ou clic droit sur une mesure)"
+            >
+              <Sparkles size={13} />
+              Corriger mesure
+            </button>
+          )}
           {hasSourcePdf && (
             <>
               <div

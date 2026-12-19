@@ -220,6 +220,51 @@ export interface SourcePdfPagePreview {
   image_data_url: string;
 }
 
+export interface OmrReanalyzeOptions {
+  mask_lyrics: boolean;
+  faint_scan: boolean;
+  heavy_ink: boolean;
+  force_monophonic: boolean;
+  include_staff_context: boolean;
+}
+
+export interface EditableMeasureEvent {
+  is_rest: boolean;
+  is_chord: boolean;
+  step: string;
+  alter: number;
+  octave: number;
+  duration_ticks: number;
+  note_type: string;
+  dots: number;
+  tie_start: boolean;
+  tie_stop: boolean;
+}
+
+export interface OmrReanalyzeCandidate {
+  id: string;
+  label: string;
+  strategy: string;
+  confidence_pct: number;
+  events: EditableMeasureEvent[];
+  summary: string;
+}
+
+export interface OmrReanalyzeMeasureResult {
+  part_id: string;
+  measure_number: number;
+  page_number?: number | null;
+  clef: string;
+  key_fifths: number;
+  time_beats: number;
+  time_beat_type: number;
+  crop_image_data_url?: string | null;
+  current_events: EditableMeasureEvent[];
+  candidates: OmrReanalyzeCandidate[];
+  elapsed_ms: number;
+  warnings: string[];
+}
+
 export interface GmTimbreOption {
   program: number;
   label: string;

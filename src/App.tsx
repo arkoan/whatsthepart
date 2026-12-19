@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { BookSidebar } from "./components/BookSidebar";
+import { MeasureRepairModal } from "./components/MeasureRepairModal";
 import { MixerPanel } from "./components/MixerPanel";
 import { PdfImportModal } from "./components/PdfImportModal";
 import { ScoreViewer } from "./components/ScoreViewer";
@@ -94,6 +95,10 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
   const [isMixerCollapsed, setIsMixerCollapsed] = useState<boolean>(false);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState<boolean>(false);
+  const [repairTarget, setRepairTarget] = useState<{
+    partId: string;
+    measureNumber: number;
+  } | null>(null);
   const [keepMyVoice, setKeepMyVoice] = useState<boolean>(true);
   const [preferredVoice, setPreferredVoice] = useState<{
     label: string;
@@ -561,7 +566,7 @@ export default function App() {
   // Raccourcis clavier de transport (Espace = Lecture/Pause, ←/→ = −1/+1 mesure, Début = mesure 1).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isPdfModalOpen) return;
+      if (isPdfModalOpen || repairTarget !== null) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -596,6 +601,7 @@ export default function App() {
     handlePrevMeasure,
     handleRestart,
     isPdfModalOpen,
+    repairTarget,
   ]);
 
   const handleNoteTap = useCallback(
@@ -871,6 +877,9 @@ export default function App() {
           onNoteTap={(note) => void handleNoteTap(note)}
           onSeekBeat={(beat) => void handleSeekBeat(beat)}
           onCursorDragStateChange={handleCursorDragStateChange}
+          onRequestMeasureRepair={(partId, measureNumber) =>
+            setRepairTarget({ partId, measureNumber })
+          }
         />
 
         {statusMessage && (
@@ -893,6 +902,27 @@ export default function App() {
         onClose={() => setIsPdfModalOpen(false)}
         onOpenImportedScore={(res) => void handleOpenImportedPdf(res)}
       />
+
+      {repairTarget && (
+        <MeasureRepairModal
+          isOpen
+          adapter={adapter}
+          projectPath={activeProjectPath}
+          musicxml={musicxml}
+          parts={meta.parts}
+          initialPartId={repairTarget.partId}
+          initialMeasureNumber={repairTarget.measureNumber}
+          totalMeasures={measures.length}
+          bpm={tempo.bpm}
+          onClose={() => setRepairTarget(null)}
+          onMeasureApplied={(updatedXml, partLabel, mNum) => {
+            setMusicxml(updatedXml);
+            setStatusMessage(
+              `Mesure ${mNum} (${partLabel}) corrigée et enregistrée.`,
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

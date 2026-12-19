@@ -15,17 +15,23 @@ use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
 
 use crate::audio::AudioEngine;
-use crate::books::save_project_with_source_pdf;
-use crate::homr_musicxml::build_musicxml_from_homr_parts;
+use crate::books::{
+    load_project, read_project_omr_map, read_project_source_pdf, save_project_full,
+};
+use crate::homr_musicxml::{
+    build_musicxml_from_homr_parts, convert_decoded_symbols_to_editable_measure,
+    extract_editable_measure_from_musicxml,
+};
 use crate::homr_onnx::{
     prepare_staff_tensor, DecodedSymbol, HomrOnnxSession, HOMR_DECODER_FILENAME,
     HOMR_ENCODER_FILENAME,
 };
 use crate::models::{
-    MixMode, OmrBackendKind, OmrHardwareInfo, OmrHardwareMode, OmrImportResult,
-    OmrModelFileStatus, OmrModelPresetInfo, OmrModelProfile, OmrPageAnalysis, OmrProgressEvent,
-    OmrSettings, OmrStatus, PartConfig, ProjectMeta, ScoreSummary, SourcePdfPagePreview,
-    CURRENT_SCHEMA_VERSION,
+    EditableMeasureEvent, MixMode, OmrBackendKind, OmrHardwareInfo, OmrHardwareMode,
+    OmrImportResult, OmrMeasureLocation, OmrMeasureMap, OmrModelFileStatus, OmrModelPresetInfo,
+    OmrModelProfile, OmrPageAnalysis, OmrProgressEvent, OmrReanalyzeCandidate,
+    OmrReanalyzeMeasureResult, OmrReanalyzeOptions, OmrSettings, OmrStatus, PartConfig,
+    ProjectMeta, ScoreSummary, SourcePdfPagePreview, CURRENT_SCHEMA_VERSION,
 };
 
 pub const TARGET_OMR_DPI: u32 = 300;
@@ -968,11 +974,14 @@ where
         parts: parts.clone(),
     };
 
-    save_project_with_source_pdf(
+    let omr_map = build_omr_measure_map_from_pages(&rasterized_pages, &parts);
+
+    save_project_full(
         &choral_path,
         &meta,
         Some(&recognition.musicxml),
         Some(&pdf_bytes),
+        Some(&omr_map),
     )?;
 
     let summary = ScoreSummary {
@@ -1030,6 +1039,814 @@ where
     })
 }
 
+/// Construit la table de localisation normalisée `(part_id, measure_number) -> zone PDF`
+/// à partir des pages rastérisées (utilisée à l'import et comme repli pour anciens `.choral`).
+pub fn build_omr_measure_map_from_pages(
+    pages: &[RasterizedPage],
+    parts: &[PartConfig],
+) -> OmrMeasureMap {
+    let voice_count = parts.len().max(1);
+    let mut voice_measure_cursor = vec![0usize; voice_count];
+    let mut locations = Vec::new();
+
+    for page in pages {
+        let pw = (page.width as f32).max(1.0);
+        let ph = (page.height as f32).max(1.0);
+        let page_systems: Vec<Vec<usize>> = if page.systems.is_empty() {
+            (0..page.staves.len()).map(|i| vec![i]).collect()
+        } else {
+            page.systems.clone()
+        };
+
+        for (sys_idx, sys) in page_systems.iter().enumerate() {
+            // Calcule les barres internes consensuelles sur le système via les pixels.
+            let sys_pix_bars: Vec<Vec<u32>> = sys
+                .iter()
+                .map(|&si| {
+                    detect_internal_barlines_on_staff(
+                        &page.gray,
+                        page.width,
+                        page.height,
+                        &page.staves[si],
+                    )
+                })
+                .collect();
+            let empty_decoded: Vec<Vec<DecodedSymbol>> = Vec::new();
+            let (consensus_m, consensus_bars) =
+                compute_system_consensus_barlines(&empty_decoded, &sys_pix_bars);
+
+            for (slot, &staff_idx) in sys.iter().enumerate() {
+                let voice_idx = slot.min(voice_count - 1);
+                let part_id = parts
+                    .get(voice_idx)
+                    .map(|p| p.part_id.clone())
+                    .unwrap_or_else(|| format!("P{}", voice_idx + 1));
+                let st = &page.staves[staff_idx];
+
+                let mut bounds: Vec<u32> = Vec::with_capacity(consensus_m + 1);
+                bounds.push(st.x_min);
+                if consensus_bars.len() + 1 == consensus_m {
+                    bounds.extend_from_slice(&consensus_bars);
+                } else {
+                    let span = st.x_max.saturating_sub(st.x_min);
+                    for k in 1..consensus_m {
+                        bounds.push(st.x_min + (span * (k as u32)) / (consensus_m as u32));
+                    }
+                }
+                bounds.push(st.x_max);
+
+                for m_in_staff in 0..consensus_m {
+                    voice_measure_cursor[voice_idx] += 1;
+                    let m_num = voice_measure_cursor[voice_idx];
+                    locations.push(OmrMeasureLocation {
+                        part_id: part_id.clone(),
+                        measure_number: m_num,
+                        page_number: page.page_number,
+                        system_index: sys_idx,
+                        staff_index: staff_idx,
+                        measure_in_staff: m_in_staff,
+                        total_measures_in_staff: consensus_m,
+                        x0_norm: (bounds[m_in_staff] as f32 / pw).clamp(0.0, 1.0),
+                        x1_norm: (bounds[m_in_staff + 1] as f32 / pw).clamp(0.0, 1.0),
+                        y_top_norm: (st.y_top as f32 / ph).clamp(0.0, 1.0),
+                        y_bottom_norm: (st.y_bottom as f32 / ph).clamp(0.0, 1.0),
+                        clef: "clef_G2".to_string(),
+                        key_fifths: 0,
+                        time_beats: 4,
+                        time_beat_type: 4,
+                    });
+                }
+            }
+        }
+    }
+
+    OmrMeasureMap { locations }
+}
+
+fn rasterize_single_page_number_from_pdf(
+    pdf_bytes: &[u8],
+    page_number: usize,
+    target_dpi: u32,
+) -> Result<RasterizedPage, String> {
+    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
+        .map_err(|err| format!("Impossible d'ouvrir source.pdf : {err:?}"))?;
+    let pages = pdf.pages();
+    if page_number == 0 || page_number > pages.len() {
+        return Err(format!(
+            "Page {page_number} hors limites (PDF de {} page(s)).",
+            pages.len()
+        ));
+    }
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    rasterize_single_pdf_page(
+        &pages[page_number - 1],
+        page_number,
+        target_dpi,
+        &cache,
+        &interpreter_settings,
+        &render_settings,
+    )
+}
+
+fn render_measure_crop_data_url(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    staff: &DetectedStaff,
+    x0: u32,
+    x1: u32,
+) -> Result<String, String> {
+    let unit = staff.unit_size().max(10.0);
+    let pad_x = (1.6 * unit).round() as u32;
+    let pad_top = (3.2 * unit).round() as u32;
+    let pad_bot = (3.6 * unit).round() as u32;
+
+    let cx0 = x0.saturating_sub(pad_x).min(width.saturating_sub(1));
+    let cx1 = (x1 + pad_x).min(width).max(cx0 + 1);
+    let cy0 = staff.y_top.saturating_sub(pad_top).min(height.saturating_sub(1));
+    let cy1 = (staff.y_bottom + pad_bot).min(height).max(cy0 + 1);
+
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+    let pw = width as usize;
+    let mut rgb = RgbImage::new(cw, ch);
+
+    for y in 0..ch {
+        let src_row = ((cy0 + y) as usize) * pw;
+        for x in 0..cw {
+            let v = gray[src_row + ((cx0 + x) as usize)];
+            rgb.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+
+    // Trace un fin cadre bleu autour de la mesure cible pour la repérer instantanément.
+    let bx0 = x0.saturating_sub(cx0).min(cw.saturating_sub(1));
+    let bx1 = x1.saturating_sub(cx0).min(cw.saturating_sub(1));
+    let by0 = staff.y_top.saturating_sub(cy0).min(ch.saturating_sub(1));
+    let by1 = staff.y_bottom.saturating_sub(cy0).min(ch.saturating_sub(1));
+    let blue = Rgb([56, 189, 248]);
+    for x in bx0..=bx1 {
+        rgb.put_pixel(x, by0, blue);
+        rgb.put_pixel(x, by1, blue);
+    }
+    for y in by0..=by1 {
+        rgb.put_pixel(bx0, y, blue);
+        rgb.put_pixel(bx1, y, blue);
+    }
+
+    let final_img = if cw > 1100 {
+        let new_h = ((ch as f32) * (1100.0 / cw as f32)).round().max(1.0) as u32;
+        image::imageops::resize(&rgb, 1100, new_h, FilterType::Triangle)
+    } else {
+        rgb
+    };
+
+    let mut png_bytes = Vec::new();
+    final_img
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|err| format!("Encodage PNG crop mesure : {err}"))?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(&png_bytes)
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum ContrastVariant {
+    Normal,
+    FaintBoost,
+    HeavyClean,
+    AdaptiveStretch,
+}
+
+fn apply_contrast_variant(buf: &mut [u8], w: usize, h: usize, variant: ContrastVariant) {
+    match variant {
+        ContrastVariant::Normal => {}
+        ContrastVariant::FaintBoost => {
+            // Renforce les traits pâles : dilatation légère 3x3 sur pixels sombres + gamma > 1.
+            let src = buf.to_vec();
+            for y in 1..h.saturating_sub(1) {
+                for x in 1..w.saturating_sub(1) {
+                    let mut m = src[y * w + x];
+                    m = m
+                        .min(src[(y - 1) * w + x])
+                        .min(src[(y + 1) * w + x])
+                        .min(src[y * w + x - 1])
+                        .min(src[y * w + x + 1]);
+                    let center = src[y * w + x];
+                    let blended = ((center as u16 * 2 + m as u16 * 3) / 5) as u8;
+                    let norm = (blended as f32) / 255.0;
+                    buf[y * w + x] = (norm.powf(1.45) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        ContrastVariant::HeavyClean => {
+            // Éclaircit l'encre baveuse / scans trop sombres pour mieux séparer têtes & lignes.
+            for px in buf.iter_mut() {
+                let norm = (*px as f32) / 255.0;
+                *px = (norm.powf(0.68) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        ContrastVariant::AdaptiveStretch => {
+            // Étire le contraste local entre le 2e et 95e percentile.
+            for px in buf.iter_mut() {
+                let v = *px as f32;
+                let stretched = ((v - 35.0) / 195.0 * 255.0).clamp(0.0, 255.0);
+                *px = stretched.round() as u8;
+            }
+        }
+    }
+}
+
+/// Construit une bande zoomée haute résolution `[en-tête clef+armure] + [mesure cible]`
+/// afin que le Transformer `homr` consacre ses `1280 px` horizontaux à 1 seule mesure
+/// (résolution 3× à 4× supérieure à une lecture sur portée entière).
+#[allow(clippy::too_many_arguments)]
+fn prepare_zoomed_measure_strip_tensor(
+    page_gray: &[u8],
+    page_width: u32,
+    page_height: u32,
+    staves: &[DetectedStaff],
+    staff_idx: usize,
+    measure_x0: u32,
+    measure_x1: u32,
+    key_fifths: i8,
+    mask_lyrics_tight: bool,
+    contrast: ContrastVariant,
+) -> (Vec<f32>, StaffCanvasTransform, u32) {
+    let staff = &staves[staff_idx];
+    let unit = staff.unit_size().max(10.0);
+    let (_, mut y_min, _, mut y_max) =
+        compute_staff_crop_bounds(page_gray, page_width, page_height, staves, staff_idx);
+
+    if mask_lyrics_tight {
+        let tight_top = staff.y_top.saturating_sub((1.95 * unit).round() as u32);
+        let tight_bot = (staff.y_bottom + (1.95 * unit).round() as u32).min(page_height);
+        y_min = y_min.max(tight_top);
+        y_max = y_max.min(tight_bot).max(y_min + 16);
+    }
+
+    let header_u = 4.2 + (key_fifths.unsigned_abs() as f32) * 1.15;
+    let hdr_x0 = staff.x_min.saturating_sub(1);
+    let hdr_x1 = (staff.x_min + (header_u * unit).round() as u32)
+        .min(measure_x0)
+        .min(page_width);
+    let hdr_w = hdr_x1.saturating_sub(hdr_x0);
+
+    let m_x0 = measure_x0.min(page_width.saturating_sub(1));
+    let m_x1 = (measure_x1 + (0.6 * unit).round() as u32)
+        .min(page_width)
+        .max(m_x0 + 1);
+    let m_w = m_x1 - m_x0;
+
+    let include_header = hdr_w >= (2.5 * unit) as u32 && m_x0 > hdr_x1 + (0.4 * unit) as u32;
+    let total_w = (if include_header { hdr_w } else { 0 }) + m_w;
+    let crop_h = y_max.saturating_sub(y_min).max(1);
+
+    let mut strip = vec![255u8; (total_w as usize) * (crop_h as usize)];
+    let pw = page_width as usize;
+    let tw = total_w as usize;
+
+    let copy_rect = |dst: &mut [u8], src_x_start: u32, rect_w: u32, dst_x_off: u32| {
+        for cy in 0..crop_h {
+            let src_y = y_min + cy;
+            let src_row = (src_y as usize) * pw;
+            let dst_row = (cy as usize) * tw;
+            let is_outside_staff = src_y + 2 < staff.y_top || src_y > staff.y_bottom + 2;
+            for cx in 0..rect_w {
+                if dst_x_off == 0 && is_outside_staff && cx <= 6 {
+                    continue;
+                }
+                let sx = (src_x_start + cx) as usize;
+                if sx < pw {
+                    dst[dst_row + ((dst_x_off + cx) as usize)] = page_gray[src_row + sx];
+                }
+            }
+        }
+    };
+
+    let measure_dst_x0 = if include_header {
+        copy_rect(&mut strip, hdr_x0, hdr_w, 0);
+        copy_rect(&mut strip, m_x0, m_w, hdr_w);
+        hdr_w
+    } else {
+        copy_rect(&mut strip, m_x0, m_w, 0);
+        0
+    };
+
+    apply_contrast_variant(&mut strip, tw, crop_h as usize, contrast);
+
+    let tr_ratio = 256.0_f32 / 1280.0_f32;
+    let crop_ratio = (crop_h as f32) / (total_w as f32);
+    let (new_w, new_h) = if crop_ratio > tr_ratio {
+        (
+            ((total_w as f32 / crop_h as f32) * 256.0)
+                .round()
+                .clamp(1.0, 1280.0),
+            256.0_f32,
+        )
+    } else {
+        (
+            1280.0_f32,
+            ((crop_h as f32 / total_w as f32) * 1280.0)
+                .round()
+                .clamp(1.0, 256.0),
+        )
+    };
+    let y_offset = ((256.0 - new_h) / 2.0).floor();
+    let xform = StaffCanvasTransform {
+        src_x0: m_x0.saturating_sub(measure_dst_x0),
+        src_y0: y_min,
+        scale_x: (total_w as f32) / new_w,
+        scale_y: (crop_h as f32) / new_h,
+        y_offset,
+    };
+
+    let tensor = prepare_staff_tensor(&strip, total_w, crop_h, 0, 0, total_w, crop_h);
+    (tensor, xform, measure_dst_x0)
+}
+
+fn slice_nth_measure_symbols(symbols: &[DecodedSymbol], target_m_idx: usize) -> Vec<DecodedSymbol> {
+    let mut saw_timed = false;
+    let mut cur_slice: Vec<DecodedSymbol> = Vec::new();
+    let mut all_slices: Vec<Vec<DecodedSymbol>> = Vec::new();
+
+    for sym in symbols {
+        let tok = sym.rhythm.as_str();
+        if tok.starts_with("clef_")
+            || tok.starts_with("keySignature_")
+            || tok.starts_with("timeSignature_")
+        {
+            continue;
+        }
+        if tok.contains("barline") || tok.contains("repeat") {
+            if saw_timed {
+                all_slices.push(std::mem::take(&mut cur_slice));
+                saw_timed = false;
+            }
+            continue;
+        }
+        if tok.starts_with("note_") || tok.starts_with("rest_") {
+            saw_timed = true;
+        }
+        cur_slice.push(sym.clone());
+    }
+    if saw_timed {
+        all_slices.push(cur_slice);
+    }
+
+    all_slices
+        .get(target_m_idx)
+        .cloned()
+        .or_else(|| all_slices.last().cloned())
+        .unwrap_or_default()
+}
+
+fn summarize_editable_events(events: &[EditableMeasureEvent]) -> String {
+    if events.is_empty() {
+        return "Mesure vide".to_string();
+    }
+    events
+        .iter()
+        .map(|ev| {
+            let dur_glyph = match ev.note_type.as_str() {
+                "whole" => "1",
+                "half" => "2",
+                "quarter" => "4",
+                "eighth" => "8",
+                "16th" => "16",
+                _ => "32",
+            };
+            let dot = if ev.dots > 0 { "." } else { "" };
+            if ev.is_rest {
+                format!("Silence({dur_glyph}{dot})")
+            } else {
+                let alt = match ev.alter {
+                    2 => "##",
+                    1 => "#",
+                    -1 => "b",
+                    -2 => "bb",
+                    _ => "",
+                };
+                let ch = if ev.is_chord { "+" } else { "" };
+                format!("{ch}{}{alt}{}({dur_glyph}{dot})", ev.step, ev.octave)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Ré-analyse localement une seule mesure pointée par l'utilisateur à très haute résolution
+/// (`500 DPI`) via 4 passes multi-paramètres (zoom mesure + portée entière + masquage paroles
+/// + contraste adaptatif), et retourne le crop PDF haute définition ainsi que les meilleurs
+/// candidats classés par consensus et cohérence rythmique.
+pub fn reanalyze_measure_in_project(
+    project_path: &Path,
+    data_dir: &Path,
+    part_id: &str,
+    measure_number: usize,
+    options: &OmrReanalyzeOptions,
+) -> Result<OmrReanalyzeMeasureResult, String> {
+    let started = Instant::now();
+    let payload = load_project(project_path)?;
+    let ctx = extract_editable_measure_from_musicxml(&payload.musicxml, part_id, measure_number)?;
+    let time_sig = (ctx.time_beats, ctx.time_beat_type);
+    let expected_ticks =
+        ((ctx.time_beats as u32) * 192 / (ctx.time_beat_type.max(1) as u32)).max(48);
+
+    let mut warnings = Vec::new();
+    let Some(pdf_bytes) = read_project_source_pdf(project_path)? else {
+        warnings.push(
+            "Aucun PDF source n'est embarqué dans cette partition : seule l'édition manuelle est disponible."
+                .to_string(),
+        );
+        return Ok(OmrReanalyzeMeasureResult {
+            part_id: part_id.to_string(),
+            measure_number,
+            page_number: None,
+            clef: ctx.clef_token,
+            key_fifths: ctx.key_fifths,
+            time_beats: ctx.time_beats,
+            time_beat_type: ctx.time_beat_type,
+            crop_image_data_url: None,
+            current_events: ctx.events,
+            candidates: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            warnings,
+        });
+    };
+
+    let settings = load_omr_settings(data_dir);
+    let (models_dir, _) = resolve_models_dir_for_profile(data_dir, settings.model_profile);
+    if !has_valid_homr_weights(&models_dir) {
+        return Err(
+            "Les modèles ONNX OMR ne sont pas installés. Téléchargez-les depuis la fenêtre d'import PDF."
+                .to_string(),
+        );
+    }
+
+    // 1. Résout la localisation exacte `(page, staff, measure_in_staff)` via `omr_map.json`
+    //    (ou la reconstruit automatiquement à 220 DPI pour les `.choral` déjà existants).
+    let omr_map = match read_project_omr_map(project_path)? {
+        Some(m) if !m.locations.is_empty() => m,
+        _ => {
+            let quick_pages =
+                rasterize_and_analyze_pdf_bytes_configured(&pdf_bytes, 220, 4, &mut |_| {})?;
+            build_omr_measure_map_from_pages(&quick_pages, &payload.meta.parts)
+        }
+    };
+
+    let loc = omr_map
+        .locations
+        .iter()
+        .find(|l| l.part_id == part_id && l.measure_number == measure_number)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Impossible de localiser la mesure {measure_number} ({part_id}) dans le PDF source."
+            )
+        })?;
+
+    // 2. Super-résolution ciblée : rastérise UNIQUEMENT cette page à 500 DPI (+ deskew/dewarp).
+    let page500 = rasterize_single_page_number_from_pdf(&pdf_bytes, loc.page_number, 500)?;
+    if page500.staves.is_empty() {
+        return Err(format!(
+            "Aucune portée détectée sur la page {} à 500 DPI.",
+            loc.page_number
+        ));
+    }
+
+    // Retrouve la portée correspondante (par indice ou ordonnée normalisée la plus proche).
+    let staff_idx = if loc.staff_index < page500.staves.len() {
+        let st = &page500.staves[loc.staff_index];
+        let y_norm = st.y_top as f32 / (page500.height as f32).max(1.0);
+        if (y_norm - loc.y_top_norm).abs() <= 0.05 {
+            loc.staff_index
+        } else {
+            page500
+                .staves
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = ((a.y_top as f32 / page500.height as f32) - loc.y_top_norm).abs();
+                    let db = ((b.y_top as f32 / page500.height as f32) - loc.y_top_norm).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        }
+    } else {
+        0
+    };
+    let staff = &page500.staves[staff_idx];
+
+    // Détermine les bornes horizontales exactes `[mx0 .. mx1]` de la mesure à 500 DPI.
+    let pix_bars_500 =
+        detect_internal_barlines_on_staff(&page500.gray, page500.width, page500.height, staff);
+    let (mx0, mx1) = if pix_bars_500.len() + 1 == loc.total_measures_in_staff
+        && loc.measure_in_staff < loc.total_measures_in_staff
+    {
+        let b0 = if loc.measure_in_staff == 0 {
+            staff.x_min
+        } else {
+            pix_bars_500[loc.measure_in_staff - 1]
+        };
+        let b1 = if loc.measure_in_staff + 1 == loc.total_measures_in_staff {
+            staff.x_max
+        } else {
+            pix_bars_500[loc.measure_in_staff]
+        };
+        (b0, b1)
+    } else {
+        let x0 = (loc.x0_norm * page500.width as f32).round() as u32;
+        let x1 = (loc.x1_norm * page500.width as f32).round() as u32;
+        (x0.max(staff.x_min), x1.min(staff.x_max).max(x0 + 20))
+    };
+
+    let crop_image_data_url =
+        render_measure_crop_data_url(&page500.gray, page500.width, page500.height, staff, mx0, mx1)
+            .ok();
+
+    // 3. Prépare 4 passes complémentaires à 500 DPI :
+    //    - Passe A : Zoom mesure 500 DPI + en-tête clef/armure (3× plus de pixels/note dans le Transformer)
+    //    - Passe B : Portée complète 500 DPI + alignement pixel haute résolution
+    //    - Passe C : Zoom mesure 500 DPI avec masquage serré paroles/nuances + contraste ciblé
+    //    - Passe D : Contraste alternatif (scan pâle ou encre épaisse)
+    let primary_contrast = if options.faint_scan {
+        ContrastVariant::FaintBoost
+    } else if options.heavy_ink {
+        ContrastVariant::HeavyClean
+    } else {
+        ContrastVariant::Normal
+    };
+    let secondary_contrast = if options.faint_scan {
+        ContrastVariant::AdaptiveStretch
+    } else if options.heavy_ink {
+        ContrastVariant::AdaptiveStretch
+    } else {
+        ContrastVariant::FaintBoost
+    };
+
+    let (t_zoom_a, _, _) = prepare_zoomed_measure_strip_tensor(
+        &page500.gray,
+        page500.width,
+        page500.height,
+        &page500.staves,
+        staff_idx,
+        mx0,
+        mx1,
+        ctx.key_fifths,
+        options.mask_lyrics,
+        primary_contrast,
+    );
+    let (t_full_b, xf_full_b) = prepare_clean_staff_tensor(
+        &page500.gray,
+        page500.width,
+        page500.height,
+        &page500.staves,
+        staff_idx,
+    );
+    let (t_zoom_c, _, _) = prepare_zoomed_measure_strip_tensor(
+        &page500.gray,
+        page500.width,
+        page500.height,
+        &page500.staves,
+        staff_idx,
+        mx0,
+        mx1,
+        ctx.key_fifths,
+        true, // masquage serré paroles/nuances
+        if options.heavy_ink {
+            ContrastVariant::HeavyClean
+        } else {
+            ContrastVariant::AdaptiveStretch
+        },
+    );
+    let (t_zoom_d, _, _) = prepare_zoomed_measure_strip_tensor(
+        &page500.gray,
+        page500.width,
+        page500.height,
+        &page500.staves,
+        staff_idx,
+        mx0,
+        mx1,
+        ctx.key_fifths,
+        options.mask_lyrics,
+        secondary_contrast,
+    );
+
+    struct PassJob {
+        label: &'static str,
+        strategy: &'static str,
+        tensor: Vec<f32>,
+        is_full_staff: bool,
+        base_weight: u32,
+    }
+
+    let passes = vec![
+        PassJob {
+            label: "Zoom mesure 500 DPI",
+            strategy: "zoom_500dpi_header",
+            tensor: t_zoom_a,
+            is_full_staff: false,
+            base_weight: if options.include_staff_context { 24 } else { 32 },
+        },
+        PassJob {
+            label: "Portée complète 500 DPI + pixels",
+            strategy: "full_staff_500dpi_pixel",
+            tensor: t_full_b,
+            is_full_staff: true,
+            base_weight: if options.include_staff_context { 36 } else { 28 },
+        },
+        PassJob {
+            label: "Masquage paroles + contraste adaptatif",
+            strategy: "zoom_500dpi_masked_contrast",
+            tensor: t_zoom_c,
+            is_full_staff: false,
+            base_weight: if options.mask_lyrics { 34 } else { 24 },
+        },
+        PassJob {
+            label: "Contraste renforcé (scan pâle / net)",
+            strategy: "zoom_500dpi_alt_contrast",
+            tensor: t_zoom_d,
+            is_full_staff: false,
+            base_weight: if options.faint_scan || options.heavy_ink { 32 } else { 20 },
+        },
+    ];
+
+    // Exécute les 4 passes en parallèle (jusqu'à 4 workers × 1 thread = ~1.2–1.8 s au total).
+    let n_passes = passes.len();
+    let pass_outputs: Mutex<Vec<Option<Vec<DecodedSymbol>>>> =
+        Mutex::new((0..n_passes).map(|_| None).collect());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let models_dir_ref = &models_dir;
+
+    std::thread::scope(|scope| {
+        for (idx, job) in passes.iter().enumerate() {
+            let tensor = job.tensor.clone();
+            let pass_outputs = &pass_outputs;
+            let first_err = &first_err;
+            scope.spawn(move || {
+                let mut session = match HomrOnnxSession::load_with_threads(models_dir_ref, 1) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        return;
+                    }
+                };
+                match session.predict_staff(tensor) {
+                    Ok(dec) => {
+                        if let Ok(mut slots) = pass_outputs.lock() {
+                            slots[idx] = Some(dec);
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+
+    let raw_outs = pass_outputs.into_inner().unwrap_or_default();
+
+    // 4. Normalise chaque passe avec la clef/armure/chiffrage connus, vote par consensus et déduplique.
+    struct ScoredCandidate {
+        label: String,
+        strategy: String,
+        events: Vec<EditableMeasureEvent>,
+        score: u32,
+        votes: usize,
+        exact_rhythm: bool,
+    }
+
+    let mut grouped: Vec<ScoredCandidate> = Vec::new();
+
+    for (idx, maybe_dec) in raw_outs.into_iter().enumerate() {
+        let Some(mut dec) = maybe_dec else { continue };
+        let job = &passes[idx];
+
+        let measure_syms = if job.is_full_staff {
+            // Injecte la clef & armure connues en tête puis applique la correction pixel 500 DPI.
+            let hdr = extract_leading_header(&dec);
+            if let Some(ci) = hdr.clef_idx {
+                dec[ci].rhythm = ctx.clef_token.clone();
+            } else {
+                dec.insert(0, make_header_symbol(ctx.clef_token.clone()));
+            }
+            let hdr2 = extract_leading_header(&dec);
+            let k_tok = format!("keySignature_{}", ctx.key_fifths);
+            if let Some(ki) = hdr2.key_idx {
+                dec[ki].rhythm = k_tok;
+            } else {
+                dec.insert(1.min(dec.len()), make_header_symbol(k_tok));
+            }
+            verify_and_correct_note_pitches_from_pixels(
+                &page500.gray,
+                page500.width,
+                page500.height,
+                staff,
+                &xf_full_b,
+                &mut dec,
+                expected_ticks,
+                if pix_bars_500.len() + 1 == loc.total_measures_in_staff {
+                    Some(pix_bars_500.as_slice())
+                } else {
+                    None
+                },
+            );
+            slice_nth_measure_symbols(&dec, loc.measure_in_staff)
+        } else {
+            // Sur une bande zoomée `[header + 1 mesure]`, on prend directement la mesure (la dernière si
+            // une barre de séparation initiale a été émise).
+            slice_nth_measure_symbols(&dec, usize::MAX)
+        };
+
+        let (events, naturally_exact) = convert_decoded_symbols_to_editable_measure(
+            &measure_syms,
+            &ctx.clef_token,
+            ctx.key_fifths,
+            time_sig,
+            options.force_monophonic,
+        );
+        let pass_score = job.base_weight + if naturally_exact { 18 } else { 0 };
+
+        if let Some(existing) = grouped.iter_mut().find(|g| g.events == events) {
+            existing.votes += 1;
+            existing.score += pass_score;
+            existing.exact_rhythm |= naturally_exact;
+        } else {
+            grouped.push(ScoredCandidate {
+                label: job.label.to_string(),
+                strategy: job.strategy.to_string(),
+                events,
+                score: pass_score,
+                votes: 1,
+                exact_rhythm: naturally_exact,
+            });
+        }
+    }
+
+    grouped.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.votes.cmp(&a.votes)));
+    let max_possible_score: u32 = passes.iter().map(|p| p.base_weight + 18).sum::<u32>().max(1);
+
+    let candidates: Vec<OmrReanalyzeCandidate> = grouped
+        .into_iter()
+        .take(4)
+        .enumerate()
+        .map(|(i, g)| {
+            let conf = (((g.score as f32) / (max_possible_score as f32)) * 100.0)
+                .round()
+                .clamp(35.0, 99.0) as u8;
+            let suffix = if g.votes > 1 {
+                format!(" ({}/{} passes d'accord)", g.votes, n_passes)
+            } else if g.exact_rhythm {
+                " (rythme exact)".to_string()
+            } else {
+                String::new()
+            };
+            let summary = summarize_editable_events(&g.events);
+            OmrReanalyzeCandidate {
+                id: format!("cand-{}", i + 1),
+                label: format!("{}{suffix}", g.label),
+                strategy: g.strategy,
+                confidence_pct: conf,
+                events: g.events,
+                summary,
+            }
+        })
+        .collect();
+
+    Ok(OmrReanalyzeMeasureResult {
+        part_id: part_id.to_string(),
+        measure_number,
+        page_number: Some(loc.page_number),
+        clef: ctx.clef_token,
+        key_fifths: ctx.key_fifths,
+        time_beats: ctx.time_beats,
+        time_beat_type: ctx.time_beat_type,
+        crop_image_data_url,
+        current_events: ctx.events,
+        candidates,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        warnings,
+    })
+}
+
 fn rasterize_single_pdf_page<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
     page_num: usize,
@@ -1040,7 +1857,12 @@ fn rasterize_single_pdf_page<'a>(
 ) -> Result<RasterizedPage, String> {
     let (pt_w, pt_h) = page.render_dimensions();
     let target_scale = target_dpi as f32 / PDF_POINTS_PER_INCH;
-    let max_scale = (MAX_RASTER_DIM / pt_w.max(pt_h).max(1.0)).min(target_scale);
+    let max_dim = if target_dpi > 350 {
+        6400.0
+    } else {
+        MAX_RASTER_DIM
+    };
+    let max_scale = (max_dim / pt_w.max(pt_h).max(1.0)).min(target_scale);
     let scale = max_scale.max(1.0);
     let effective_dpi = (scale * PDF_POINTS_PER_INCH).round() as u32;
 
@@ -6724,5 +7546,35 @@ mod tests {
 
         let systems = group_staves_into_systems(&gray, w, h, &staves, 160);
         assert_eq!(systems, vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9]]);
+    }
+
+    #[test]
+    fn slice_nth_measure_symbols_preserves_accidentals_and_ties() {
+        let mk = |r: &str, p: &str, lift: &str, slur: &str| DecodedSymbol {
+            rhythm: r.to_string(),
+            pitch: p.to_string(),
+            lift: lift.to_string(),
+            position: "<none>".to_string(),
+            articulation: "<none>".to_string(),
+            slur: slur.to_string(),
+            attention: None,
+        };
+        let syms = vec![
+            mk("clef_G2", "<none>", "<none>", "<none>"),
+            mk("keySignature_2", "<none>", "<none>", "<none>"),
+            mk("timeSignature_4/4", "<none>", "<none>", "<none>"),
+            mk("note_whole", "C4", "<none>", "<none>"),
+            mk("barline", "<none>", "<none>", "<none>"),
+            mk("accidental_sharp", "<none>", "<none>", "<none>"),
+            mk("note_half", "G4", "sharp", "tie_start"),
+            mk("note_half", "G4", "<none>", "tie_stop"),
+            mk("barline", "<none>", "<none>", "<none>"),
+        ];
+
+        let m1 = slice_nth_measure_symbols(&syms, 1);
+        let tokens: Vec<&str> = m1.iter().map(|s| s.rhythm.as_str()).collect();
+        assert_eq!(tokens, vec!["accidental_sharp", "note_half", "note_half"]);
+        assert_eq!(m1[1].lift, "sharp");
+        assert_eq!(m1[1].slur, "tie_start");
     }
 }

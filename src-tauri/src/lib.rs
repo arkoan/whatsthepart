@@ -16,8 +16,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
-    BookPayload, BookSummary, DriveFileItem, DriveRole, MixMode, OmrHardwareMode, OmrImportResult,
-    OmrModelProfile, OmrSettings, OmrStatus, PartConfig, ProjectMeta, ProjectPayload,
+    BookPayload, BookSummary, DriveFileItem, DriveRole, EditableMeasureEvent, MixMode,
+    OmrHardwareMode, OmrImportResult, OmrModelProfile, OmrReanalyzeMeasureResult,
+    OmrReanalyzeOptions, OmrSettings, OmrStatus, PartConfig, ProjectMeta, ProjectPayload,
     SourcePdfPagePreview, StartingChordNote, TransportAction, TransportState,
 };
 
@@ -139,6 +140,79 @@ async fn get_project_source_pdf_pages(
     })
     .await
     .map_err(|err| format!("Rendu aperçu source.pdf interrompu : {err}"))?
+}
+
+#[tauri::command]
+async fn omr_reanalyze_measure(
+    app: AppHandle,
+    path: String,
+    part_id: String,
+    measure_number: usize,
+    options: Option<OmrReanalyzeOptions>,
+    musicxml_fallback: Option<String>,
+) -> Result<OmrReanalyzeMeasureResult, String> {
+    if path.trim().is_empty() {
+        let xml = musicxml_fallback
+            .ok_or_else(|| "Aucun projet actif ou MusicXML fourni.".to_string())?;
+        let ctx = homr_musicxml::extract_editable_measure_from_musicxml(
+            &xml,
+            &part_id,
+            measure_number,
+        )?;
+        return Ok(OmrReanalyzeMeasureResult {
+            part_id,
+            measure_number,
+            page_number: None,
+            clef: ctx.clef_token,
+            key_fifths: ctx.key_fifths,
+            time_beats: ctx.time_beats,
+            time_beat_type: ctx.time_beat_type,
+            crop_image_data_url: None,
+            current_events: ctx.events,
+            candidates: Vec::new(),
+            elapsed_ms: 0,
+            warnings: vec![
+                "Aucun PDF source attaché à cette partition : édition manuelle disponible."
+                    .to_string(),
+            ],
+        });
+    }
+
+    let data_dir = app_data_dir(&app)?;
+    let project_path = PathBuf::from(path);
+    let opts = options.unwrap_or_default();
+
+    tokio::task::spawn_blocking(move || {
+        omr::reanalyze_measure_in_project(&project_path, &data_dir, &part_id, measure_number, &opts)
+    })
+    .await
+    .map_err(|err| format!("Réanalyse localisée interrompue : {err}"))?
+}
+
+#[tauri::command]
+fn replace_measure_in_project(
+    path: String,
+    part_id: String,
+    measure_number: usize,
+    events: Vec<EditableMeasureEvent>,
+    musicxml_fallback: Option<String>,
+) -> Result<String, String> {
+    if path.trim().is_empty() {
+        let xml = musicxml_fallback
+            .ok_or_else(|| "Aucun projet actif ou MusicXML fourni.".to_string())?;
+        return homr_musicxml::replace_measure_in_musicxml(&xml, &part_id, measure_number, &events);
+    }
+
+    let project_path = Path::new(&path);
+    let payload = books::load_project(project_path)?;
+    let updated_xml = homr_musicxml::replace_measure_in_musicxml(
+        &payload.musicxml,
+        &part_id,
+        measure_number,
+        &events,
+    )?;
+    books::save_project(project_path, &payload.meta, Some(&updated_xml))?;
+    Ok(updated_xml)
 }
 
 #[tauri::command]
@@ -414,6 +488,8 @@ pub fn run() {
             omr_download_models,
             import_pdf,
             get_project_source_pdf_pages,
+            omr_reanalyze_measure,
+            replace_measure_in_project,
             load_project,
             save_project,
             play_single_note,

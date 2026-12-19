@@ -298,3 +298,81 @@ pub struct SourcePdfPagePreview {
     pub staves_detected: usize,
     pub image_data_url: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrMeasureLocation {
+    pub part_id: String,
+    pub measure_number: usize,
+    pub page_number: usize,
+    pub system_index: usize,
+    pub staff_index: usize,
+    pub measure_in_staff: usize,
+    pub total_measures_in_staff: usize,
+    pub x0_norm: f32,
+    pub x1_norm: f32,
+    pub y_top_norm: f32,
+    pub y_bottom_norm: f32,
+    pub clef: String,
+    pub key_fifths: i8,
+    pub time_beats: u8,
+    pub time_beat_type: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OmrMeasureMap {
+    pub locations: Vec<OmrMeasureLocation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OmrReanalyzeOptions {
+    #[serde(default)]
+    pub mask_lyrics: bool,
+    #[serde(default)]
+    pub faint_scan: bool,
+    #[serde(default)]
+    pub heavy_ink: bool,
+    #[serde(default)]
+    pub force_monophonic: bool,
+    #[serde(default)]
+    pub include_staff_context: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditableMeasureEvent {
+    pub is_rest: bool,
+    pub is_chord: bool,
+    pub step: String,
+    pub alter: i8,
+    pub octave: i8,
+    pub duration_ticks: u32,
+    pub note_type: String,
+    pub dots: u8,
+    pub tie_start: bool,
+    pub tie_stop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrReanalyzeCandidate {
+    pub id: String,
+    pub label: String,
+    pub strategy: String,
+    pub confidence_pct: u8,
+    pub events: Vec<EditableMeasureEvent>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmrReanalyzeMeasureResult {
+    pub part_id: String,
+    pub measure_number: usize,
+    pub page_number: Option<usize>,
+    pub clef: String,
+    pub key_fifths: i8,
+    pub time_beats: u8,
+    pub time_beat_type: u8,
+    pub crop_image_data_url: Option<String>,
+    pub current_events: Vec<EditableMeasureEvent>,
+    pub candidates: Vec<OmrReanalyzeCandidate>,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}

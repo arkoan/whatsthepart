@@ -6,7 +6,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::models::{
-    BookPayload, BookSummary, MixMode, PartConfig, ProjectMeta, ProjectPayload,
+    BookPayload, BookSummary, MixMode, OmrMeasureMap, PartConfig, ProjectMeta, ProjectPayload,
     CURRENT_SCHEMA_VERSION,
 };
 
@@ -86,8 +86,20 @@ pub fn save_project_with_source_pdf(
     musicxml: Option<&str>,
     source_pdf: Option<&[u8]>,
 ) -> Result<(), String> {
+    save_project_full(path, meta, musicxml, source_pdf, None)
+}
+
+/// Variante complète embarquant `meta.json`, `score.musicxml`, `source.pdf` et `omr_map.json`.
+pub fn save_project_full(
+    path: &Path,
+    meta: &ProjectMeta,
+    musicxml: Option<&str>,
+    source_pdf: Option<&[u8]>,
+    omr_map: Option<&OmrMeasureMap>,
+) -> Result<(), String> {
     let mut preserved_musicxml: Option<String> = None;
     let mut preserved_pdf: Option<Vec<u8>> = None;
+    let mut preserved_omr_map: Option<String> = None;
 
     if path.exists() {
         if let Ok(existing_file) = File::open(path) {
@@ -97,6 +109,9 @@ pub fn save_project_with_source_pdf(
                 }
                 if source_pdf.is_none() {
                     preserved_pdf = read_zip_entry_to_bytes(&mut archive, "source.pdf").ok();
+                }
+                if omr_map.is_none() {
+                    preserved_omr_map = read_zip_entry_to_string(&mut archive, "omr_map.json").ok();
                 }
             }
         }
@@ -145,11 +160,51 @@ pub fn save_project_with_source_pdf(
             .map_err(|err| format!("Écriture source.pdf : {err}"))?;
     }
 
+    let final_omr_map_json = if let Some(map) = omr_map {
+        Some(
+            serde_json::to_string_pretty(map)
+                .map_err(|err| format!("Sérialisation omr_map.json : {err}"))?,
+        )
+    } else {
+        preserved_omr_map
+    };
+    if let Some(map_json) = final_omr_map_json {
+        writer
+            .start_file("omr_map.json", options)
+            .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
+        writer
+            .write_all(map_json.as_bytes())
+            .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
+    }
+
     writer
         .finish()
         .map_err(|err| format!("Finalisation archive .choral : {err}"))?;
 
     Ok(())
+}
+
+/// Lit la table de localisation `omr_map.json` embarquée dans un `.choral`, si présente.
+pub fn read_project_omr_map(path: &Path) -> Result<Option<OmrMeasureMap>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "choral" && ext != "zip" {
+        return Ok(None);
+    }
+    let file =
+        File::open(path).map_err(|err| format!("Impossible d'ouvrir {}: {err}", path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| format!("Archive .choral invalide : {err}"))?;
+    match read_zip_entry_to_string(&mut archive, "omr_map.json") {
+        Ok(json) => Ok(serde_json::from_str::<OmrMeasureMap>(&json).ok()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Lit le `source.pdf` embarqué dans une archive `.choral`, s'il existe.
