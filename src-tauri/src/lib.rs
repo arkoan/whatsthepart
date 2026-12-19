@@ -5,6 +5,7 @@ pub mod homr_musicxml;
 pub mod homr_onnx;
 pub mod models;
 pub mod omr;
+pub mod omr_eval;
 
 use std::fs;
 use std::path::{Path, PathBuf};

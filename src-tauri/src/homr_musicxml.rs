@@ -101,6 +101,10 @@ pub fn build_musicxml_from_homr_parts(
         .unwrap_or(1)
         .max(1);
 
+    // Synchronise les changements de signature rythmique entre toutes les voix (toutes les voix
+    // d'une même mesure partagent toujours le même chiffrage, ex. 4/4 ou 3/4).
+    synchronize_time_signatures_across_parts(&mut parsed_parts, max_measures);
+
     // Contrôle strict d'intégrité rythmique : garantit qu'aucune mesure ne dépasse ni n'est
     // trop courte par rapport à sa signature rythmique (empêche tout décalage entre les voix).
     enforce_time_signature_integrity(&mut parsed_parts, max_measures);
@@ -510,6 +514,78 @@ fn enforce_time_signature_integrity(
         sanitize_ties(voice);
         sanitize_slurs(voice);
         sanitize_beams(voice);
+    }
+}
+
+/// Harmonise les signatures rythmiques entre toutes les voix : dans une partition chorale,
+/// toutes les voix d'une même mesure partagent toujours le même chiffrage (`4/4`, `3/4`, `6/8`…).
+fn synchronize_time_signatures_across_parts(
+    parsed_parts: &mut [Vec<ParsedMeasure>],
+    max_measures: usize,
+) {
+    let voice_count = parsed_parts.len();
+    if voice_count <= 1 || max_measures == 0 {
+        return;
+    }
+
+    let mut active_sig: (u8, u8) = (4, 4);
+
+    for m_idx in 0..max_measures {
+        let mut votes: std::collections::HashMap<(u8, u8), usize> =
+            std::collections::HashMap::new();
+        let mut explicit_count = 0usize;
+
+        for voice in parsed_parts.iter() {
+            if let Some(m) = voice.get(m_idx) {
+                if let Some(ts) = m.time_sig {
+                    explicit_count += 1;
+                    *votes.entry(ts).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if m_idx == 0 {
+            if let Some((best_ts, _)) = votes.into_iter().max_by(|(ta, wa), (tb, wb)| {
+                wa.cmp(wb)
+                    .then_with(|| (*ta == (4, 4)).cmp(&(*tb == (4, 4))))
+                    .then_with(|| ta.0.cmp(&tb.0))
+            }) {
+                active_sig = best_ts;
+            }
+            for voice in parsed_parts.iter_mut() {
+                if let Some(m) = voice.get_mut(0) {
+                    m.time_sig = Some(active_sig);
+                }
+            }
+            continue;
+        }
+
+        // En cours de morceau : accepte un changement de signature seulement si >= 2 voix (ou >= 50 %)
+        // l'annoncent, afin qu'un chiffrage isolé halluciné sur une seule voix ne casse pas la partition.
+        let min_votes_needed = if voice_count >= 3 { 2 } else { 1 };
+        if explicit_count >= min_votes_needed {
+            if let Some((best_ts, _)) = votes
+                .into_iter()
+                .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.0.cmp(&tb.0)))
+            {
+                if best_ts != active_sig {
+                    active_sig = best_ts;
+                    for voice in parsed_parts.iter_mut() {
+                        if let Some(m) = voice.get_mut(m_idx) {
+                            m.time_sig = Some(active_sig);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Nettoie tout changement parasite non consensuel ou redondant sur cette mesure.
+        for voice in parsed_parts.iter_mut() {
+            if let Some(m) = voice.get_mut(m_idx) {
+                m.time_sig = None;
+            }
+        }
     }
 }
 

@@ -348,7 +348,6 @@ impl OmrBackend for LocalOnnxOmrBackend {
         // Post-traitement strictement déterministe dans l'ordre original des pages et systèmes.
         let voice_count = parts.len().max(1);
         let mut part_symbols: Vec<Vec<DecodedSymbol>> = vec![Vec::new(); voice_count];
-        let mut expected_measure_ticks: u32 = 192; // 4/4 par défaut, mis à jour dès la 1re portée analysée
 
         // Regroupe les résultats ONNX par (page_idx, system_idx) afin d'appliquer un consensus
         // global et par système sur les clefs et les armures AVANT l'alignement pixel des hauteurs.
@@ -370,9 +369,6 @@ impl OmrBackend for LocalOnnxOmrBackend {
 
                 for _ in system {
                     if let Some((decoded, canvas_xform, pix_bars)) = job_iter.next() {
-                        if let Some(inferred) = infer_staff_expected_measure_ticks(&decoded) {
-                            expected_measure_ticks = inferred;
-                        }
                         sys_decoded.push(decoded);
                         sys_xforms.push(canvas_xform);
                         sys_pix_bars.push(pix_bars);
@@ -396,8 +392,46 @@ impl OmrBackend for LocalOnnxOmrBackend {
             reconcile_score_clefs_and_keys(&mut decoded_refs, voice_count);
         }
 
+        // Suivi chronologique de la durée de mesure attendue (par système, sans jamais
+        // écraser rétroactivement un système 4/4 par un changement 3/4 plus loin dans la pièce).
+        let mut current_expected_ticks: u32 = 192;
+
         for mut sys in all_systems {
             let page = &pages[sys.page_idx];
+
+            // Détermine la durée de mesure attendue pour ce système (majorité des voix ayant un
+            // changement explicite de chiffrage ; en cas de changement en milieu de système,
+            // garde le maximum entre l'ancienne et la nouvelle pour ne pas découper les mesures
+            // plus longues du début du système).
+            let mut tick_votes: std::collections::HashMap<u32, usize> =
+                std::collections::HashMap::new();
+            for st_dec in &sys.decoded {
+                if let Some(t) = infer_staff_expected_measure_ticks(st_dec) {
+                    *tick_votes.entry(t).or_insert(0) += 1;
+                }
+            }
+            let next_expected_ticks = tick_votes
+                .into_iter()
+                .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.cmp(tb)))
+                .map(|(t, _)| t)
+                .unwrap_or(current_expected_ticks);
+            let sys_has_mid_time_change = sys.decoded.iter().any(|st_dec| {
+                let mut saw_note = false;
+                for s in st_dec {
+                    if s.rhythm.starts_with("note_") || s.rhythm.starts_with("rest_") {
+                        saw_note = true;
+                    } else if saw_note && s.rhythm.starts_with("timeSignature/") {
+                        return true;
+                    }
+                }
+                false
+            });
+            let expected_measure_ticks = if sys_has_mid_time_change {
+                current_expected_ticks.max(next_expected_ticks)
+            } else {
+                next_expected_ticks
+            };
+            current_expected_ticks = next_expected_ticks;
 
             // Verrouille le nombre de mesures consensuel du système entre toutes les voix
             // pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
@@ -2243,6 +2277,7 @@ fn group_staves_into_systems(
             .map(|p| p[1].y_top.saturating_sub(p[0].y_bottom))
             .max()
             .unwrap_or(0);
+        let max_barline_sys_len = systems.iter().map(Vec::len).max().unwrap_or(1);
         if !intra_gaps.is_empty() && systems.len() >= 2 {
             intra_gaps.sort_unstable();
             let median_intra = intra_gaps[intra_gaps.len() / 2].max(1);
@@ -2256,19 +2291,30 @@ fn group_staves_into_systems(
             let mut merged: Vec<Vec<usize>> = Vec::with_capacity(systems.len());
             for sys in systems {
                 let should_merge = if let Some(prev) = merged.last() {
-                    let prev_last = *prev.last().unwrap();
-                    let cur_first = sys[0];
-                    let gap = staves[cur_first]
-                        .y_top
-                        .saturating_sub(staves[prev_last].y_bottom);
-                    let overlap_lo = staves[prev_last].x_min.max(staves[cur_first].x_min);
-                    let overlap_hi = staves[prev_last].x_max.min(staves[cur_first].x_max);
-                    let min_w = (staves[prev_last].x_max.saturating_sub(staves[prev_last].x_min))
-                        .min(staves[cur_first].x_max.saturating_sub(staves[cur_first].x_min))
-                        .max(1);
-                    let x_overlaps =
-                        overlap_hi > overlap_lo && (overlap_hi - overlap_lo) * 100 >= min_w * 35;
-                    gap <= max_merge_gap && x_overlaps
+                    // Ne jamais fusionner deux systèmes déjà complets (ex. 4 + 4 = 8 voix sur
+                    // une page compacte Verovio/Finale où l'écart inter-systèmes est serré).
+                    if prev.len() + sys.len() > max_barline_sys_len {
+                        false
+                    } else {
+                        let prev_last = *prev.last().unwrap();
+                        let cur_first = sys[0];
+                        let gap = staves[cur_first]
+                            .y_top
+                            .saturating_sub(staves[prev_last].y_bottom);
+                        let overlap_lo = staves[prev_last].x_min.max(staves[cur_first].x_min);
+                        let overlap_hi = staves[prev_last].x_max.min(staves[cur_first].x_max);
+                        let min_w =
+                            (staves[prev_last].x_max.saturating_sub(staves[prev_last].x_min))
+                                .min(
+                                    staves[cur_first]
+                                        .x_max
+                                        .saturating_sub(staves[cur_first].x_min),
+                                )
+                                .max(1);
+                        let x_overlaps = overlap_hi > overlap_lo
+                            && (overlap_hi - overlap_lo) * 100 >= min_w * 35;
+                        gap <= max_merge_gap && x_overlaps
+                    }
                 } else {
                     false
                 };
@@ -4127,6 +4173,7 @@ fn align_measure_noteheads_from_pixels(
         clef_bottom: Option<i32>,
         key_fifths: i8,
         has_time_sig: bool,
+        has_mid_key_sig: bool,
         has_chord: bool,
     }
 
@@ -4141,6 +4188,7 @@ fn align_measure_noteheads_from_pixels(
         clef_bottom: None,
         key_fifths: 0,
         has_time_sig: false,
+        has_mid_key_sig: false,
         has_chord: false,
     };
     let mut saw_timed_in_cur = false;
@@ -4160,7 +4208,11 @@ fn align_measure_noteheads_from_pixels(
         }
         if let Some(k) = tok.strip_prefix("keySignature_") {
             if let Ok(f) = k.parse::<i8>() {
-                cur_key = f.clamp(-7, 7);
+                let clamped = f.clamp(-7, 7);
+                if !sym_measures.is_empty() && clamped != cur_key {
+                    cur.has_mid_key_sig = true;
+                }
+                cur_key = clamped;
                 cur.key_fifths = cur_key;
             }
             continue;
@@ -4182,6 +4234,7 @@ fn align_measure_noteheads_from_pixels(
                     clef_bottom: cur_clef,
                     key_fifths: cur_key,
                     has_time_sig: false,
+                    has_mid_key_sig: false,
                     has_chord: false,
                 };
                 saw_timed_in_cur = false;
@@ -4257,6 +4310,17 @@ fn align_measure_noteheads_from_pixels(
                 + (sm.key_fifths.unsigned_abs() as f32) * 1.05
                 + if sm.has_time_sig { 3.3 } else { 0.0 };
             x0 = staff.x_min + (header_u * unit).round() as u32;
+        } else if sm.has_time_sig || sm.has_mid_key_sig {
+            // Saute un changement d'armure et/ou de chiffre de mesure en milieu de système
+            // (évite qu'un `3/4` ou un dièse d'armure ne soit pris pour une tête de note).
+            let mid_u = 0.6
+                + if sm.has_mid_key_sig {
+                    (sm.key_fifths.unsigned_abs() as f32) * 1.05 + 1.0
+                } else {
+                    0.0
+                }
+                + if sm.has_time_sig { 3.2 } else { 0.0 };
+            x0 = boundaries[m_idx] + (mid_u * unit).round() as u32;
         }
         // Sur la dernière mesure d'une portée, laisse une marge de 1.6u à droite pour ne jamais
         // confondre une double-barre finale (`||` ou `|]`) avec une tête de note noire.
@@ -4398,6 +4462,7 @@ fn align_measure_noteheads_from_pixels(
         } else if n_filled > 0
             && k_filled == n_filled + 1
             && sm.measure_ticks < target_ticks
+            && !sm.has_time_sig
         {
             // Cas C : `homr` a omis 1 note pleine réelle (mesure trop courte ET K = N + 1 têtes détectées).
             let shortfall = target_ticks - sm.measure_ticks;
@@ -4880,11 +4945,11 @@ fn evaluate_hollow_notehead_at(
         return None;
     }
 
-    // 2. Arcs supérieur et inférieur sombres de l'anneau ovale (bornés à 0.48*unit pour ne pas
-    //    attraper une liaison ou un trait de nuance juste sous la note).
-    let arc_hx = (0.26 * unit).round().max(2.0) as i32;
+    // 2. Arcs supérieur et inférieur sombres de l'anneau ovale (bornés à 0.46*unit et
+    //    `ox in -0.22u..+0.22u` pour ne capter ni une liaison sous la note ni une hampe sur le bord).
+    let arc_hx = (0.22 * unit).round().max(2.0) as i32;
     let arc_y0 = (0.18 * unit).round().max(2.0) as i32;
-    let arc_y1 = (0.48 * unit).round().max(4.0) as i32;
+    let arc_y1 = (0.46 * unit).round().max(4.0) as i32;
     let mut top_hits = 0u32;
     let mut bot_hits = 0u32;
     let mut top_y_sum = 0.0_f32;
@@ -4965,37 +5030,13 @@ fn evaluate_hollow_notehead_at(
         return None;
     }
 
-    // Centre vertical robuste : centroïde des parois gauche/droite (insensible aux liaisons
-    // sous la note et aux lignes supplémentaires qui traversent le centre).
-    let cent_hy = (0.42 * unit).round().max(3.0) as i32;
-    let cent_x0 = (0.36 * unit).round().max(2.0) as i32;
-    let cent_x1 = (0.84 * unit).round().max(4.0) as i32;
-    let mut wall_y_sum = 0.0_f32;
-    let mut wall_y_cnt = 0.0_f32;
-    for oy in -cent_hy..=cent_hy {
-        let y = cy + oy;
-        let row = (y as usize) * pw;
-        for dx in cent_x0..=cent_x1 {
-            if gray[row + ((cx - dx) as usize)] < 165 {
-                wall_y_sum += y as f32;
-                wall_y_cnt += 1.0;
-            }
-            if gray[row + ((cx + dx) as usize)] < 165 {
-                wall_y_sum += y as f32;
-                wall_y_cnt += 1.0;
-            }
-        }
-    }
-
-    // Plafonne le bonus de clarté interne à 0.45 pour ne pas inciter le détecteur à fuir
-    // une ligne de portée ou ligne supplémentaire traversant le centre d'une vraie ronde.
+    // Centre vertical robuste : moyenne des arcs haut/bas strictement au centre horizontal
+    // (`ox in -0.22u..+0.22u`, totalement insensible aux hampes sur les bords gauche/droite).
     let wall_sym = upper_wall_cov.min(lower_wall_cov);
     let score = (top_cov + bot_cov + left_cov + right_cov) * 0.20
         + wall_sym * 0.14
         + bright_frac.min(0.45) * 0.14;
-    let refined_y = if wall_y_cnt >= 8.0 {
-        wall_y_sum / wall_y_cnt
-    } else if top_y_cnt > 0.0 && bot_y_cnt > 0.0 {
+    let refined_y = if top_y_cnt > 0.0 && bot_y_cnt > 0.0 {
         0.5 * ((top_y_sum / top_y_cnt) + (bot_y_sum / bot_y_cnt))
     } else {
         cy as f32
