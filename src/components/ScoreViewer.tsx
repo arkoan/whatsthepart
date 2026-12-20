@@ -45,7 +45,9 @@ export interface ScoreViewerProps {
   error: string | null;
   verovioVersion: string | null;
   continuousMode: boolean;
+  sourcePdfKey?: string;
   sourcePdfPages: SourcePdfPagePreview[];
+  isLoadingSourcePdf?: boolean;
   measureMap?: OmrMeasureMap | null;
   showRasterGuides: boolean;
   onToggleContinuousMode: (continuous: boolean) => void;
@@ -150,7 +152,9 @@ export function ScoreViewer({
   error,
   verovioVersion,
   continuousMode,
+  sourcePdfKey = "default",
   sourcePdfPages,
+  isLoadingSourcePdf = false,
   measureMap = null,
   showRasterGuides,
   onToggleContinuousMode,
@@ -192,13 +196,28 @@ export function ScoreViewer({
   const lastScrolledSystemRef = useRef<string | null>(null);
 
   const hasSourcePdf = sourcePdfPages.length > 0;
-  const isSplitMode = rasterMode === "split" && hasSourcePdf;
+  const hasOrLoadingSourcePdf = hasSourcePdf || isLoadingSourcePdf;
+  const isSplitMode = rasterMode === "split" && hasOrLoadingSourcePdf;
 
   useEffect(() => {
-    if (!hasSourcePdf && rasterMode !== "score") {
+    if (!hasSourcePdf && !isLoadingSourcePdf && rasterMode !== "score") {
       setRasterMode("score");
     }
-  }, [hasSourcePdf, rasterMode]);
+  }, [hasSourcePdf, isLoadingSourcePdf, rasterMode]);
+
+  // Nettoie les références d'images raster et remet le défilement en haut lors d'un changement de partition.
+  useEffect(() => {
+    rasterPageImgRefs.current.clear();
+    if (splitRasterViewportRef.current) {
+      splitRasterViewportRef.current.scrollTop = 0;
+    }
+    if (splitVerovioViewportRef.current) {
+      splitVerovioViewportRef.current.scrollTop = 0;
+    }
+    if (singleViewportRef.current) {
+      singleViewportRef.current.scrollTop = 0;
+    }
+  }, [sourcePdfKey]);
 
   const noteIndex = useMemo(() => {
     const map = new Map<string, NoteEntry>();
@@ -1322,18 +1341,30 @@ export function ScoreViewer({
                   minWidth: `${rasterZoom}%`,
                 }}
               >
-                {sourcePdfPages.map((pdfPage) => (
-                  <figure key={pdfPage.page_number} className="raster-page-card">
-                    <img
-                      ref={(el) => {
-                        rasterPageImgRefs.current.set(pdfPage.page_number, el);
-                      }}
-                      src={pdfPage.image_data_url}
-                      alt={`PDF original page ${pdfPage.page_number}`}
-                    />
-                    <figcaption>Page {pdfPage.page_number}</figcaption>
-                  </figure>
-                ))}
+                {isLoadingSourcePdf && sourcePdfPages.length === 0 ? (
+                  <div className="score-state-card">
+                    Chargement du PDF source…
+                  </div>
+                ) : (
+                  sourcePdfPages.map((pdfPage) => (
+                    <figure
+                      key={`${sourcePdfKey}-p-${pdfPage.page_number}`}
+                      className="raster-page-card"
+                    >
+                      <img
+                        ref={(el) => {
+                          rasterPageImgRefs.current.set(
+                            pdfPage.page_number,
+                            el,
+                          );
+                        }}
+                        src={pdfPage.image_data_url}
+                        alt={`PDF original page ${pdfPage.page_number}`}
+                      />
+                      <figcaption>Page {pdfPage.page_number}</figcaption>
+                    </figure>
+                  ))
+                )}
               </div>
             </div>
           </section>

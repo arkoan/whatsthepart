@@ -95,9 +95,11 @@ export default function App() {
   const [activeProjectPath, setActiveProjectPath] = useState<string | null>(
     null,
   );
+  const [projectLoadNonce, setProjectLoadNonce] = useState<number>(0);
   const [sourcePdfPages, setSourcePdfPages] = useState<SourcePdfPagePreview[]>(
     [],
   );
+  const [isLoadingSourcePdf, setIsLoadingSourcePdf] = useState<boolean>(false);
   const [measureMap, setMeasureMap] = useState<OmrMeasureMap | null>(null);
   const [showRasterGuides, setShowRasterGuides] = useState<boolean>(true);
 
@@ -132,23 +134,31 @@ export default function App() {
   });
 
   // Charge les pages rasterisées du `source.pdf` et la carte des mesures (`omr_map.json`).
+  // Remet immédiatement à zéro les anciennes pages pour éviter tout décalage en mode côte à côte.
   useEffect(() => {
     if (!activeProjectPath) {
       setSourcePdfPages([]);
       setMeasureMap(null);
+      setIsLoadingSourcePdf(false);
       return;
     }
     let cancelled = false;
+    setSourcePdfPages([]);
+    setMeasureMap(null);
+    setIsLoadingSourcePdf(true);
+
     void adapter
       .getProjectSourcePdfPages(activeProjectPath, showRasterGuides)
       .then((pages) => {
         if (!cancelled) {
           setSourcePdfPages(pages);
+          setIsLoadingSourcePdf(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setSourcePdfPages([]);
+          setIsLoadingSourcePdf(false);
         }
       });
 
@@ -168,7 +178,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [adapter, activeProjectPath, showRasterGuides]);
+  }, [adapter, activeProjectPath, projectLoadNonce, showRasterGuides]);
 
   // Rendu Verovio WASM dès que le MusicXML ou le mode Continu/Paginé change.
   useEffect(() => {
@@ -347,6 +357,7 @@ export default function App() {
 
       setActiveScoreId(scoreId);
       setActiveProjectPath(payload.path);
+      setProjectLoadNonce((n) => n + 1);
       setMeta(enrichedMeta);
       setMusicxml(payload.musicxml);
       tempo.setManualBpm(enrichedMeta.bpm);
@@ -396,6 +407,7 @@ export default function App() {
 
       if (demo) {
         setActiveProjectPath(null);
+        setProjectLoadNonce((n) => n + 1);
         nextMeta = {
           ...demo.meta,
           bpm: item.override_bpm ?? demo.meta.bpm,
@@ -408,6 +420,7 @@ export default function App() {
         try {
           const loaded = await adapter.loadProject(item.file_path);
           setActiveProjectPath(loaded.path);
+          setProjectLoadNonce((n) => n + 1);
           nextMeta = buildProjectMetaFromMusicXml(
             loaded.musicxml,
             item.custom_label ?? loaded.meta.title,
@@ -1196,7 +1209,9 @@ export default function App() {
           error={renderError}
           verovioVersion={verovioVersion}
           continuousMode={continuousMode}
+          sourcePdfKey={`${activeProjectPath ?? "none"}#${projectLoadNonce}`}
           sourcePdfPages={sourcePdfPages}
+          isLoadingSourcePdf={isLoadingSourcePdf}
           measureMap={measureMap}
           showRasterGuides={showRasterGuides}
           onToggleContinuousMode={setContinuousMode}
