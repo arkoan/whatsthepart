@@ -10,6 +10,10 @@ fn default_bpm() -> f32 {
     90.0
 }
 
+fn default_part_volume() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MixMode {
@@ -31,6 +35,8 @@ pub struct PartConfig {
     pub octave_offset: i8,
     #[serde(default)]
     pub mix_mode: MixMode,
+    #[serde(default = "default_part_volume")]
+    pub volume: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +353,10 @@ pub struct OmrReanalyzeOptions {
     pub include_staff_context: bool,
     #[serde(default)]
     pub reanalyze_attributes: bool,
+    /// Si `true`, renvoie immédiatement les notes actuelles (+ aperçu PDF rapide si dispo)
+    /// sans exécuter les 4 passes IA ONNX.
+    #[serde(default)]
+    pub skip_ai: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

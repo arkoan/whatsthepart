@@ -99,6 +99,7 @@ export interface PlatformAdapter {
     mode: MixMode,
     octaveOffset: number,
     gmProgram?: number,
+    volume?: number,
   ): Promise<void>;
   setBpm(bpm: number): Promise<number>;
   setTransposition(semitones: number): Promise<void>;

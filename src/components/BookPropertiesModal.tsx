@@ -181,7 +181,7 @@ export function BookPropertiesModal({
                   onClick={() => onExportBook(book.book_id)}
                 >
                   <Download size={13} />
-                  <span>Exporter .choralbook</span>
+                  <span>Exporter le Book</span>
                 </button>
               )}
             </div>

@@ -3,11 +3,9 @@ import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
-  Cpu,
   Download,
   FileScan,
-  Gauge,
-  Server,
+  HelpCircle,
   Sparkles,
   X,
 } from "lucide-react";
@@ -21,17 +19,50 @@ import type {
   OmrStatus,
 } from "../types/choral";
 
-const HARDWARE_MODE_OPTIONS: {
+const QUALITY_OPTIONS: {
+  id: OmrModelProfile;
+  label: string;
+  tooltip: string;
+}[] = [
+  {
+    id: "compact",
+    label: "Rapide",
+    tooltip:
+      "Analyse plus légère et rapide, adaptée aux appareils modestes ou partitions très simples.",
+  },
+  {
+    id: "balanced",
+    label: "Standard",
+    tooltip:
+      "Meilleur équilibre entre rapidité et précision pour la majorité des partitions chorales.",
+  },
+  {
+    id: "high_precision",
+    label: "Haute précision",
+    tooltip:
+      "Lecture plus fine pour les petites notes, altérations serrées ou scans très denses.",
+  },
+];
+
+const SPEED_OPTIONS: {
   id: OmrHardwareMode;
   label: string;
-  hint: string;
+  tooltip: string;
 }[] = [
-  { id: "eco", label: "Éco", hint: "Faible RAM & batterie (1-2 workers)" },
-  { id: "auto", label: "Auto (adaptatif)", hint: "Équilibre optimal CPU / RAM" },
+  {
+    id: "eco",
+    label: "Éco",
+    tooltip: "Limite la sollicitation du processeur et de la batterie.",
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    tooltip: "Adapte automatiquement la vitesse aux capacités de votre appareil.",
+  },
   {
     id: "performance",
-    label: "Performance max",
-    hint: "Parallélisme maximal sur tous les cœurs",
+    label: "Rapide",
+    tooltip: "Utilise davantage de cœurs pour réduire le temps d'import.",
   },
 ];
 
@@ -118,7 +149,7 @@ export function PdfImportModal({
       setError(
         err instanceof Error
           ? err.message
-          : "Impossible d'enregistrer la configuration OMR.",
+          : "Impossible d'enregistrer les réglages d'import.",
       );
     } finally {
       setIsUpdatingSettings(false);
@@ -136,7 +167,7 @@ export function PdfImportModal({
       setError(
         err instanceof Error
           ? err.message
-          : "Échec du téléchargement des modèles ONNX.",
+          : "Échec du téléchargement du module de lecture.",
       );
     } finally {
       setIsDownloadingModels(false);
@@ -173,12 +204,21 @@ export function PdfImportModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="pdf-import-title"
+      onMouseDown={(e) => {
+        if (!isBusy && e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="modal-panel">
+      <div className="modal-panel pdf-import-compact-panel">
         <div className="modal-header">
           <div className="sidebar-title-row">
-            <FileScan size={18} />
-            <h2 id="pdf-import-title">Importer &amp; scanner un PDF</h2>
+            <FileScan size={17} />
+            <h2 id="pdf-import-title">Importer une partition PDF</h2>
+            <span
+              className="info-tip-icon"
+              title="Convertit automatiquement un PDF de partition (imprimé ou scanné) en partition interactive jouable, 100 % hors ligne sur votre appareil."
+            >
+              <HelpCircle size={14} />
+            </span>
           </div>
           <button
             type="button"
@@ -191,146 +231,40 @@ export function PdfImportModal({
           </button>
         </div>
 
-        <div className="modal-body">
-          <div className="omr-backend-cards">
-            <div className="omr-backend-card active">
-              <div className="omr-backend-head">
-                <Cpu size={16} />
-                <strong>Moteur embarqué 100 % portable</strong>
-                <span className="meta-pill">Actif</span>
-              </div>
-              <p>
-                Rastérisation PDF 300 DPI en Rust pur (<code>hayro</code>) +
-                inférence Transformer ONNX locale (<code>homr</code> /{" "}
-                <code>ort</code>), 100 % hors ligne après installation des poids.
-              </p>
-            </div>
-
-            <div className="omr-backend-card disabled">
-              <div className="omr-backend-head">
-                <Server size={16} />
-                <strong>Serveur OMR distant (délégation)</strong>
-                <span className="meta-pill">Bientôt</span>
-              </div>
-              <p>
-                Architecture prête (<code>RemoteServerOmrBackend</code>) pour
-                décharger le calcul OMR des téléphones vers un serveur privé.
-              </p>
-            </div>
-          </div>
-
+        <div className="modal-body pdf-import-compact-body">
           {!adapter.capabilities.supportsLocalOmr ? (
             <div className="omr-warning-box">
               <AlertTriangle size={16} />
               <span>
-                L&apos;import PDF local nécessite l&apos;application native
-                ChoralReader (macOS, Windows ou Android). En Web PWA, ouvrez un
-                fichier <code>.musicxml</code>, <code>.mxl</code>,{" "}
-                <code>.choral</code> ou <code>.choralbook</code>.
+                L&apos;import de partitions PDF nécessite l&apos;application
+                installée sur ordinateur ou mobile. En version navigateur,
+                ouvrez directement une partition déjà convertie ou un Book.
               </span>
             </div>
           ) : (
             <>
               {status && (
-                <>
-                  <div className="omr-hardware-banner">
-                    <div className="omr-hardware-title">
-                      <Gauge size={15} />
-                      <strong>Matériel détecté &amp; parallélisme adaptatif</strong>
-                    </div>
-                    <div className="omr-hardware-pills">
-                      <span className="meta-pill">
-                        {status.hardware.cpu_cores} cœurs CPU
-                      </span>
-                      <span className="meta-pill">
-                        {status.hardware.total_ram_gb} Go RAM
-                      </span>
-                      <span className="meta-pill accent">
-                        {status.hardware.planned_workers} worker(s) ×{" "}
-                        {status.hardware.planned_intra_threads} thread(s)
-                      </span>
-                      <span className="meta-pill">
-                        {status.hardware.execution_provider}
-                      </span>
-                    </div>
-                  </div>
-
-                  {status.available_profiles.length > 0 && (
-                    <div className="omr-section">
-                      <div className="omr-section-header">
-                        <strong>Taille &amp; précision du modèle OMR</strong>
-                        <span className="omr-section-hint">
-                          Adaptable à la puissance de votre appareil
-                        </span>
-                      </div>
-                      <div className="omr-profile-grid">
-                        {status.available_profiles.map((preset) => {
-                          const isSelected =
-                            status.settings.model_profile === preset.id;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              disabled={isBusy}
-                              className={`omr-profile-card ${isSelected ? "selected" : ""}`}
-                              onClick={() =>
-                                void handleUpdateSettings(
-                                  preset.id,
-                                  status.settings.hardware_mode,
-                                )
-                              }
-                            >
-                              <div className="omr-profile-head">
-                                <strong>{preset.label}</strong>
-                                {preset.recommended && (
-                                  <span className="omr-badge-recommended">
-                                    <Sparkles size={11} />
-                                    Recommandé
-                                  </span>
-                                )}
-                              </div>
-                              <div className="omr-profile-tagline">
-                                {preset.tagline}
-                              </div>
-                              <p className="omr-profile-desc">
-                                {preset.description}
-                              </p>
-                              <div className="omr-profile-metrics">
-                                <span>{preset.target_dpi} DPI</span>
-                                <span>~{preset.estimated_ram_mb} Mo RAM</span>
-                                <span>{preset.estimated_disk_mb} Mo</span>
-                                {preset.uses_custom_weights && (
-                                  <span className="omr-badge-custom">
-                                    Poids dédiés
-                                  </span>
-                                )}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="omr-section">
-                    <div className="omr-section-header">
-                      <strong>Utilisation matérielle (multithread)</strong>
-                      <span className="omr-section-hint">
-                        {
-                          HARDWARE_MODE_OPTIONS.find(
-                            (o) => o.id === status.settings.hardware_mode,
-                          )?.hint
-                        }
+                <div className="pdf-compact-settings">
+                  {/* Qualité d'analyse */}
+                  <div className="pdf-setting-row">
+                    <div className="pdf-setting-label">
+                      <span>Qualité de lecture</span>
+                      <span
+                        className="info-tip-icon"
+                        title="Choisit la finesse de lecture des notes et altérations. Standard convient à la plupart des partitions ; Haute précision aide sur les scans denses ou petites notes."
+                      >
+                        <HelpCircle size={13} />
                       </span>
                     </div>
                     <div
-                      className="omr-mode-switch"
+                      className="omr-mode-switch compact"
                       role="radiogroup"
-                      aria-label="Mode d'utilisation matérielle"
+                      aria-label="Qualité de lecture"
                     >
-                      {HARDWARE_MODE_OPTIONS.map((opt) => {
-                        const active =
-                          status.settings.hardware_mode === opt.id;
+                      {QUALITY_OPTIONS.map((opt) => {
+                        const active = status.settings.model_profile === opt.id;
+                        const recommended =
+                          status.hardware.recommended_profile === opt.id;
                         return (
                           <button
                             key={opt.id}
@@ -338,6 +272,49 @@ export function PdfImportModal({
                             role="radio"
                             aria-checked={active}
                             disabled={isBusy}
+                            title={opt.tooltip}
+                            className={`omr-mode-btn ${active ? "active" : ""}`}
+                            onClick={() =>
+                              void handleUpdateSettings(
+                                opt.id,
+                                status.settings.hardware_mode,
+                              )
+                            }
+                          >
+                            {recommended && <Sparkles size={10} />}
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Vitesse / consommation */}
+                  <div className="pdf-setting-row">
+                    <div className="pdf-setting-label">
+                      <span>Vitesse</span>
+                      <span
+                        className="info-tip-icon"
+                        title={`Ajuste le nombre de calculs simultanés sur votre appareil (${status.hardware.cpu_cores} cœurs, ${status.hardware.total_ram_gb} Go de mémoire).`}
+                      >
+                        <HelpCircle size={13} />
+                      </span>
+                    </div>
+                    <div
+                      className="omr-mode-switch compact"
+                      role="radiogroup"
+                      aria-label="Vitesse d'analyse"
+                    >
+                      {SPEED_OPTIONS.map((opt) => {
+                        const active = status.settings.hardware_mode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={isBusy}
+                            title={opt.tooltip}
                             className={`omr-mode-btn ${active ? "active" : ""}`}
                             onClick={() =>
                               void handleUpdateSettings(
@@ -353,78 +330,55 @@ export function PdfImportModal({
                     </div>
                   </div>
 
-                  <div className="omr-section">
-                    <div className="omr-section-header">
-                      <strong>Prétraitement des scans difficiles</strong>
-                      <span className="omr-section-hint">
-                        Photos de livrets gondolés, ombres ou portées courbées
-                      </span>
-                    </div>
-                    <label
-                      className={`omr-toggle-card ${status.settings.curved_scan_mode ? "active" : ""}`}
+                  {/* Option photo / scan gondolé */}
+                  <label
+                    className={`omr-toggle-card compact ${status.settings.curved_scan_mode ? "active" : ""}`}
+                    title="Active le redressement des portées courbées et la correction des ombres pour les photos de livrets ou scans gondolés. Laissez décoché pour les PDF numériques propres."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={status.settings.curved_scan_mode}
+                      disabled={isBusy}
+                      onChange={(e) =>
+                        void handleUpdateSettings(
+                          status.settings.model_profile,
+                          status.settings.hardware_mode,
+                          e.target.checked,
+                        )
+                      }
+                    />
+                    <span className="pdf-toggle-label">
+                      Scan photo / page gondolée (redressement parabolique)
+                    </span>
+                    <span
+                      className="info-tip-icon"
+                      title="Active le redressement des portées courbées et l'homogénéisation de l'éclairage sur les photos de partitions papier. Laissez désactivé pour les PDF propres."
                     >
-                      <input
-                        type="checkbox"
-                        checked={status.settings.curved_scan_mode}
-                        disabled={isBusy}
-                        onChange={(e) =>
-                          void handleUpdateSettings(
-                            status.settings.model_profile,
-                            status.settings.hardware_mode,
-                            e.target.checked,
-                          )
-                        }
-                      />
-                      <div className="omr-toggle-body">
-                        <div className="omr-toggle-head">
-                          <strong>
-                            Correction parabolique &amp; normalisation d&apos;éclairage
-                          </strong>
-                          <span className="meta-pill">
-                            {status.settings.curved_scan_mode
-                              ? "Activé"
-                              : "Désactivé"}
-                          </span>
-                        </div>
-                        <p>
-                          Redresse les portées arquées (courbe quadratique par
-                          tranches), homogénéise le fond papier gris/ombré et
-                          stabilise la lecture sur les photos de partitions.
-                          Laissez désactivé pour les PDF vectoriels propres.
-                        </p>
-                      </div>
-                    </label>
-                  </div>
+                      <HelpCircle size={13} />
+                    </span>
+                  </label>
 
-                  <div className="omr-status-box">
-                    <div className="omr-status-row">
-                      <span>Rastériseur PDF :</span>
-                      <strong>{status.rasterizer}</strong>
-                    </div>
-                    <div className="omr-status-row">
-                      <span>Dossier modèles ONNX :</span>
-                      <code className="path-code">{status.models_dir}</code>
-                    </div>
-                    <div className="omr-models-list">
-                      {status.models.map((m) => (
-                        <span
-                          key={m.name}
-                          className={`model-pill ${m.present ? "ready" : "missing"}`}
-                        >
-                          {m.present ? (
-                            <CheckCircle2 size={12} />
-                          ) : (
-                            <AlertTriangle size={12} />
-                          )}
-                          {m.name}
-                          {m.present && m.size_bytes
-                            ? ` (${(m.size_bytes / 1_048_576).toFixed(0)} Mo)`
-                            : " (manquant)"}
-                        </span>
-                      ))}
-                    </div>
+                  {/* Statut discret du moteur hors ligne */}
+                  <div className="pdf-engine-inline-status">
+                    {status.local_models_ready ? (
+                      <span
+                        className="model-pill ready"
+                        title={`Lecture hors ligne prête (${status.hardware.planned_workers} calculs en parallèle)`}
+                      >
+                        <CheckCircle2 size={12} />
+                        Moteur de lecture prêt (hors ligne)
+                      </span>
+                    ) : (
+                      <span
+                        className="model-pill missing"
+                        title="Un téléchargement unique (~100 Mo) est requis pour lire les notes hors ligne."
+                      >
+                        <AlertTriangle size={12} />
+                        Module de lecture non installé
+                      </span>
+                    )}
                   </div>
-                </>
+                </div>
               )}
 
               <div className="omr-actions-row">
@@ -435,10 +389,10 @@ export function PdfImportModal({
                     disabled={isBusy}
                     onClick={() => void handleDownloadModels()}
                   >
-                    <Download size={16} />
+                    <Download size={15} />
                     {isDownloadingModels
-                      ? "Téléchargement des modèles…"
-                      : "Télécharger les modèles OMR (~100 Mo, 1 seule fois)"}
+                      ? "Téléchargement…"
+                      : "Installer le module de lecture (~100 Mo)"}
                   </button>
                 )}
 
@@ -448,17 +402,17 @@ export function PdfImportModal({
                   disabled={isBusy}
                   onClick={() => void handleSelectAndScanPdf()}
                 >
-                  <FileScan size={16} />
+                  <FileScan size={15} />
                   {isScanning
-                    ? "Reconnaissance en cours…"
-                    : "Choisir un PDF à scanner"}
+                    ? "Analyse en cours…"
+                    : "Choisir un fichier PDF…"}
                 </button>
               </div>
 
               {downloadProgress && isDownloadingModels && (
                 <div className="omr-progress-box">
                   <div className="omr-progress-meta">
-                    <span>{downloadProgress.message}</span>
+                    <span>Téléchargement du module de lecture…</span>
                     <strong>{downloadProgress.percent} %</strong>
                   </div>
                   <div className="progress-track">
@@ -470,10 +424,13 @@ export function PdfImportModal({
                 </div>
               )}
 
-              {progress && (
+              {progress && isScanning && (
                 <div className="omr-progress-box">
                   <div className="omr-progress-meta">
-                    <span>{progress.message}</span>
+                    <span>
+                      Page {progress.page}/{progress.total_pages} — Lecture de
+                      la partition…
+                    </span>
                     <strong>{progress.percent} %</strong>
                   </div>
                   <div className="progress-track">
@@ -487,7 +444,7 @@ export function PdfImportModal({
 
               {error && (
                 <div className="omr-warning-box error">
-                  <AlertTriangle size={16} />
+                  <AlertTriangle size={15} />
                   <span>{error}</span>
                 </div>
               )}
@@ -498,56 +455,29 @@ export function PdfImportModal({
                     <strong>{result.summary.title}</strong>
                     <div className="omr-result-pills">
                       <span className="meta-pill">
-                        {result.page_count} page(s) à{" "}
-                        {result.pages[0]?.dpi ?? 300} DPI
+                        {result.page_count} page(s)
                       </span>
                       <span className="meta-pill">
-                        {result.total_staves} portée(s) détectées
+                        {result.detected_voices} voix
                       </span>
                       <span className="meta-pill">
-                        {result.detected_voices} voix estimées
+                        {result.total_staves} portées
                       </span>
                       {typeof result.elapsed_ms === "number" &&
                         result.elapsed_ms > 0 && (
                           <span className="meta-pill accent">
                             {(result.elapsed_ms / 1000).toFixed(1)} s
-                            {result.workers_used
-                              ? ` (${result.workers_used} workers)`
-                              : ""}
                           </span>
                         )}
-                      <span className="meta-pill">
-                        {result.used_onnx_recognition
-                          ? "Notes reconnues (ONNX)"
-                          : "Squelette sans modèles ONNX"}
-                      </span>
                     </div>
                   </div>
 
                   {result.warnings.map((w, idx) => (
                     <div key={idx} className="omr-warning-box">
-                      <AlertTriangle size={15} />
+                      <AlertTriangle size={14} />
                       <span>{w}</span>
                     </div>
                   ))}
-
-                  <div className="omr-preview-grid">
-                    {result.pages.map((page) => (
-                      <figure
-                        key={page.page_number}
-                        className="omr-preview-card"
-                      >
-                        <img
-                          src={page.preview_data_url}
-                          alt={`Aperçu page ${page.page_number}`}
-                        />
-                        <figcaption>
-                          Page {page.page_number} ({page.width}×{page.height},{" "}
-                          {page.dpi} DPI) — {page.staves_detected} portées
-                        </figcaption>
-                      </figure>
-                    ))}
-                  </div>
 
                   <div className="omr-actions-row">
                     <button
@@ -558,7 +488,7 @@ export function PdfImportModal({
                         onClose();
                       }}
                     >
-                      Ouvrir la partition (.choral)
+                      Ouvrir la partition
                     </button>
                   </div>
                 </div>

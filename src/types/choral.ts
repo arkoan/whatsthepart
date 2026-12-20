@@ -11,6 +11,8 @@ export interface PartConfig {
   gm_program: number;
   octave_offset: number;
   mix_mode: MixMode;
+  /** Volume individuel de la voix (`0.0` à `1.0`, défaut `1.0`) */
+  volume?: number;
 }
 
 export interface ProjectMeta {
@@ -88,6 +90,7 @@ export type AppMenuAction =
   | "export-book"
   | "book-properties"
   | "new-book"
+  | "preferences"
   | "play-pause"
   | "restart"
   | "starting-chord";
@@ -266,6 +269,7 @@ export interface OmrReanalyzeOptions {
   force_monophonic: boolean;
   include_staff_context: boolean;
   reanalyze_attributes: boolean;
+  skip_ai?: boolean;
 }
 
 export interface MeasureAttributeOverride {

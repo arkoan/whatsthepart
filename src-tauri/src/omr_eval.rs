@@ -628,6 +628,7 @@ mod tests {
                     gm_program: 0,
                     octave_offset: 0,
                     mix_mode: MixMode::Normal,
+                    volume: 1.0,
                 })
                 .collect();
 

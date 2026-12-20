@@ -216,7 +216,8 @@ export class WebAdapter implements PlatformAdapter {
     const ctx = this.audioCtx;
 
     for (const part of this.parts) {
-      const target = computeGainForPart(part.mix_mode, hasSolo, hasFocus);
+      const partVol = Math.max(0, Math.min(1, part.volume ?? 1));
+      const target = computeGainForPart(part.mix_mode, hasSolo, hasFocus) * partVol;
       const gainNode = this.partGainNodes.get(part.part_id);
       if (gainNode && ctx) {
         gainNode.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
@@ -585,13 +586,15 @@ export class WebAdapter implements PlatformAdapter {
     for (const note of notes) {
       const part = this.parts.find((p) => p.part_id === note.part_id);
       if (part) {
+        const partVol = Math.max(0, Math.min(1, part.volume ?? 1));
         const isActive = hasSolo
           ? part.mix_mode === "solo"
           : part.mix_mode !== "mute";
-        if (!isActive) continue;
+        if (!isActive || partVol <= 0.01) continue;
 
         const velocityScale =
-          !hasSolo && hasFocus && part.mix_mode === "normal" ? 0.72 : 1.0;
+          (!hasSolo && hasFocus && part.mix_mode === "normal" ? 0.72 : 1.0) *
+          partVol;
         this.triggerVoice(
           note.part_id,
           note.midi_pitch,
@@ -648,6 +651,7 @@ export class WebAdapter implements PlatformAdapter {
     mode: MixMode,
     octaveOffset: number,
     gmProgram?: number,
+    volume?: number,
   ): Promise<void> {
     const idx = this.parts.findIndex((p) => p.part_id === partId);
     if (idx >= 0) {
@@ -656,6 +660,10 @@ export class WebAdapter implements PlatformAdapter {
         mix_mode: mode,
         octave_offset: Math.max(-2, Math.min(2, octaveOffset)),
         gm_program: gmProgram ?? this.parts[idx].gm_program,
+        volume:
+          volume !== undefined
+            ? Math.max(0, Math.min(1, volume))
+            : (this.parts[idx].volume ?? 1),
       };
     } else {
       this.parts.push({
@@ -665,6 +673,7 @@ export class WebAdapter implements PlatformAdapter {
         gm_program: gmProgram ?? 0,
         octave_offset: octaveOffset,
         mix_mode: mode,
+        volume: volume !== undefined ? Math.max(0, Math.min(1, volume)) : 1,
       });
     }
     this.applyWebMixGains();

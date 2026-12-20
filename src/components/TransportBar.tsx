@@ -220,7 +220,7 @@ export function TransportBar({
           type="button"
           className="btn-secondary-sm"
           onClick={onOpenPdfModal}
-          title="Importer et scanner une partition PDF (OMR local)"
+          title="Importer une partition PDF"
         >
           <FileScan size={13} />
           <span>PDF</span>
@@ -231,7 +231,7 @@ export function TransportBar({
             type="button"
             className="btn-secondary-sm"
             onClick={onOpenScoreNative}
-            title="Ouvrir une partition .musicxml, .xml ou .choral"
+            title="Ouvrir une partition ou un Book"
           >
             <FolderOpen size={13} />
             <span>Ouvrir</span>
@@ -239,7 +239,7 @@ export function TransportBar({
         ) : (
           <label
             className="btn-secondary-sm file-upload-btn"
-            title="Ouvrir un fichier .musicxml, .xml, .mxl ou .choral"
+            title="Ouvrir un fichier de partition"
           >
             <FolderOpen size={13} />
             <span>Ouvrir</span>

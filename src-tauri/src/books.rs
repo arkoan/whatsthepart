@@ -495,6 +495,7 @@ fn default_satb_parts() -> Vec<PartConfig> {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         },
         PartConfig {
             part_id: "P2".to_string(),
@@ -503,6 +504,7 @@ fn default_satb_parts() -> Vec<PartConfig> {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         },
         PartConfig {
             part_id: "P3".to_string(),
@@ -511,6 +513,7 @@ fn default_satb_parts() -> Vec<PartConfig> {
             gm_program: 0,
             octave_offset: -1,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         },
         PartConfig {
             part_id: "P4".to_string(),
@@ -519,6 +522,7 @@ fn default_satb_parts() -> Vec<PartConfig> {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         },
     ]
 }

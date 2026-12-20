@@ -4,6 +4,12 @@ import {
   save as saveNativeDialog,
 } from "@tauri-apps/plugin-dialog";
 import {
+  AppPreferencesModal,
+  loadAppPreferences,
+  saveAppPreferences,
+  type AppPreferences,
+} from "./components/AppPreferencesModal";
+import {
   BookPropertiesModal,
   type BookPropertiesValues,
 } from "./components/BookPropertiesModal";
@@ -114,11 +120,10 @@ export default function App() {
     partId: string;
     measureNumber: number;
   } | null>(null);
-  const [keepMyVoice, setKeepMyVoice] = useState<boolean>(true);
-  const [preferredVoice, setPreferredVoice] = useState<{
-    label: string;
-    mode: MixMode;
-  } | null>({ label: "Ténor", mode: "focus" });
+  const [appPreferences, setAppPreferences] = useState<AppPreferences>(() =>
+    loadAppPreferences(),
+  );
+  const [isAppPrefsOpen, setIsAppPrefsOpen] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const lastScheduledBeatRef = useRef<number>(-1);
@@ -313,7 +318,7 @@ export default function App() {
         setRenderError(
           err instanceof Error
             ? err.message
-            : "Erreur lors du rendu Verovio WASM.",
+            : "Impossible d'afficher cette partition.",
         );
         setIsRenderingScore(false);
       });
@@ -374,7 +379,14 @@ export default function App() {
 
   // Chargement initial des Books locaux et synchronisation du mixeur audio.
   useEffect(() => {
-    void adapter.syncParts(meta.parts, meta.transposition_semitones);
+    const initialParts = applyVoicePreference(meta.parts, appPreferences);
+    const hasPrefDiff = initialParts.some(
+      (p, i) => p.mix_mode !== meta.parts[i]?.mix_mode,
+    );
+    if (hasPrefDiff) {
+      setMeta((prev) => ({ ...prev, parts: initialParts }));
+    }
+    void adapter.syncParts(initialParts, meta.transposition_semitones);
     void (async () => {
       try {
         const stored = await adapter.listBooks();
@@ -439,22 +451,79 @@ export default function App() {
   );
 
   const applyVoicePreference = useCallback(
-    (parts: PartConfig[]): PartConfig[] => {
-      if (!keepMyVoice || !preferredVoice) return parts;
-      const targetLower = preferredVoice.label.trim().toLowerCase();
-      const hasMatch = parts.some(
-        (p) => p.label.trim().toLowerCase() === targetLower,
-      );
+    (
+      parts: PartConfig[],
+      prefs: AppPreferences = appPreferences,
+    ): PartConfig[] => {
+      if (!prefs.keepMyVoice || !prefs.defaultVoiceLabel.trim()) return parts;
+      const normalize = (s: string) =>
+        s
+          .trim()
+          .toLowerCase()
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^a-z0-9]+/g, "");
+      const targetNorm = normalize(prefs.defaultVoiceLabel);
+      if (!targetNorm) return parts;
+
+      const matchesVoice = (label: string) => {
+        const norm = normalize(label);
+        if (!norm) return false;
+        if (norm === targetNorm) return true;
+        if (norm.startsWith(targetNorm) || targetNorm.startsWith(norm)) {
+          return norm.length >= 2 || targetNorm[0] === norm[0];
+        }
+        return false;
+      };
+
+      const hasMatch = parts.some((p) => matchesVoice(p.label));
       if (!hasMatch) return parts;
       return parts.map((part) => ({
         ...part,
-        mix_mode:
-          part.label.trim().toLowerCase() === targetLower
-            ? preferredVoice.mode
-            : "normal",
+        mix_mode: matchesVoice(part.label) ? prefs.defaultVoiceMode : "normal",
       }));
     },
-    [keepMyVoice, preferredVoice],
+    [appPreferences],
+  );
+
+  const handleSaveAppPreferences = useCallback(
+    (next: AppPreferences) => {
+      setAppPreferences(next);
+      saveAppPreferences(next);
+
+      const updatedParts = next.keepMyVoice && next.defaultVoiceLabel.trim()
+        ? applyVoicePreference(metaRef.current.parts, next)
+        : metaRef.current.parts.map((p) => ({ ...p, mix_mode: "normal" as MixMode }));
+      const nextMeta: ProjectMeta = { ...metaRef.current, parts: updatedParts };
+      setMeta(nextMeta);
+      void adapter.syncParts(updatedParts, nextMeta.transposition_semitones);
+      setStatusMessage(
+        next.defaultVoiceLabel.trim()
+          ? `Pupitre par défaut enregistré : ${next.defaultVoiceLabel} (${next.defaultVoiceMode === "solo" ? "Solo" : "En avant"}).`
+          : "Pupitre par défaut réinitialisé (toutes les voix égales).",
+      );
+    },
+    [adapter, applyVoicePreference],
+  );
+
+  const handleToggleKeepMyVoice = useCallback(
+    (checked: boolean) => {
+      const next: AppPreferences = {
+        ...appPreferences,
+        keepMyVoice: checked,
+      };
+      setAppPreferences(next);
+      saveAppPreferences(next);
+      if (checked && next.defaultVoiceLabel.trim()) {
+        const updatedParts = applyVoicePreference(metaRef.current.parts, next);
+        setMeta((prev) => ({ ...prev, parts: updatedParts }));
+        void adapter.syncParts(
+          updatedParts,
+          metaRef.current.transposition_semitones,
+        );
+      }
+    },
+    [adapter, appPreferences, applyVoicePreference],
   );
 
   const activateLoadedProject = useCallback(
@@ -612,7 +681,7 @@ export default function App() {
       setStatusMessage(
         err instanceof Error
           ? err.message
-          : "Impossible d'importer ce fichier MusicXML.",
+          : "Impossible d'importer ce fichier de partition.",
       );
     }
   };
@@ -625,7 +694,7 @@ export default function App() {
       setStatusMessage(
         err instanceof Error
           ? err.message
-          : "Impossible d'ouvrir l'archive .choral importée.",
+          : "Impossible d'ouvrir la partition importée.",
       );
     }
   };
@@ -709,7 +778,7 @@ export default function App() {
       );
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Import .choralbook impossible.",
+        err instanceof Error ? err.message : "Impossible d'importer ce Book.",
       );
     }
   };
@@ -787,7 +856,7 @@ export default function App() {
           musicxml,
         );
         setMeta(updatedMeta);
-        setStatusMessage(`Archive téléchargée (${saved}).`);
+        setStatusMessage(`Partition téléchargée (${saved}).`);
       }
     } catch (err) {
       setStatusMessage(
@@ -932,7 +1001,12 @@ export default function App() {
   // Raccourcis clavier de transport (Espace = Lecture/Pause, ←/→ = −1/+1 mesure, Début = mesure 1).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isPdfModalOpen || repairTarget !== null || bookPropsModalMode !== null)
+      if (
+        isPdfModalOpen ||
+        repairTarget !== null ||
+        bookPropsModalMode !== null ||
+        isAppPrefsOpen
+      )
         return;
       const target = event.target as HTMLElement | null;
       if (
@@ -970,6 +1044,7 @@ export default function App() {
     isPdfModalOpen,
     repairTarget,
     bookPropsModalMode,
+    isAppPrefsOpen,
   ]);
 
   const handleNoteTap = useCallback(
@@ -1024,7 +1099,10 @@ export default function App() {
   const handleUpdatePart = async (
     partId: string,
     patch: Partial<
-      Pick<PartConfig, "label" | "mix_mode" | "octave_offset" | "gm_program">
+      Pick<
+        PartConfig,
+        "label" | "mix_mode" | "octave_offset" | "gm_program" | "volume"
+      >
     >,
   ) => {
     const updatedParts = meta.parts.map((part) =>
@@ -1034,14 +1112,12 @@ export default function App() {
     setMeta((prev) => ({ ...prev, parts: updatedParts }));
 
     if (changed) {
-      if (changed.mix_mode === "solo" || changed.mix_mode === "focus") {
-        setPreferredVoice({ label: changed.label, mode: changed.mix_mode });
-      }
       await adapter.setMix(
         changed.part_id,
         changed.mix_mode,
         changed.octave_offset,
         changed.gm_program,
+        changed.volume ?? 1,
       );
 
       // Si l'utilisateur change de sonorité à l'arrêt, joue une courte note d'aperçu du pupitre.
@@ -1159,14 +1235,14 @@ export default function App() {
         });
         if (!dest) return;
         await adapter.exportChoralbook(bookId, dest);
-        setStatusMessage(`Archive .choralbook exportée : ${dest}`);
+        setStatusMessage(`Book exporté : ${dest}`);
       } else {
         await adapter.exportChoralbook(bookId);
-        setStatusMessage("Archive .choralbook exportée.");
+        setStatusMessage("Book exporté.");
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Export .choralbook impossible.",
+        err instanceof Error ? err.message : "Impossible d'exporter le Book.",
       );
     }
   };
@@ -1205,6 +1281,9 @@ export default function App() {
       case "new-book":
         setBookPropsModalMode("create");
         break;
+      case "preferences":
+        setIsAppPrefsOpen(true);
+        break;
       case "play-pause":
         void handlePlayPause();
         break;
@@ -1242,7 +1321,7 @@ export default function App() {
       );
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Import .choralbook impossible.",
+        err instanceof Error ? err.message : "Impossible d'importer ce Book.",
       );
     }
   };
@@ -1254,8 +1333,8 @@ export default function App() {
         books={books}
         activeBookId={activeBookId}
         activeScoreId={activeScoreId}
-        keepMyVoice={keepMyVoice}
-        preferredVoiceLabel={preferredVoice?.label ?? null}
+        keepMyVoice={appPreferences.keepMyVoice}
+        preferredVoiceLabel={appPreferences.defaultVoiceLabel || null}
         mixerSlot={
           <MixerPanel
             parts={meta.parts}
@@ -1271,6 +1350,7 @@ export default function App() {
         onOpenBookProperties={() =>
           setBookPropsModalMode(activeBook ? "edit" : "create")
         }
+        onOpenAppPreferences={() => setIsAppPrefsOpen(true)}
         onReorderItem={(bookId, idx, dir) =>
           void handleReorderItem(bookId, idx, dir)
         }
@@ -1288,7 +1368,7 @@ export default function App() {
             ? (file) => void handleImportChoralbookFile(file)
             : undefined
         }
-        onToggleKeepMyVoice={setKeepMyVoice}
+        onToggleKeepMyVoice={handleToggleKeepMyVoice}
       />
 
       <main className="workspace-main">
@@ -1400,6 +1480,14 @@ export default function App() {
         onClose={() => setBookPropsModalMode(null)}
         onSave={(values) => handleSaveBookProperties(values)}
         onExportBook={(bookId) => void handleExportBook(bookId)}
+      />
+
+      <AppPreferencesModal
+        isOpen={isAppPrefsOpen}
+        preferences={appPreferences}
+        availableVoiceLabels={meta.parts.map((p) => p.label)}
+        onClose={() => setIsAppPrefsOpen(false)}
+        onSave={handleSaveAppPreferences}
       />
 
       {repairTarget && (

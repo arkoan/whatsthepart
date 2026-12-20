@@ -71,7 +71,11 @@ const KEY_SIGNATURE_CHOICES: { fifths: number; label: string }[] = [
   { fifths: 7, label: "7 ♯ (Do♯ / la♯)" },
 ];
 
-const TIME_SIGNATURE_CHOICES: { beats: number; beatType: number; label: string }[] = [
+const TIME_SIGNATURE_CHOICES: {
+  beats: number;
+  beatType: number;
+  label: string;
+}[] = [
   { beats: 4, beatType: 4, label: "4/4" },
   { beats: 3, beatType: 4, label: "3/4" },
   { beats: 2, beatType: 4, label: "2/4" },
@@ -121,15 +125,79 @@ const DURATION_CHOICES: {
   noteType: string;
   baseTicks: number;
   symbol: string;
+  restSymbol: string;
   label: string;
 }[] = [
-  { noteType: "whole", baseTicks: 192, symbol: "𝅝", label: "Ronde" },
-  { noteType: "half", baseTicks: 96, symbol: "𝅗𝅥", label: "Blanche" },
-  { noteType: "quarter", baseTicks: 48, symbol: "♩", label: "Noire" },
-  { noteType: "eighth", baseTicks: 24, symbol: "♪", label: "Croche" },
-  { noteType: "16th", baseTicks: 12, symbol: "♬", label: "Double-croche" },
-  { noteType: "32nd", baseTicks: 6, symbol: "𝅘𝅥𝅯", label: "Triple-croche" },
+  {
+    noteType: "whole",
+    baseTicks: 192,
+    symbol: "𝅝",
+    restSymbol: "𝄻",
+    label: "Ronde",
+  },
+  {
+    noteType: "half",
+    baseTicks: 96,
+    symbol: "𝅗𝅥",
+    restSymbol: "𝄼",
+    label: "Blanche",
+  },
+  {
+    noteType: "quarter",
+    baseTicks: 48,
+    symbol: "♩",
+    restSymbol: "𝄽",
+    label: "Noire",
+  },
+  {
+    noteType: "eighth",
+    baseTicks: 24,
+    symbol: "♪",
+    restSymbol: "𝄾",
+    label: "Croche",
+  },
+  {
+    noteType: "16th",
+    baseTicks: 12,
+    symbol: "♬",
+    restSymbol: "𝄿",
+    label: "Double-croche",
+  },
+  {
+    noteType: "32nd",
+    baseTicks: 6,
+    symbol: "𝅘𝅥𝅯",
+    restSymbol: "𝅀",
+    label: "Triple-croche",
+  },
 ];
+
+// Géométrie de la portée interactive SVG
+const STAFF_HEIGHT = 178;
+const STAFF_Y_TOP = 58;
+const STAFF_LINE_GAP = 14;
+const STAFF_HALF_STEP = STAFF_LINE_GAP / 2; // 7 px par degré diatonique
+const STAFF_Y_BOTTOM = STAFF_Y_TOP + STAFF_LINE_GAP * 4; // 114
+
+function clefBottomDiatonic(clef: string): number {
+  if (clef.includes("F4")) return 2 * 7 + 4; // G2 = 18
+  if (clef.includes("8vb")) return 3 * 7 + 2; // E3 = 23
+  if (clef.includes("C3")) return 3 * 7 + 3; // F3 = 24
+  if (clef.includes("C4")) return 3 * 7 + 1; // D3 = 22
+  return 4 * 7 + 2; // E4 = 30
+}
+
+function pitchToDiatonic(step: string, octave: number): number {
+  const idx = DIATONIC_STEPS.indexOf(step as (typeof DIATONIC_STEPS)[number]);
+  return octave * 7 + (idx >= 0 ? idx : 0);
+}
+
+function diatonicToPitch(diatonic: number): { step: string; octave: number } {
+  const clamped = Math.max(10, Math.min(54, diatonic));
+  const octave = Math.floor(clamped / 7);
+  const stepIdx = ((clamped % 7) + 7) % 7;
+  return { step: DIATONIC_STEPS[stepIdx], octave };
+}
 
 function defaultAlterForKey(step: string, keyFifths: number): number {
   if (keyFifths > 0) {
@@ -152,13 +220,7 @@ function formatPitchLabel(ev: EditableMeasureEvent): string {
   if (ev.is_rest) return "Silence";
   const acc = ev.alter > 0 ? "♯" : ev.alter < 0 ? "♭" : "";
   const fr = STEP_FRENCH[ev.step] ?? ev.step;
-  return `${fr}${acc}${ev.octave} (${ev.step}${acc})`;
-}
-
-function formatShortPitch(ev: EditableMeasureEvent): string {
-  if (ev.is_rest) return "Sil.";
-  const acc = ev.alter > 0 ? "♯" : ev.alter < 0 ? "♭" : "";
-  return `${ev.step}${acc}${ev.octave}`;
+  return `${fr}${acc}${ev.octave}`;
 }
 
 function formatClefLabel(clef: string): string {
@@ -185,7 +247,13 @@ function computeDurationTicks(
   let ticks = found ? found.baseTicks : DIVISIONS_PER_QUARTER;
   if (dots >= 2) ticks = Math.round((ticks * 7) / 4);
   else if (dots === 1) ticks = Math.round((ticks * 3) / 2);
-  if (tupletActual && tupletNormal && tupletActual > 0 && tupletNormal > 0 && tupletActual !== tupletNormal) {
+  if (
+    tupletActual &&
+    tupletNormal &&
+    tupletActual > 0 &&
+    tupletNormal > 0 &&
+    tupletActual !== tupletNormal
+  ) {
     ticks = Math.max(1, Math.round((ticks * tupletNormal) / tupletActual));
   }
   return ticks;
@@ -199,11 +267,10 @@ function cloneEvents(events: EditableMeasureEvent[]): EditableMeasureEvent[] {
   return events.map((ev) => ({ ...ev }));
 }
 
-function defaultPitchForClef(clef: string, keyFifths: number): {
-  step: string;
-  alter: number;
-  octave: number;
-} {
+function defaultPitchForClef(
+  clef: string,
+  keyFifths: number,
+): { step: string; alter: number; octave: number } {
   if (clef.includes("F4")) {
     return { step: "C", alter: defaultAlterForKey("C", keyFifths), octave: 3 };
   }
@@ -211,6 +278,24 @@ function defaultPitchForClef(clef: string, keyFifths: number): {
     return { step: "G", alter: defaultAlterForKey("G", keyFifths), octave: 3 };
   }
   return { step: "G", alter: defaultAlterForKey("G", keyFifths), octave: 4 };
+}
+
+function keySignatureRelSteps(clef: string, keyFifths: number): number[] {
+  const isBass = clef.includes("F4");
+  const sharpsTreble = [8, 5, 9, 6, 3, 7, 4];
+  const sharpsBass = [6, 3, 7, 4, 1, 5, 2];
+  const flatsTreble = [4, 7, 3, 6, 2, 5, 1];
+  const flatsBass = [2, 5, 1, 4, 0, 3, -1];
+  if (keyFifths > 0) {
+    return (isBass ? sharpsBass : sharpsTreble).slice(0, Math.min(7, keyFifths));
+  }
+  if (keyFifths < 0) {
+    return (isBass ? flatsBass : flatsTreble).slice(
+      0,
+      Math.min(7, Math.abs(keyFifths)),
+    );
+  }
+  return [];
 }
 
 export function MeasureRepairModal({
@@ -231,17 +316,28 @@ export function MeasureRepairModal({
   const [options, setOptions] = useState<OmrReanalyzeOptions>(DEFAULT_OPTIONS);
   const [result, setResult] = useState<OmrReanalyzeMeasureResult | null>(null);
   const [draftEvents, setDraftEvents] = useState<EditableMeasureEvent[]>([]);
+  const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [draftKeyFifths, setDraftKeyFifths] = useState<number>(0);
   const [draftTimeBeats, setDraftTimeBeats] = useState<number>(4);
   const [draftTimeBeatType, setDraftTimeBeatType] = useState<number>(4);
   const [draftClef, setDraftClef] = useState<string>("clef_G2");
   const [applyAttrAllParts, setApplyAttrAllParts] = useState<boolean>(true);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isLoadingMeasure, setIsLoadingMeasure] = useState(false);
+  const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
+  const [showAiPanel, setShowAiPanel] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [draggingNoteIdx, setDraggingNoteIdx] = useState<number | null>(null);
+  const [hoverAddRelStep, setHoverAddRelStep] = useState<number | null>(null);
+
   const previewTimersRef = useRef<number[]>([]);
   const requestSeqRef = useRef(0);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const dragStateRef = useRef<{
+    idx: number;
+    lastDiatonic: number;
+  } | null>(null);
 
   const clearPreviewTimers = useCallback(() => {
     for (const id of previewTimersRef.current) {
@@ -258,61 +354,72 @@ export function MeasureRepairModal({
     }
     setSelectedPartId(initialPartId);
     setMeasureNumber(Math.max(1, initialMeasureNumber));
+    setShowAiPanel(false);
     setError(null);
   }, [isOpen, initialPartId, initialMeasureNumber, clearPreviewTimers]);
 
-  const runAnalysis = useCallback(
-    async (
-      targetPartId: string,
-      targetMeasure: number,
-      targetOptions: OmrReanalyzeOptions,
-      clearPreviousResult = false,
-    ) => {
+  // Charge instantanément les notes actuelles de la mesure (+ aperçu PDF rapide si disponible),
+  // SANS lancer l'IA tant que l'utilisateur ne le demande pas explicitement.
+  const loadMeasureFast = useCallback(
+    async (targetPartId: string, targetMeasure: number) => {
       const seq = ++requestSeqRef.current;
-      if (clearPreviousResult) {
-        setResult(null);
-      }
-      setIsAnalyzing(true);
+      setIsLoadingMeasure(true);
+      setIsAnalyzingAi(false);
       setError(null);
       try {
         const res = await adapter.omrReanalyzeMeasure(
           projectPath ?? "",
           targetPartId,
           targetMeasure,
-          targetOptions,
+          { ...DEFAULT_OPTIONS, skip_ai: true },
           musicxml,
         );
         if (seq !== requestSeqRef.current) return;
         setResult(res);
         setDraftEvents(cloneEvents(res.current_events));
-        setDraftKeyFifths(
-          targetOptions.reanalyze_attributes &&
-            res.detected_key_fifths !== undefined &&
-            res.detected_key_fifths !== null
-            ? res.detected_key_fifths
-            : res.key_fifths,
-        );
-        setDraftTimeBeats(
-          targetOptions.reanalyze_attributes && res.detected_time_beats
-            ? res.detected_time_beats
-            : res.time_beats,
-        );
-        setDraftTimeBeatType(
-          targetOptions.reanalyze_attributes && res.detected_time_beat_type
-            ? res.detected_time_beat_type
-            : res.time_beat_type,
-        );
-        setDraftClef(
-          targetOptions.reanalyze_attributes && res.detected_clef
-            ? res.detected_clef
-            : res.clef,
-        );
+        setSelectedIdx(0);
+        setDraftKeyFifths(res.key_fifths);
+        setDraftTimeBeats(res.time_beats);
+        setDraftTimeBeatType(res.time_beat_type);
+        setDraftClef(res.clef);
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (seq === requestSeqRef.current) {
-          setIsAnalyzing(false);
+          setIsLoadingMeasure(false);
+        }
+      }
+    },
+    [adapter, projectPath, musicxml],
+  );
+
+  // Relecture IA approfondie à la demande uniquement.
+  const runDeepAiAnalysis = useCallback(
+    async (
+      targetPartId: string,
+      targetMeasure: number,
+      targetOptions: OmrReanalyzeOptions,
+    ) => {
+      const seq = ++requestSeqRef.current;
+      setIsAnalyzingAi(true);
+      setError(null);
+      try {
+        const res = await adapter.omrReanalyzeMeasure(
+          projectPath ?? "",
+          targetPartId,
+          targetMeasure,
+          { ...targetOptions, skip_ai: false },
+          musicxml,
+        );
+        if (seq !== requestSeqRef.current) return;
+        setResult(res);
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setIsAnalyzingAi(false);
         }
       }
     },
@@ -321,14 +428,20 @@ export function MeasureRepairModal({
 
   useEffect(() => {
     if (!isOpen || !selectedPartId) return;
-    void runAnalysis(selectedPartId, measureNumber, options, true);
-    // Déclenche automatiquement à l'ouverture ou lors d'un changement de voix/mesure.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, selectedPartId, measureNumber]);
+    void loadMeasureFast(selectedPartId, measureNumber);
+  }, [isOpen, selectedPartId, measureNumber, loadMeasureFast]);
 
   useEffect(() => {
     return () => clearPreviewTimers();
   }, [clearPreviewTimers]);
+
+  useEffect(() => {
+    if (draftEvents.length === 0) {
+      setSelectedIdx(0);
+    } else if (selectedIdx >= draftEvents.length) {
+      setSelectedIdx(draftEvents.length - 1);
+    }
+  }, [draftEvents.length, selectedIdx]);
 
   const selectedPart = useMemo(
     () => parts.find((p) => p.part_id === selectedPartId) ?? parts[0],
@@ -338,7 +451,9 @@ export function MeasureRepairModal({
   const expectedTicks = useMemo(() => {
     return Math.max(
       1,
-      Math.round((draftTimeBeats * WHOLE_NOTE_TICKS) / Math.max(1, draftTimeBeatType)),
+      Math.round(
+        (draftTimeBeats * WHOLE_NOTE_TICKS) / Math.max(1, draftTimeBeatType),
+      ),
     );
   }, [draftTimeBeats, draftTimeBeatType]);
 
@@ -355,14 +470,18 @@ export function MeasureRepairModal({
     return WHOLE_NOTE_TICKS / Math.max(1, draftTimeBeatType);
   }, [draftTimeBeatType]);
 
-  const currentBeatsDisplay = (currentTicks / beatScale).toFixed(2).replace(/\.00$/, "");
-  const expectedBeatsDisplay = (expectedTicks / beatScale).toFixed(2).replace(/\.00$/, "");
+  const currentBeatsDisplay = (currentTicks / beatScale)
+    .toFixed(2)
+    .replace(/\.00$/, "");
+  const expectedBeatsDisplay = (expectedTicks / beatScale)
+    .toFixed(2)
+    .replace(/\.00$/, "");
   const rhythmExact = currentTicks === expectedTicks;
 
   const previewSingleNote = useCallback(
     (ev: EditableMeasureEvent) => {
       if (ev.is_rest) return;
-      void adapter.playSingleNote(selectedPartId, eventToMidi(ev), 420);
+      void adapter.playSingleNote(selectedPartId, eventToMidi(ev), 380);
     },
     [adapter, selectedPartId],
   );
@@ -381,7 +500,6 @@ export function MeasureRepairModal({
       const durMs = Math.max(80, ev.duration_ticks * tickMs);
       if (!ev.is_rest && !ev.tie_stop) {
         let soundMs = durMs;
-        // Prolonge la durée si la note est liée à la suivante de même hauteur.
         let j = i;
         while (
           draftEvents[j]?.tie_start &&
@@ -414,64 +532,61 @@ export function MeasureRepairModal({
     previewTimersRef.current.push(endId);
   }, [adapter, bpm, clearPreviewTimers, draftEvents, selectedPartId]);
 
-  const updateEvent = (
-    idx: number,
-    updater: (ev: EditableMeasureEvent) => EditableMeasureEvent,
-    playAfter = false,
-  ) => {
-    setDraftEvents((prev) => {
-      const next = prev.map((ev, i) => (i === idx ? updater(ev) : ev));
-      if (playAfter && next[idx] && !next[idx].is_rest) {
-        previewSingleNote(next[idx]);
-      }
-      return next;
-    });
-  };
-
-  const stepPitch = (idx: number, delta: 1 | -1) => {
-    const keyFifths = draftKeyFifths;
-    updateEvent(
-      idx,
-      (ev) => {
-        if (ev.is_rest) return ev;
-        const curIdx = DIATONIC_STEPS.indexOf(
-          ev.step as (typeof DIATONIC_STEPS)[number],
-        );
-        const safeIdx = curIdx >= 0 ? curIdx : 0;
-        let nextIdx = safeIdx + delta;
-        let nextOct = ev.octave;
-        if (nextIdx >= DIATONIC_STEPS.length) {
-          nextIdx = 0;
-          nextOct = Math.min(7, nextOct + 1);
-        } else if (nextIdx < 0) {
-          nextIdx = DIATONIC_STEPS.length - 1;
-          nextOct = Math.max(1, nextOct - 1);
+  const updateEvent = useCallback(
+    (
+      idx: number,
+      updater: (ev: EditableMeasureEvent) => EditableMeasureEvent,
+      playAfter = false,
+    ) => {
+      setDraftEvents((prev) => {
+        const next = prev.map((ev, i) => (i === idx ? updater(ev) : ev));
+        if (playAfter && next[idx] && !next[idx].is_rest) {
+          previewSingleNote(next[idx]);
         }
-        const nextStep = DIATONIC_STEPS[nextIdx];
-        return {
-          ...ev,
-          step: nextStep,
-          octave: nextOct,
-          alter: defaultAlterForKey(nextStep, keyFifths),
-        };
-      },
-      true,
-    );
-  };
+        return next;
+      });
+    },
+    [previewSingleNote],
+  );
 
-  const cycleAccidental = (idx: number) => {
-    updateEvent(
-      idx,
-      (ev) => {
-        if (ev.is_rest) return ev;
-        const nextAlter = ev.alter === 0 ? 1 : ev.alter === 1 ? -1 : 0;
-        return { ...ev, alter: nextAlter };
-      },
-      true,
-    );
-  };
+  const stepPitch = useCallback(
+    (idx: number, delta: 1 | -1) => {
+      const keyFifths = draftKeyFifths;
+      updateEvent(
+        idx,
+        (ev) => {
+          if (ev.is_rest) return ev;
+          const nextDiat = pitchToDiatonic(ev.step, ev.octave) + delta;
+          const { step, octave } = diatonicToPitch(nextDiat);
+          return {
+            ...ev,
+            step,
+            octave,
+            alter: defaultAlterForKey(step, keyFifths),
+          };
+        },
+        true,
+      );
+    },
+    [draftKeyFifths, updateEvent],
+  );
 
-  const toggleTieStart = (idx: number) => {
+  const cycleAccidental = useCallback(
+    (idx: number) => {
+      updateEvent(
+        idx,
+        (ev) => {
+          if (ev.is_rest) return ev;
+          const nextAlter = ev.alter === 0 ? 1 : ev.alter === 1 ? -1 : 0;
+          return { ...ev, alter: nextAlter };
+        },
+        true,
+      );
+    },
+    [updateEvent],
+  );
+
+  const toggleTieStart = useCallback((idx: number) => {
     setDraftEvents((prev) => {
       const next = cloneEvents(prev);
       const cur = next[idx];
@@ -489,9 +604,9 @@ export function MeasureRepairModal({
       }
       return next;
     });
-  };
+  }, []);
 
-  const toggleTieStop = (idx: number) => {
+  const toggleTieStop = useCallback((idx: number) => {
     setDraftEvents((prev) => {
       const next = cloneEvents(prev);
       const cur = next[idx];
@@ -499,60 +614,87 @@ export function MeasureRepairModal({
       cur.tie_stop = !cur.tie_stop;
       return next;
     });
-  };
+  }, []);
 
-  const addEvent = (isRest: boolean, afterIdx?: number) => {
-    const keyFifths = draftKeyFifths;
-    const clef = draftClef;
-    const basePitch =
-      draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
-    const remaining = Math.max(0, expectedTicks - currentTicks);
-    const defaultType =
-      remaining === 96
-        ? "half"
-        : remaining === 24
-          ? "eighth"
-          : remaining === 12
-            ? "16th"
-            : "quarter";
-    const newEv: EditableMeasureEvent = {
-      is_rest: isRest,
-      is_chord: false,
-      step: basePitch.step,
-      alter: basePitch.alter,
-      octave: basePitch.octave,
-      duration_ticks: computeDurationTicks(defaultType, 0, null, null),
-      note_type: defaultType,
-      dots: 0,
-      tie_start: false,
-      tie_stop: false,
-      tuplet_actual: null,
-      tuplet_normal: null,
-    };
-    setDraftEvents((prev) => {
-      const next = cloneEvents(prev);
-      if (afterIdx === undefined || afterIdx >= next.length) {
-        next.push(newEv);
-      } else {
-        next.splice(afterIdx + 1, 0, newEv);
-      }
-      return next;
-    });
-    if (!isRest) previewSingleNote(newEv);
-  };
+  const addEvent = useCallback(
+    (
+      isRest: boolean,
+      afterIdx?: number,
+      explicitPitch?: { step: string; octave: number },
+    ) => {
+      const keyFifths = draftKeyFifths;
+      const clef = draftClef;
+      const basePitch = explicitPitch
+        ? {
+            step: explicitPitch.step,
+            octave: explicitPitch.octave,
+            alter: defaultAlterForKey(explicitPitch.step, keyFifths),
+          }
+        : draftEvents.find((e) => !e.is_rest) ??
+          defaultPitchForClef(clef, keyFifths);
+      const remaining = Math.max(0, expectedTicks - currentTicks);
+      const defaultType =
+        remaining === 192
+          ? "whole"
+          : remaining === 96
+            ? "half"
+            : remaining === 24
+              ? "eighth"
+              : remaining === 12
+                ? "16th"
+                : "quarter";
+      const newEv: EditableMeasureEvent = {
+        is_rest: isRest,
+        is_chord: false,
+        step: basePitch.step,
+        alter: basePitch.alter,
+        octave: basePitch.octave,
+        duration_ticks: computeDurationTicks(defaultType, 0, null, null),
+        note_type: defaultType,
+        dots: 0,
+        tie_start: false,
+        tie_stop: false,
+        tuplet_actual: null,
+        tuplet_normal: null,
+      };
+      let insertedAt = draftEvents.length;
+      setDraftEvents((prev) => {
+        const next = cloneEvents(prev);
+        if (afterIdx === undefined || afterIdx >= next.length) {
+          insertedAt = next.length;
+          next.push(newEv);
+        } else {
+          insertedAt = afterIdx + 1;
+          next.splice(afterIdx + 1, 0, newEv);
+        }
+        return next;
+      });
+      setSelectedIdx(insertedAt);
+      if (!isRest) previewSingleNote(newEv);
+    },
+    [
+      currentTicks,
+      draftClef,
+      draftEvents,
+      draftKeyFifths,
+      expectedTicks,
+      previewSingleNote,
+    ],
+  );
 
   const addTripletGroup = () => {
     const keyFifths = draftKeyFifths;
     const clef = draftClef;
     const basePitch =
-      draftEvents.find((e) => !e.is_rest) ?? defaultPitchForClef(clef, keyFifths);
+      draftEvents.find((e) => !e.is_rest) ??
+      defaultPitchForClef(clef, keyFifths);
     const group: EditableMeasureEvent[] = [0, 1, 2].map(() => ({
       is_rest: false,
       is_chord: false,
       step: basePitch.step,
       alter: basePitch.alter,
       octave: basePitch.octave,
-      duration_ticks: 16, // croche de triolet (3 × 16 = 48 = 1 noire)
+      duration_ticks: 16,
       note_type: "eighth",
       dots: 0,
       tie_start: false,
@@ -560,7 +702,10 @@ export function MeasureRepairModal({
       tuplet_actual: 3,
       tuplet_normal: 2,
     }));
-    setDraftEvents((prev) => [...prev, ...group]);
+    setDraftEvents((prev) => {
+      setSelectedIdx(prev.length);
+      return [...prev, ...group];
+    });
     previewSingleNote(group[0]);
   };
 
@@ -605,6 +750,101 @@ export function MeasureRepairModal({
     if (additions.length > 0) {
       setDraftEvents((prev) => [...prev, ...additions]);
     }
+  };
+
+  // Raccourcis clavier sur la note sélectionnée (↑/↓ hauteur, ←/→ navigation, Suppr supprimer)
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "SELECT" ||
+          target.tagName === "TEXTAREA")
+      ) {
+        return;
+      }
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (draftEvents.length === 0) return;
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        stepPitch(selectedIdx, 1);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        stepPitch(selectedIdx, -1);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setSelectedIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setSelectedIdx((i) => Math.min(draftEvents.length - 1, i + 1));
+      } else if (e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        setDraftEvents((prev) => prev.filter((_, i) => i !== selectedIdx));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [draftEvents.length, isOpen, onClose, selectedIdx, stepPitch]);
+
+  // Conversion coordonnée écran -> coordonnée Y dans le repère viewBox du SVG
+  const clientYToRelStep = (clientY: number): number => {
+    const svg = svgRef.current;
+    if (!svg) return 4;
+    const rect = svg.getBoundingClientRect();
+    const scaleY = STAFF_HEIGHT / Math.max(1, rect.height);
+    const svgY = (clientY - rect.top) * scaleY;
+    const rawStep = Math.round((STAFF_Y_BOTTOM - svgY) / STAFF_HALF_STEP);
+    return Math.max(-7, Math.min(15, rawStep));
+  };
+
+  const handleNotePointerDown = (
+    event: React.PointerEvent<SVGGElement>,
+    idx: number,
+  ) => {
+    event.stopPropagation();
+    setSelectedIdx(idx);
+    const ev = draftEvents[idx];
+    if (!ev) return;
+    if (ev.is_rest) return;
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const startDiat = pitchToDiatonic(ev.step, ev.octave);
+    dragStateRef.current = { idx, lastDiatonic: startDiat };
+    setDraggingNoteIdx(idx);
+    previewSingleNote(ev);
+  };
+
+  const handleNotePointerMove = (event: React.PointerEvent<SVGGElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag) return;
+    event.stopPropagation();
+    const relStep = clientYToRelStep(event.clientY);
+    const nextDiat = clefBottomDiatonic(draftClef) + relStep;
+    if (nextDiat === drag.lastDiatonic) return;
+
+    drag.lastDiatonic = nextDiat;
+    const { step, octave } = diatonicToPitch(nextDiat);
+    const alter = defaultAlterForKey(step, draftKeyFifths);
+    updateEvent(
+      drag.idx,
+      (ev) => (ev.is_rest ? ev : { ...ev, step, octave, alter }),
+      true,
+    );
+  };
+
+  const handleNotePointerUp = (event: React.PointerEvent<SVGGElement>) => {
+    if (!dragStateRef.current) return;
+    event.stopPropagation();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    dragStateRef.current = null;
+    setDraggingNoteIdx(null);
   };
 
   const buildDraftAttributeOverride = (): MeasureAttributeOverride | null => {
@@ -662,7 +902,11 @@ export function MeasureRepairModal({
 
   const handleLoadCandidateIntoEditor = (cand: OmrReanalyzeCandidate) => {
     setDraftEvents(cloneEvents(cand.events));
-    if (cand.detected_key_fifths !== undefined && cand.detected_key_fifths !== null) {
+    setSelectedIdx(0);
+    if (
+      cand.detected_key_fifths !== undefined &&
+      cand.detected_key_fifths !== null
+    ) {
       setDraftKeyFifths(cand.detected_key_fifths);
     }
     if (cand.detected_time_beats && cand.detected_time_beat_type) {
@@ -685,7 +929,9 @@ export function MeasureRepairModal({
         Boolean(cand.detected_time_beats && cand.detected_time_beat_type) &&
         (cand.detected_time_beats !== result.time_beats ||
           cand.detected_time_beat_type !== result.time_beat_type);
-      const clefDiff = Boolean(cand.detected_clef && cand.detected_clef !== result.clef);
+      const clefDiff = Boolean(
+        cand.detected_clef && cand.detected_clef !== result.clef,
+      );
       if (keyDiff || timeDiff || clefDiff) {
         candAttr = {
           key_fifths: keyDiff ? cand.detected_key_fifths : null,
@@ -710,19 +956,39 @@ export function MeasureRepairModal({
 
   if (!isOpen) return null;
 
+  const selectedEvent = draftEvents[selectedIdx] ?? null;
+  const baseDiatonic = clefBottomDiatonic(draftClef);
+  const keyRelSteps = keySignatureRelSteps(draftClef, draftKeyFifths);
+  const keyStartX = 56;
+  const timeSigX = keyStartX + keyRelSteps.length * 11 + 14;
+  const notesStartX = timeSigX + 34;
+  const slotSpacing = Math.max(
+    48,
+    Math.min(72, 430 / Math.max(1, draftEvents.length + 1)),
+  );
+  const addZoneX = notesStartX + draftEvents.length * slotSpacing + 10;
+  const svgWidth = Math.max(580, addZoneX + 68);
+
+  const hoverAddPitch =
+    hoverAddRelStep !== null
+      ? diatonicToPitch(baseDiatonic + hoverAddRelStep)
+      : null;
+
   return (
     <div
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Réanalyse localisée et éditeur de mesure"
+      aria-label="Éditeur de mesure"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="modal-card repair-modal-card">
         <div className="modal-header repair-modal-header">
           <div className="repair-header-title">
-            <Sparkles size={18} />
-            <strong>Corriger une mesure</strong>
-            <span className="meta-pill accent">500 DPI · Multi-passes</span>
+            <Music size={17} />
+            <strong>Modifier la mesure</strong>
           </div>
 
           <div className="repair-target-controls">
@@ -743,7 +1009,7 @@ export function MeasureRepairModal({
               <button
                 type="button"
                 className="icon-btn"
-                disabled={measureNumber <= 1 || isAnalyzing}
+                disabled={measureNumber <= 1 || isLoadingMeasure}
                 onClick={() => setMeasureNumber((m) => Math.max(1, m - 1))}
                 title="Mesure précédente"
               >
@@ -758,7 +1024,7 @@ export function MeasureRepairModal({
                 className="icon-btn"
                 disabled={
                   (totalMeasures > 0 && measureNumber >= totalMeasures) ||
-                  isAnalyzing
+                  isLoadingMeasure
                 }
                 onClick={() =>
                   setMeasureNumber((m) =>
@@ -783,22 +1049,6 @@ export function MeasureRepairModal({
         </div>
 
         <div className="modal-body repair-modal-body">
-          {isAnalyzing && (
-            <div className="repair-busy-banner" role="status" aria-live="polite">
-              <div className="repair-busy-head">
-                <Loader2 size={16} className="spin" />
-                <span>
-                  Rastérisation 500 DPI et analyse IA en cours (4 passes
-                  parallèles) — {selectedPart?.label ?? selectedPartId}, mesure{" "}
-                  {measureNumber}…
-                </span>
-              </div>
-              <div className="repair-progress-track">
-                <div className="repair-progress-bar" />
-              </div>
-            </div>
-          )}
-
           {error && (
             <div className="omr-warning-box error">
               <AlertTriangle size={15} />
@@ -806,198 +1056,43 @@ export function MeasureRepairModal({
             </div>
           )}
 
-          {/* 1. Extrait zoomé du PDF original à 500 DPI */}
-          <section className="repair-section">
-            <div className="repair-section-head">
-              <strong>Original PDF (zoom haute définition)</strong>
-              {result && (
+          {/* Aperçu compact de la mesure PDF originale (si disponible) */}
+          {result?.crop_image_data_url && (
+            <section className="repair-section repair-pdf-preview-compact">
+              <div className="repair-section-head">
+                <strong>Partition originale</strong>
                 <div className="repair-meta-pills">
                   {result.page_number && (
                     <span className="meta-pill">Page {result.page_number}</span>
                   )}
-                  <span className="meta-pill">{formatClefLabel(result.clef)}</span>
-                  <span className="meta-pill">{formatKeyLabel(result.key_fifths)}</span>
+                  <span className="meta-pill">
+                    {formatClefLabel(result.clef)}
+                  </span>
+                  <span className="meta-pill">
+                    {formatKeyLabel(result.key_fifths)}
+                  </span>
                   <span className="meta-pill">
                     {result.time_beats}/{result.time_beat_type}
                   </span>
                 </div>
-              )}
-            </div>
-
-            {isAnalyzing && !result?.crop_image_data_url ? (
-              <div className="repair-crop-placeholder">
-                <Loader2 size={18} className="spin" />
-                <span>
-                  Rastérisation 500 DPI et analyse multi-passes en cours…
-                </span>
               </div>
-            ) : result?.crop_image_data_url ? (
-              <div className={`repair-crop-frame ${isAnalyzing ? "is-loading" : ""}`}>
+              <div className="repair-crop-frame compact">
                 <img
                   src={result.crop_image_data_url}
                   alt={`Extrait PDF original mesure ${measureNumber}`}
                 />
-                {isAnalyzing && (
-                  <div className="repair-loading-overlay">
-                    <Loader2 size={20} className="spin" />
-                    <span>Réanalyse 500 DPI…</span>
-                  </div>
-                )}
               </div>
-            ) : (
-              <div className="repair-crop-empty">
-                Aucun extrait PDF disponible pour cette partition — vous pouvez
-                éditer les notes manuellement ci-dessous.
-              </div>
-            )}
-          </section>
-
-          {/* 2. Paramètres ciblés + Relance IA + Propositions */}
-          {adapter.capabilities.supportsLocalOmr && projectPath && (
-            <section className="repair-section">
-              <div className="repair-section-head">
-                <strong>Réanalyse IA renforcée (4 passes parallèles)</strong>
-                {result && result.elapsed_ms > 0 && !isAnalyzing && (
-                  <span className="muted-hint">
-                    Calculé en {(result.elapsed_ms / 1000).toFixed(2)} s
-                  </span>
-                )}
-              </div>
-
-              <div className="repair-options-row">
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.mask_lyrics ? "active" : ""}`}
-                  onClick={() => toggleOption("mask_lyrics")}
-                  title="Resserre le cadrage vertical pour masquer les paroles collées à la portée"
-                >
-                  Masquer paroles
-                </button>
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.faint_scan ? "active" : ""}`}
-                  onClick={() => toggleOption("faint_scan")}
-                  title="Renforce le contraste pour un scan pâle ou des traits fins"
-                >
-                  Scan pâle
-                </button>
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.heavy_ink ? "active" : ""}`}
-                  onClick={() => toggleOption("heavy_ink")}
-                  title="Affine les traits pour une impression sombre ou baveuse"
-                >
-                  Encre épaisse
-                </button>
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.force_monophonic ? "active" : ""}`}
-                  onClick={() => toggleOption("force_monophonic")}
-                  title="Supprime les accords parasites sur une ligne chorale à 1 voix"
-                >
-                  Monophonique
-                </button>
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.include_staff_context ? "active" : ""}`}
-                  onClick={() => toggleOption("include_staff_context")}
-                  title="Privilégie la lecture sur la portée complète à 500 DPI"
-                >
-                  Contexte portée
-                </button>
-                <button
-                  type="button"
-                  className={`chip-toggle ${options.reanalyze_attributes ? "active" : ""}`}
-                  onClick={() => toggleOption("reanalyze_attributes")}
-                  title="Réanalyse aussi l'armure (dièses/bémols), le chiffrage et la clef sur cette mesure au lieu de garder ceux déjà enregistrés"
-                >
-                  Armure & signature
-                </button>
-
-                <button
-                  type="button"
-                  className="primary-btn repair-rerun-btn"
-                  disabled={isAnalyzing}
-                  onClick={() =>
-                    void runAnalysis(selectedPartId, measureNumber, options)
-                  }
-                >
-                  {isAnalyzing ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <RefreshCw size={14} />
-                  )}
-                  <span>
-                    {isAnalyzing ? "Analyse 500 DPI…" : "Relancer l'IA"}
-                  </span>
-                </button>
-              </div>
-
-              {result && result.warnings.length > 0 && (
-                <div className="omr-warning-box">
-                  <AlertTriangle size={14} />
-                  <span>{result.warnings.join(" · ")}</span>
-                </div>
-              )}
-
-              {result && result.candidates.length > 0 && (
-                <div className={`repair-candidates-list ${isAnalyzing ? "is-loading" : ""}`}>
-                  {result.candidates.map((cand) => (
-                    <div key={cand.id} className="repair-candidate-card">
-                      <div className="repair-candidate-info">
-                        <div className="repair-candidate-head">
-                          <strong>{cand.label}</strong>
-                          <span
-                            className={`confidence-pill ${
-                              cand.confidence_pct >= 75
-                                ? "high"
-                                : cand.confidence_pct >= 55
-                                  ? "mid"
-                                  : "low"
-                            }`}
-                          >
-                            {cand.confidence_pct}%
-                          </span>
-                        </div>
-                        <div className="repair-candidate-summary">
-                          {cand.summary}
-                        </div>
-                      </div>
-                      <div className="repair-candidate-actions">
-                        <button
-                          type="button"
-                          className="secondary-btn"
-                          onClick={() => handleLoadCandidateIntoEditor(cand)}
-                          title="Charger cette proposition dans l'éditeur manuel pour l'ajuster"
-                        >
-                          Éditer
-                        </button>
-                        <button
-                          type="button"
-                          className="primary-btn"
-                          disabled={isApplying}
-                          onClick={() => handleApplyCandidate(cand)}
-                        >
-                          <Check size={14} />
-                          <span>Appliquer</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </section>
           )}
 
-          {/* 3. Éditeur manuel rapide (filet de sécurité 100 % fiable) */}
+          {/* 1. Éditeur visuel sur portée interactive (prioritaire et instantané) */}
           <section className="repair-section">
             <div className="repair-section-head">
               <div className="repair-editor-title">
-                <Music size={15} />
-                <strong>Éditeur rapide de la mesure</strong>
+                <strong>Portée interactive</strong>
                 <span
                   className={`rhythm-badge ${rhythmExact ? "ok" : "warn"}`}
-                  title="Somme des durées par rapport à la signature rythmique"
+                  title="Durée totale des notes par rapport au chiffrage de la mesure"
                 >
                   {currentBeatsDisplay} / {expectedBeatsDisplay} temps
                   {rhythmExact ? " ✓" : ""}
@@ -1010,7 +1105,7 @@ export function MeasureRepairModal({
                   className="secondary-btn"
                   onClick={handlePlayMeasurePreview}
                   disabled={draftEvents.length === 0}
-                  title="Écouter la mesure éditée au tempo actuel"
+                  title="Écouter la mesure au tempo actuel"
                 >
                   <Volume2 size={14} />
                   <span>{isPlayingPreview ? "Lecture…" : "Écouter"}</span>
@@ -1018,7 +1113,8 @@ export function MeasureRepairModal({
                 <button
                   type="button"
                   className="secondary-btn"
-                  onClick={() => addEvent(false)}
+                  onClick={() => addEvent(false, selectedIdx)}
+                  title="Ajouter une note après la sélection"
                 >
                   <Plus size={14} />
                   <span>Note</span>
@@ -1026,28 +1122,29 @@ export function MeasureRepairModal({
                 <button
                   type="button"
                   className="secondary-btn"
-                  onClick={addTripletGroup}
-                  title="Insère un triolet de 3 croches (1 temps)"
+                  onClick={() => addEvent(true, selectedIdx)}
+                  title="Ajouter un silence"
                 >
                   <Plus size={14} />
-                  <span>Triolet</span>
+                  <span>Silence</span>
                 </button>
                 <button
                   type="button"
                   className="secondary-btn"
-                  onClick={() => addEvent(true)}
+                  onClick={addTripletGroup}
+                  title="Insérer un triolet de 3 croches (1 temps)"
                 >
                   <Plus size={14} />
-                  <span>Silence</span>
+                  <span>Triolet</span>
                 </button>
                 {currentTicks < expectedTicks && (
                   <button
                     type="button"
                     className="secondary-btn"
                     onClick={fillRemainingWithRest}
-                    title="Complète le temps restant avec un ou plusieurs silences"
+                    title="Compléter la fin de la mesure avec des silences"
                   >
-                    Compléter silence
+                    Compléter
                   </button>
                 )}
                 {result && (
@@ -1061,7 +1158,7 @@ export function MeasureRepairModal({
                       setDraftTimeBeatType(result.time_beat_type);
                       setDraftClef(result.clef);
                     }}
-                    title="Rétablir la mesure actuelle"
+                    title="Rétablir la mesure d'origine"
                   >
                     <RotateCcw size={14} />
                   </button>
@@ -1069,6 +1166,558 @@ export function MeasureRepairModal({
               </div>
             </div>
 
+            {/* Portée SVG manipulable au glisser-déposer */}
+            <div className="interactive-staff-wrap">
+              <div className="interactive-staff-hint">
+                Glissez une note vers le haut ou le bas pour changer sa hauteur ·
+                Cliquez dans la zone <strong>+</strong> à droite pour ajouter une
+                note à la hauteur souhaitée
+              </div>
+              <svg
+                ref={svgRef}
+                className={`interactive-staff-svg ${draggingNoteIdx !== null ? "is-dragging" : ""}`}
+                viewBox={`0 0 ${svgWidth} ${STAFF_HEIGHT}`}
+                role="application"
+                aria-label="Portée musicale interactive"
+              >
+                {/* 5 lignes de la portée */}
+                {[0, 1, 2, 3, 4].map((lineIdx) => {
+                  const y = STAFF_Y_TOP + lineIdx * STAFF_LINE_GAP;
+                  return (
+                    <line
+                      key={lineIdx}
+                      x1={14}
+                      y1={y}
+                      x2={svgWidth - 14}
+                      y2={y}
+                      className="staff-grid-line"
+                    />
+                  );
+                })}
+                {/* Barres de début et fin de mesure */}
+                <line
+                  x1={14}
+                  y1={STAFF_Y_TOP}
+                  x2={14}
+                  y2={STAFF_Y_BOTTOM}
+                  className="staff-barline"
+                />
+                <line
+                  x1={svgWidth - 14}
+                  y1={STAFF_Y_TOP}
+                  x2={svgWidth - 14}
+                  y2={STAFF_Y_BOTTOM}
+                  className="staff-barline"
+                />
+
+                {/* Clef */}
+                <text
+                  x={22}
+                  y={draftClef.includes("F4") ? STAFF_Y_TOP + 34 : STAFF_Y_TOP + 45}
+                  className="staff-clef-glyph"
+                >
+                  {draftClef.includes("F4")
+                    ? "𝄢"
+                    : draftClef.includes("C")
+                      ? "𝄡"
+                      : "𝄞"}
+                </text>
+                {draftClef.includes("8vb") && (
+                  <text
+                    x={31}
+                    y={STAFF_Y_BOTTOM + 14}
+                    className="staff-clef-8"
+                  >
+                    8
+                  </text>
+                )}
+
+                {/* Armure */}
+                {keyRelSteps.map((rs, i) => (
+                  <text
+                    key={i}
+                    x={keyStartX + i * 11}
+                    y={STAFF_Y_BOTTOM - rs * STAFF_HALF_STEP + 5}
+                    className="staff-key-glyph"
+                  >
+                    {draftKeyFifths > 0 ? "♯" : "♭"}
+                  </text>
+                ))}
+
+                {/* Chiffrage de mesure */}
+                <text
+                  x={timeSigX}
+                  y={STAFF_Y_TOP + 24}
+                  className="staff-time-glyph"
+                >
+                  {draftTimeBeats}
+                </text>
+                <text
+                  x={timeSigX}
+                  y={STAFF_Y_TOP + 51}
+                  className="staff-time-glyph"
+                >
+                  {draftTimeBeatType}
+                </text>
+
+                {/* Notes et silences de la mesure */}
+                {draftEvents.map((ev, idx) => {
+                  const x = notesStartX + idx * slotSpacing;
+                  const isSelected = idx === selectedIdx;
+                  const isDragging = idx === draggingNoteIdx;
+
+                  if (ev.is_rest) {
+                    const restInfo =
+                      DURATION_CHOICES.find(
+                        (d) => d.noteType === ev.note_type,
+                      ) ?? DURATION_CHOICES[2];
+                    return (
+                      <g
+                        key={idx}
+                        className={`staff-event-group is-rest ${isSelected ? "selected" : ""}`}
+                        onClick={() => setSelectedIdx(idx)}
+                      >
+                        <rect
+                          x={x - 18}
+                          y={STAFF_Y_TOP - 10}
+                          width={36}
+                          height={STAFF_Y_BOTTOM - STAFF_Y_TOP + 20}
+                          rx={6}
+                          className="staff-selection-halo"
+                        />
+                        <text
+                          x={x}
+                          y={STAFF_Y_TOP + 36}
+                          textAnchor="middle"
+                          className="staff-rest-glyph"
+                        >
+                          {restInfo.restSymbol}
+                        </text>
+                        {ev.dots > 0 && (
+                          <circle
+                            cx={x + 12}
+                            cy={STAFF_Y_TOP + 24}
+                            r={2.4}
+                            className="staff-note-fill"
+                          />
+                        )}
+                      </g>
+                    );
+                  }
+
+                  const diat = pitchToDiatonic(ev.step, ev.octave);
+                  const relStep = diat - baseDiatonic;
+                  const cy = STAFF_Y_BOTTOM - relStep * STAFF_HALF_STEP;
+                  const isHollow =
+                    ev.note_type === "whole" || ev.note_type === "half";
+                  const hasStem = ev.note_type !== "whole";
+                  const stemUp = relStep < 4;
+                  const stemX = stemUp ? x + 7.2 : x - 7.2;
+                  const stemY2 = stemUp ? cy - 36 : cy + 36;
+                  const flagCount =
+                    ev.note_type === "eighth"
+                      ? 1
+                      : ev.note_type === "16th"
+                        ? 2
+                        : ev.note_type === "32nd"
+                          ? 3
+                          : 0;
+
+                  // Lignes supplémentaires si hors portée
+                  const ledgerYs: number[] = [];
+                  if (relStep <= -2) {
+                    for (let s = -2; s >= relStep; s -= 2) {
+                      ledgerYs.push(STAFF_Y_BOTTOM - s * STAFF_HALF_STEP);
+                    }
+                  } else if (relStep >= 10) {
+                    for (let s = 10; s <= relStep; s += 2) {
+                      ledgerYs.push(STAFF_Y_BOTTOM - s * STAFF_HALF_STEP);
+                    }
+                  }
+
+                  const keyAlter = defaultAlterForKey(ev.step, draftKeyFifths);
+                  const showAccidental = ev.alter !== keyAlter;
+                  const accGlyph =
+                    ev.alter > 0 ? "♯" : ev.alter < 0 ? "♭" : "♮";
+
+                  return (
+                    <g
+                      key={idx}
+                      className={`staff-event-group ${isSelected ? "selected" : ""} ${isDragging ? "dragging" : ""}`}
+                      onPointerDown={(e) => handleNotePointerDown(e, idx)}
+                      onPointerMove={handleNotePointerMove}
+                      onPointerUp={handleNotePointerUp}
+                      onPointerCancel={handleNotePointerUp}
+                    >
+                      {/* Zone de saisie généreuse */}
+                      <rect
+                        x={x - 18}
+                        y={Math.min(cy - 22, STAFF_Y_TOP - 8)}
+                        width={36}
+                        height={Math.max(
+                          44,
+                          STAFF_Y_BOTTOM - STAFF_Y_TOP + 16,
+                        )}
+                        rx={6}
+                        className="staff-selection-halo"
+                      />
+
+                      {/* Lignes supplémentaires */}
+                      {ledgerYs.map((ly) => (
+                        <line
+                          key={ly}
+                          x1={x - 13}
+                          y1={ly}
+                          x2={x + 13}
+                          y2={ly}
+                          className="staff-ledger-line"
+                        />
+                      ))}
+
+                      {/* Altération accidentelle */}
+                      {showAccidental && (
+                        <text
+                          x={x - 16}
+                          y={cy + 5}
+                          textAnchor="middle"
+                          className="staff-accidental-glyph"
+                        >
+                          {accGlyph}
+                        </text>
+                      )}
+
+                      {/* Hampe + crochets */}
+                      {hasStem && (
+                        <>
+                          <line
+                            x1={stemX}
+                            y1={cy}
+                            x2={stemX}
+                            y2={stemY2}
+                            className="staff-stem-line"
+                          />
+                          {Array.from({ length: flagCount }).map((_, fi) => {
+                            const fy = stemUp
+                              ? stemY2 + fi * 6
+                              : stemY2 - fi * 6;
+                            const d = stemUp
+                              ? `M ${stemX} ${fy} C ${stemX + 10} ${fy + 4}, ${stemX + 11} ${fy + 13}, ${stemX + 6} ${fy + 18}`
+                              : `M ${stemX} ${fy} C ${stemX + 10} ${fy - 4}, ${stemX + 11} ${fy - 13}, ${stemX + 6} ${fy - 18}`;
+                            return (
+                              <path
+                                key={fi}
+                                d={d}
+                                className="staff-flag-path"
+                              />
+                            );
+                          })}
+                        </>
+                      )}
+
+                      {/* Tête de note */}
+                      <ellipse
+                        cx={x}
+                        cy={cy}
+                        rx={7.6}
+                        ry={5.4}
+                        transform={`rotate(-18 ${x} ${cy})`}
+                        className={
+                          isHollow ? "staff-note-hollow" : "staff-note-fill"
+                        }
+                      />
+
+                      {/* Point de prolongation */}
+                      {ev.dots > 0 && (
+                        <circle
+                          cx={x + 13}
+                          cy={relStep % 2 === 0 ? cy - 3.5 : cy}
+                          r={2.3}
+                          className="staff-note-fill"
+                        />
+                      )}
+
+                      {/* Marqueur triolet */}
+                      {isTripletEvent(ev) && (
+                        <text
+                          x={x}
+                          y={STAFF_Y_TOP - 14}
+                          textAnchor="middle"
+                          className="staff-triplet-label"
+                        >
+                          3
+                        </text>
+                      )}
+
+                      {/* Liaison sortante */}
+                      {ev.tie_start && (
+                        <path
+                          d={`M ${x + 6} ${cy + 9} Q ${x + slotSpacing * 0.5} ${cy + 20}, ${x + slotSpacing - 6} ${cy + 9}`}
+                          className="staff-tie-arc"
+                        />
+                      )}
+
+                      {/* Liaison entrante depuis la mesure précédente */}
+                      {idx === 0 && ev.tie_stop && (
+                        <path
+                          d={`M ${x - 24} ${cy + 9} Q ${x - 14} ${cy + 18}, ${x - 6} ${cy + 9}`}
+                          className="staff-tie-arc"
+                        />
+                      )}
+
+                      {/* Nom de la note en dessous */}
+                      <text
+                        x={x}
+                        y={STAFF_HEIGHT - 8}
+                        textAnchor="middle"
+                        className="staff-pitch-caption"
+                      >
+                        {formatPitchLabel(ev)}
+                      </text>
+                    </g>
+                  );
+                })}
+
+                {/* Zone interactive `+` à droite pour ajouter une note directement à la hauteur cliquée */}
+                <g
+                  className="staff-add-zone"
+                  onPointerMove={(e) =>
+                    setHoverAddRelStep(clientYToRelStep(e.clientY))
+                  }
+                  onPointerLeave={() => setHoverAddRelStep(null)}
+                  onClick={(e) => {
+                    const rs = clientYToRelStep(e.clientY);
+                    const p = diatonicToPitch(baseDiatonic + rs);
+                    addEvent(false, draftEvents.length - 1, p);
+                  }}
+                >
+                  <rect
+                    x={addZoneX - 20}
+                    y={12}
+                    width={52}
+                    height={STAFF_HEIGHT - 24}
+                    rx={8}
+                    className="staff-add-hit"
+                  />
+                  {hoverAddRelStep !== null && hoverAddPitch ? (
+                    <>
+                      <ellipse
+                        cx={addZoneX + 6}
+                        cy={STAFF_Y_BOTTOM - hoverAddRelStep * STAFF_HALF_STEP}
+                        rx={7.4}
+                        ry={5.2}
+                        transform={`rotate(-18 ${addZoneX + 6} ${STAFF_Y_BOTTOM - hoverAddRelStep * STAFF_HALF_STEP})`}
+                        className="staff-ghost-note"
+                      />
+                      <text
+                        x={addZoneX + 6}
+                        y={STAFF_HEIGHT - 8}
+                        textAnchor="middle"
+                        className="staff-ghost-caption"
+                      >
+                        + {STEP_FRENCH[hoverAddPitch.step]}
+                        {hoverAddPitch.octave}
+                      </text>
+                    </>
+                  ) : (
+                    <text
+                      x={addZoneX + 6}
+                      y={STAFF_Y_TOP + 34}
+                      textAnchor="middle"
+                      className="staff-add-plus"
+                    >
+                      +
+                    </text>
+                  )}
+                </g>
+              </svg>
+            </div>
+
+            {/* Barre de réglage instantané de la note sélectionnée */}
+            {selectedEvent ? (
+              <div className="selected-note-inspector">
+                <div className="inspector-group">
+                  <span className="inspector-badge">
+                    #{selectedIdx + 1} ·{" "}
+                    {selectedEvent.is_rest
+                      ? "Silence"
+                      : formatPitchLabel(selectedEvent)}
+                  </span>
+
+                  <button
+                    type="button"
+                    className="repair-mode-pill"
+                    onClick={() =>
+                      updateEvent(selectedIdx, (cur) => ({
+                        ...cur,
+                        is_rest: !cur.is_rest,
+                        tie_start: false,
+                        tie_stop: false,
+                      }))
+                    }
+                    title="Transformer cette note en silence (ou inversement)"
+                  >
+                    {selectedEvent.is_rest ? "→ Note" : "→ Silence"}
+                  </button>
+                </div>
+
+                {!selectedEvent.is_rest && (
+                  <div className="inspector-group">
+                    <button
+                      type="button"
+                      className="repair-mini-btn"
+                      onClick={() => stepPitch(selectedIdx, -1)}
+                      title="Descendre d'une note (flèche bas)"
+                    >
+                      <ChevronDown size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="repair-mini-btn"
+                      onClick={() => stepPitch(selectedIdx, 1)}
+                      title="Monter d'une note (flèche haut)"
+                    >
+                      <ChevronUp size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`repair-mini-btn acc ${selectedEvent.alter !== 0 ? "active" : ""}`}
+                      onClick={() => cycleAccidental(selectedIdx)}
+                      title="Changer l'altération (bécarre / dièse / bémol)"
+                    >
+                      {selectedEvent.alter > 0
+                        ? "♯"
+                        : selectedEvent.alter < 0
+                          ? "♭"
+                          : "♮"}
+                    </button>
+                  </div>
+                )}
+
+                <div className="inspector-group">
+                  {DURATION_CHOICES.slice(0, 5).map((d) => (
+                    <button
+                      key={d.noteType}
+                      type="button"
+                      className={`repair-mini-btn dur-pill ${selectedEvent.note_type === d.noteType ? "active" : ""}`}
+                      onClick={() =>
+                        updateEvent(selectedIdx, (cur) => ({
+                          ...cur,
+                          note_type: d.noteType,
+                          duration_ticks: computeDurationTicks(
+                            d.noteType,
+                            cur.dots,
+                            cur.tuplet_actual,
+                            cur.tuplet_normal,
+                          ),
+                        }))
+                      }
+                      title={d.label}
+                    >
+                      {d.symbol}
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    className={`repair-mini-btn ${selectedEvent.dots > 0 ? "active" : ""}`}
+                    onClick={() =>
+                      updateEvent(selectedIdx, (cur) => {
+                        const nextDots = cur.dots > 0 ? 0 : 1;
+                        return {
+                          ...cur,
+                          dots: nextDots,
+                          duration_ticks: computeDurationTicks(
+                            cur.note_type,
+                            nextDots,
+                            cur.tuplet_actual,
+                            cur.tuplet_normal,
+                          ),
+                        };
+                      })
+                    }
+                    title="Note pointée (×1,5)"
+                  >
+                    •
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`repair-mini-btn ${isTripletEvent(selectedEvent) ? "active" : ""}`}
+                    onClick={() =>
+                      updateEvent(selectedIdx, (cur) => {
+                        const enable = !isTripletEvent(cur);
+                        const ta = enable ? 3 : null;
+                        const tn = enable ? 2 : null;
+                        const nextDots = enable ? 0 : cur.dots;
+                        return {
+                          ...cur,
+                          dots: nextDots,
+                          tuplet_actual: ta,
+                          tuplet_normal: tn,
+                          duration_ticks: computeDurationTicks(
+                            cur.note_type,
+                            nextDots,
+                            ta,
+                            tn,
+                          ),
+                        };
+                      })
+                    }
+                    title="Triolet (3 pour 2)"
+                  >
+                    ³
+                  </button>
+
+                  {!selectedEvent.is_rest &&
+                    selectedIdx === 0 &&
+                    measureNumber > 1 && (
+                      <button
+                        type="button"
+                        className={`repair-mini-btn ${selectedEvent.tie_stop ? "active" : ""}`}
+                        onClick={() => toggleTieStop(selectedIdx)}
+                        title="Lier depuis la dernière note de la mesure précédente"
+                      >
+                        ←⌒
+                      </button>
+                    )}
+
+                  {!selectedEvent.is_rest && (
+                    <button
+                      type="button"
+                      className={`repair-mini-btn ${selectedEvent.tie_start ? "active" : ""}`}
+                      onClick={() => toggleTieStart(selectedIdx)}
+                      title={
+                        selectedIdx === draftEvents.length - 1
+                          ? "Lier vers la première note de la mesure suivante"
+                          : "Lier à la note suivante"
+                      }
+                    >
+                      ⌒
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="repair-mini-btn danger"
+                    onClick={() =>
+                      setDraftEvents((prev) =>
+                        prev.filter((_, i) => i !== selectedIdx),
+                      )
+                    }
+                    title="Supprimer cette note (touche Suppr)"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="repair-crop-empty">
+                Mesure vide — cliquez sur la zone <strong>+</strong> de la portée
+                ou sur « + Note » pour ajouter une note.
+              </div>
+            )}
+
+            {/* Armure, chiffrage & clef */}
             <div className="repair-attr-bar">
               <label className="repair-attr-field">
                 <span>Armure</span>
@@ -1086,7 +1735,7 @@ export function MeasureRepairModal({
               </label>
 
               <label className="repair-attr-field">
-                <span>Signature</span>
+                <span>Mesure</span>
                 <select
                   className="repair-dur-select"
                   value={`${draftTimeBeats}/${draftTimeBeatType}`}
@@ -1123,7 +1772,7 @@ export function MeasureRepairModal({
 
               <label
                 className="repair-attr-checkbox"
-                title="Applique ou supprime le changement d'armure / signature sur l'ensemble des pupitres à cette mesure"
+                title="Appliquer le changement d'armure ou de chiffrage à tous les pupitres sur cette mesure"
               >
                 <input
                   type="checkbox"
@@ -1133,210 +1782,182 @@ export function MeasureRepairModal({
                 <span>Toutes les voix</span>
               </label>
             </div>
-
-            {draftEvents.length === 0 ? (
-              <div className="repair-crop-empty">
-                Aucun événement dans cette mesure. Cliquez sur « + Note » ou « +
-                Silence » pour commencer.
-              </div>
-            ) : (
-              <div className="repair-events-grid">
-                {draftEvents.map((ev, idx) => (
-                  <div
-                    key={idx}
-                    className={`repair-event-card ${ev.is_rest ? "is-rest" : ""}`}
-                  >
-                    <div className="repair-event-top">
-                      <span className="repair-event-idx">#{idx + 1}</span>
-                      <button
-                        type="button"
-                        className="repair-mode-pill"
-                        onClick={() =>
-                          updateEvent(idx, (cur) => ({
-                            ...cur,
-                            is_rest: !cur.is_rest,
-                            tie_start: false,
-                            tie_stop: false,
-                          }))
-                        }
-                        title="Basculer entre Note et Silence"
-                      >
-                        {ev.is_rest ? "Silence" : formatShortPitch(ev)}
-                      </button>
-                      <button
-                        type="button"
-                        className="repair-mini-btn danger"
-                        onClick={() =>
-                          setDraftEvents((prev) =>
-                            prev.filter((_, i) => i !== idx),
-                          )
-                        }
-                        title="Supprimer cet événement"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-
-                    {!ev.is_rest && (
-                      <div className="repair-pitch-controls">
-                        <button
-                          type="button"
-                          className="repair-mini-btn"
-                          onClick={() => stepPitch(idx, -1)}
-                          title="Descendre d'un degré"
-                        >
-                          <ChevronDown size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="repair-pitch-display"
-                          onClick={() => previewSingleNote(ev)}
-                          title="Cliquer pour écouter cette note"
-                        >
-                          {formatPitchLabel(ev)}
-                        </button>
-                        <button
-                          type="button"
-                          className="repair-mini-btn"
-                          onClick={() => stepPitch(idx, 1)}
-                          title="Monter d'un degré"
-                        >
-                          <ChevronUp size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`repair-mini-btn acc ${ev.alter !== 0 ? "active" : ""}`}
-                          onClick={() => cycleAccidental(idx)}
-                          title="Altération : ♮ / ♯ / ♭"
-                        >
-                          {ev.alter > 0 ? "♯" : ev.alter < 0 ? "♭" : "♮"}
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="repair-duration-row">
-                      <select
-                        className="repair-dur-select"
-                        value={ev.note_type}
-                        onChange={(e) => {
-                          const nextType = e.target.value;
-                          updateEvent(idx, (cur) => ({
-                            ...cur,
-                            note_type: nextType,
-                            duration_ticks: computeDurationTicks(
-                              nextType,
-                              cur.dots,
-                              cur.tuplet_actual,
-                              cur.tuplet_normal,
-                            ),
-                          }));
-                        }}
-                        aria-label="Durée"
-                      >
-                        {DURATION_CHOICES.map((d) => (
-                          <option key={d.noteType} value={d.noteType}>
-                            {d.symbol} {d.label}
-                          </option>
-                        ))}
-                      </select>
-
-                      <button
-                        type="button"
-                        className={`repair-mini-btn ${ev.dots > 0 ? "active" : ""}`}
-                        onClick={() =>
-                          updateEvent(idx, (cur) => {
-                            const nextDots = cur.dots > 0 ? 0 : 1;
-                            return {
-                              ...cur,
-                              dots: nextDots,
-                              duration_ticks: computeDurationTicks(
-                                cur.note_type,
-                                nextDots,
-                                cur.tuplet_actual,
-                                cur.tuplet_normal,
-                              ),
-                            };
-                          })
-                        }
-                        title="Pointée (×1,5)"
-                      >
-                        •
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`repair-mini-btn ${isTripletEvent(ev) ? "active" : ""}`}
-                        onClick={() =>
-                          updateEvent(idx, (cur) => {
-                            const enable = !isTripletEvent(cur);
-                            const ta = enable ? 3 : null;
-                            const tn = enable ? 2 : null;
-                            const nextDots = enable ? 0 : cur.dots;
-                            return {
-                              ...cur,
-                              dots: nextDots,
-                              tuplet_actual: ta,
-                              tuplet_normal: tn,
-                              duration_ticks: computeDurationTicks(
-                                cur.note_type,
-                                nextDots,
-                                ta,
-                                tn,
-                              ),
-                            };
-                          })
-                        }
-                        title="Triolet (3 pour 2)"
-                      >
-                        ³
-                      </button>
-
-                      {!ev.is_rest && idx === 0 && measureNumber > 1 && (
-                        <button
-                          type="button"
-                          className={`repair-mini-btn ${ev.tie_stop ? "active" : ""}`}
-                          onClick={() => toggleTieStop(idx)}
-                          title="Lier depuis la dernière note de la mesure précédente"
-                        >
-                          ←⌒
-                        </button>
-                      )}
-
-                      {!ev.is_rest && (
-                        <button
-                          type="button"
-                          className={`repair-mini-btn ${ev.tie_start ? "active" : ""}`}
-                          onClick={() => toggleTieStart(idx)}
-                          title={
-                            idx === draftEvents.length - 1
-                              ? "Lier vers la 1re note de la mesure suivante (synchronise la liaison et l'altération)"
-                              : "Lier vers la note suivante"
-                          }
-                        >
-                          ⌒
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="repair-mini-btn"
-                        onClick={() => addEvent(false, idx)}
-                        title="Insérer une note après"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
           </section>
+
+          {/* 2. Section secondaire (dépliable) : relecture approfondie par analyse optique */}
+          {adapter.capabilities.supportsLocalOmr && projectPath && (
+            <section className="repair-section repair-ai-secondary">
+              <button
+                type="button"
+                className="repair-ai-toggle"
+                onClick={() => setShowAiPanel((v) => !v)}
+                aria-expanded={showAiPanel}
+              >
+                <span className="repair-ai-toggle-left">
+                  <Sparkles size={14} />
+                  <strong>Relecture approfondie automatique</strong>
+                  <span className="muted-hint">(optionnel)</span>
+                </span>
+                {showAiPanel ? (
+                  <ChevronDown size={15} />
+                ) : (
+                  <ChevronRight size={15} />
+                )}
+              </button>
+
+              {showAiPanel && (
+                <div className="repair-ai-body">
+                  <div className="repair-options-row">
+                    <button
+                      type="button"
+                      className={`chip-toggle ${options.mask_lyrics ? "active" : ""}`}
+                      onClick={() => toggleOption("mask_lyrics")}
+                      title="Masquer les paroles trop proches de la portée"
+                    >
+                      Masquer paroles
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-toggle ${options.faint_scan ? "active" : ""}`}
+                      onClick={() => toggleOption("faint_scan")}
+                      title="Renforcer les traits fins sur un scan clair ou pâle"
+                    >
+                      Scan pâle
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-toggle ${options.heavy_ink ? "active" : ""}`}
+                      onClick={() => toggleOption("heavy_ink")}
+                      title="Alléger les traits sur une photocopie trop sombre"
+                    >
+                      Encre épaisse
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-toggle ${options.force_monophonic ? "active" : ""}`}
+                      onClick={() => toggleOption("force_monophonic")}
+                      title="Une seule note à la fois (évite les faux accords)"
+                    >
+                      Voix simple
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-toggle ${options.reanalyze_attributes ? "active" : ""}`}
+                      onClick={() => toggleOption("reanalyze_attributes")}
+                      title="Relire aussi l'armure, le chiffrage et la clef sur cette mesure"
+                    >
+                      Armure &amp; clef
+                    </button>
+
+                    <button
+                      type="button"
+                      className="primary-btn repair-rerun-btn"
+                      disabled={isAnalyzingAi}
+                      onClick={() =>
+                        void runDeepAiAnalysis(
+                          selectedPartId,
+                          measureNumber,
+                          options,
+                        )
+                      }
+                    >
+                      {isAnalyzingAi ? (
+                        <Loader2 size={14} className="spin" />
+                      ) : (
+                        <RefreshCw size={14} />
+                      )}
+                      <span>
+                        {isAnalyzingAi
+                          ? "Analyse en cours…"
+                          : "Lancer la relecture"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {isAnalyzingAi && (
+                    <div
+                      className="repair-busy-banner"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <div className="repair-busy-head">
+                        <Loader2 size={15} className="spin" />
+                        <span>
+                          Relecture haute précision en cours sur la mesure{" "}
+                          {measureNumber}…
+                        </span>
+                      </div>
+                      <div className="repair-progress-track">
+                        <div className="repair-progress-bar" />
+                      </div>
+                    </div>
+                  )}
+
+                  {result && result.warnings.length > 0 && (
+                    <div className="omr-warning-box">
+                      <AlertTriangle size={14} />
+                      <span>{result.warnings.join(" · ")}</span>
+                    </div>
+                  )}
+
+                  {result && result.candidates.length > 0 && (
+                    <div className="repair-candidates-list">
+                      {result.candidates.map((cand) => (
+                        <div key={cand.id} className="repair-candidate-card">
+                          <div className="repair-candidate-info">
+                            <div className="repair-candidate-head">
+                              <strong>Proposition</strong>
+                              <span
+                                className={`confidence-pill ${
+                                  cand.confidence_pct >= 75
+                                    ? "high"
+                                    : cand.confidence_pct >= 55
+                                      ? "mid"
+                                      : "low"
+                                }`}
+                              >
+                                {cand.confidence_pct}%
+                              </span>
+                            </div>
+                            <div className="repair-candidate-summary">
+                              {cand.summary}
+                            </div>
+                          </div>
+                          <div className="repair-candidate-actions">
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              onClick={() =>
+                                handleLoadCandidateIntoEditor(cand)
+                              }
+                              title="Charger cette proposition sur la portée interactive"
+                            >
+                              Charger
+                            </button>
+                            <button
+                              type="button"
+                              className="primary-btn"
+                              disabled={isApplying}
+                              onClick={() => handleApplyCandidate(cand)}
+                            >
+                              <Check size={14} />
+                              <span>Appliquer</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
         </div>
 
         <div className="modal-footer repair-modal-footer">
           <span className="muted-hint">
-            Astuce : clic droit sur n'importe quelle mesure de la partition pour
-            ouvrir directement cet outil.
+            Clic droit (ou 2 doigts sur Mac) sur une mesure pour l&apos;ouvrir
+            directement
           </span>
           <div className="repair-footer-actions">
             <button type="button" className="secondary-btn" onClick={onClose}>
@@ -1353,7 +1974,7 @@ export function MeasureRepairModal({
               ) : (
                 <Check size={14} />
               )}
-              <span>Appliquer & enregistrer</span>
+              <span>Enregistrer</span>
             </button>
           </div>
         </div>

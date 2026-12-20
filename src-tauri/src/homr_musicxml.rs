@@ -3652,6 +3652,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         let tokens = vec![
@@ -3684,6 +3685,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         let mut n1 = sym("note_2", "C5", "_");
@@ -3719,6 +3721,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         // Motif réel September Soprano mes. 2-3 : liaison de barre `E4 -> E4` (slurStart + slurStop)
@@ -3819,6 +3822,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         // Un `slurStart` orphelin en mesure 1 ne doit pas traverser les silences de mesure 2
@@ -3902,6 +3906,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         let mut tokens = vec![
@@ -3940,6 +3945,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
 
         // Mesure 1 : `homr` a manqué le chiffre `3` et émis 3 croches ligaturées (`note_8`) -> 4.5 temps en 4/4.
@@ -4095,6 +4101,7 @@ mod tests {
             gm_program: 0,
             octave_offset: 0,
             mix_mode: MixMode::Normal,
+            volume: 1.0,
         }];
         let mk = |rhythm: &str, pitch: &str, lift: &str, slur: &str| DecodedSymbol {
             rhythm: rhythm.to_string(),
@@ -4250,6 +4257,7 @@ mod tests {
                 gm_program: 0,
                 octave_offset: 0,
                 mix_mode: crate::models::MixMode::Normal,
+                volume: 1.0,
             },
             PartConfig {
                 part_id: "P2".to_string(),
@@ -4258,6 +4266,7 @@ mod tests {
                 gm_program: 0,
                 octave_offset: 0,
                 mix_mode: crate::models::MixMode::Normal,
+                volume: 1.0,
             },
         ];
 

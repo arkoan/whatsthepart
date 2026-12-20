@@ -2542,6 +2542,81 @@ pub fn reanalyze_measure_in_project(
     };
 
     let settings = load_omr_settings(data_dir);
+
+    // Mode ouverture rapide (édition manuelle prioritaire) : renvoie instantanément les notes
+    // actuelles et, si `omr_map.json` existe déjà, un aperçu rapide de la mesure PDF sans lancer l'IA.
+    if options.skip_ai {
+        let mut quick_crop: Option<String> = None;
+        let mut quick_page: Option<usize> = None;
+        if let Ok(Some(omr_map)) = read_project_omr_map(project_path) {
+            if let Some((loc, _)) =
+                resolve_measure_location_in_map(&omr_map, part_id, measure_number, total_xml_measures)
+            {
+                quick_page = Some(loc.page_number);
+                if let Ok(page_fast) = rasterize_single_page_number_from_pdf(
+                    &pdf_bytes,
+                    loc.page_number,
+                    180,
+                    settings.curved_scan_mode,
+                ) {
+                    if !page_fast.staves.is_empty() {
+                        let s_idx = page_fast
+                            .staves
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                let da = ((a.y_top as f32 / (page_fast.height as f32).max(1.0))
+                                    - loc.y_top_norm)
+                                    .abs();
+                                let db = ((b.y_top as f32 / (page_fast.height as f32).max(1.0))
+                                    - loc.y_top_norm)
+                                    .abs();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        let st = &page_fast.staves[s_idx];
+                        let mx0 = (loc.x0_norm * page_fast.width as f32)
+                            .round()
+                            .clamp(0.0, (page_fast.width.saturating_sub(1)) as f32)
+                            as u32;
+                        let mx1 = (loc.x1_norm * page_fast.width as f32)
+                            .round()
+                            .clamp((mx0 + 16) as f32, page_fast.width as f32)
+                            as u32;
+                        quick_crop = render_measure_crop_data_url(
+                            &page_fast.gray,
+                            page_fast.width,
+                            page_fast.height,
+                            st,
+                            mx0,
+                            mx1,
+                        )
+                        .ok();
+                    }
+                }
+            }
+        }
+        return Ok(OmrReanalyzeMeasureResult {
+            part_id: part_id.to_string(),
+            measure_number,
+            page_number: quick_page,
+            clef: ctx.clef_token,
+            key_fifths: ctx.key_fifths,
+            time_beats: ctx.time_beats,
+            time_beat_type: ctx.time_beat_type,
+            detected_clef: None,
+            detected_key_fifths: None,
+            detected_time_beats: None,
+            detected_time_beat_type: None,
+            crop_image_data_url: quick_crop,
+            current_events: ctx.events,
+            candidates: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            warnings,
+        });
+    }
+
     let (models_dir, _) = resolve_models_dir_for_profile(data_dir, settings.model_profile);
     if !has_valid_homr_weights(&models_dir) {
         warnings.push(
@@ -5283,6 +5358,7 @@ fn build_choral_parts(voice_count: usize) -> Vec<PartConfig> {
                 gm_program: 0,
                 octave_offset: 0,
                 mix_mode: MixMode::Normal,
+                volume: 1.0,
             }
         })
         .collect()

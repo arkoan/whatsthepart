@@ -141,14 +141,15 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Met à jour le mode de mixage, l'octave et optionnellement le timbre GM d'une portée,
-    /// puis recalcule et envoie le CC 7 de toutes les portées.
+    /// Met à jour le mode de mixage, l'octave, le timbre GM et le volume individuel (`0.0..=1.0`)
+    /// d'une portée, puis recalcule et envoie le CC 7 de toutes les portées.
     pub fn set_mix(
         &self,
         part_id: &str,
         mode: MixMode,
         octave_offset: i8,
         gm_program: Option<u8>,
+        volume: Option<f32>,
     ) -> Result<(), String> {
         let clamped_octave = octave_offset.clamp(-2, 2);
         let (updated_parts, program_change) = {
@@ -161,6 +162,9 @@ impl AudioEngine {
             if let Some(part) = state.parts.iter_mut().find(|p| p.part_id == part_id) {
                 part.mix_mode = mode;
                 part.octave_offset = clamped_octave;
+                if let Some(v) = volume {
+                    part.volume = v.clamp(0.0, 1.0);
+                }
                 if let Some(prog) = gm_program {
                     part.gm_program = prog.min(127);
                     updated_program = Some((part.midi_channel as i32, part.gm_program as i32));
@@ -175,6 +179,7 @@ impl AudioEngine {
                     gm_program: program,
                     octave_offset: clamped_octave,
                     mix_mode: mode,
+                    volume: volume.unwrap_or(1.0).clamp(0.0, 1.0),
                 });
                 updated_program = Some((channel as i32, program as i32));
             }
@@ -250,15 +255,20 @@ impl AudioEngine {
                         part.mix_mode != MixMode::Mute
                     };
 
-                    if !is_active {
+                    let part_vol = part.volume.clamp(0.0, 1.0);
+                    if !is_active || part_vol <= 0.01 {
                         continue;
                     }
 
-                    let velocity = if !has_solo && has_focus && part.mix_mode == MixMode::Normal {
-                        VELOCITY_CHORD_BACKGROUND
-                    } else {
-                        VELOCITY_CHORD_PRIMARY
-                    };
+                    let base_velocity =
+                        if !has_solo && has_focus && part.mix_mode == MixMode::Normal {
+                            VELOCITY_CHORD_BACKGROUND
+                        } else {
+                            VELOCITY_CHORD_PRIMARY
+                        };
+                    let velocity = ((base_velocity as f32) * part_vol)
+                        .round()
+                        .clamp(1.0, 127.0) as i32;
 
                     let shifted = shift_midi_pitch(
                         note.midi_pitch,
@@ -313,12 +323,15 @@ impl AudioEngine {
         let has_focus = parts.iter().any(|p| p.mix_mode == MixMode::Focus);
 
         for part in parts {
-            let volume = compute_cc7_volume(part.mix_mode, has_solo, has_focus);
+            let base = compute_cc7_volume(part.mix_mode, has_solo, has_focus);
+            let scaled = ((base as f32) * part.volume.clamp(0.0, 1.0))
+                .round()
+                .clamp(0.0, 127.0) as i32;
             self.send(AudioCommand::MidiMessage {
                 channel: part.midi_channel as i32,
                 command: MIDI_CC_COMMAND,
                 data1: MIDI_CC_VOLUME,
-                data2: volume,
+                data2: scaled,
             })?;
         }
         Ok(())

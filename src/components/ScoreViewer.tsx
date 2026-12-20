@@ -1107,8 +1107,8 @@ export function ScoreViewer({
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Clic = écouter · Double-clic = placer curseur · Clic droit = corriger"
-            : "Taper les notes en rythme pour suivre · Clic droit = corriger"}
+            ? "Clic = écouter · Double-clic = déplacer le curseur · Clic droit (ou 2 doigts) = modifier une mesure"
+            : "Taper les notes en rythme pour suivre · Clic droit (ou 2 doigts) = modifier une mesure"}
         </span>
 
         <div className="viewer-controls">
@@ -1122,10 +1122,10 @@ export function ScoreViewer({
                   activePlayheadMeasureNumber,
                 )
               }
-              title="Réanalyser une mesure à 500 DPI ou corriger ses notes (clic droit sur une mesure)"
+              title="Modifier les notes d'une mesure (clic droit ou 2 doigts directement sur une mesure)"
             >
               <Sparkles size={12} />
-              Corriger
+              Modifier
             </button>
           )}
           {hasSourcePdf && (
@@ -1133,21 +1133,21 @@ export function ScoreViewer({
               <div
                 className="segmented-control compact"
                 role="group"
-                aria-label="Comparaison avec le PDF original"
+                aria-label="Comparaison avec la partition originale"
               >
                 <button
                   type="button"
                   className={`seg-btn ${rasterMode === "score" ? "active" : ""}`}
                   onClick={() => setRasterMode("score")}
-                  title="Partition Verovio seule"
+                  title="Afficher la partition interactive seule"
                 >
-                  <Eye size={13} /> Verovio
+                  <Eye size={13} /> Partition
                 </button>
                 <button
                   type="button"
                   className={`seg-btn ${rasterMode === "overlay" ? "active" : ""}`}
                   onClick={() => setRasterMode("overlay")}
-                  title="Superposer le raster PDF original sur la partition"
+                  title="Superposer le PDF original sur la partition interactive"
                 >
                   <Layers size={13} /> Superposé
                 </button>
@@ -1155,7 +1155,7 @@ export function ScoreViewer({
                   type="button"
                   className={`seg-btn ${rasterMode === "split" ? "active" : ""}`}
                   onClick={() => setRasterMode("split")}
-                  title="Afficher le raster PDF original à côté de Verovio avec zooms indépendants"
+                  title="Afficher le PDF original à côté de la partition interactive"
                 >
                   <Columns2 size={13} /> Côte à côte
                 </button>
@@ -1166,10 +1166,10 @@ export function ScoreViewer({
                   type="button"
                   className={`btn-secondary-sm ${showRasterGuides ? "active-pill" : ""}`}
                   onClick={() => onToggleRasterGuides(!showRasterGuides)}
-                  title="Afficher les portées détectées (bleu) et les lignes de coupe ONNX (ambre)"
+                  title="Afficher les repères de portées détectées sur le PDF original"
                 >
                   <ScanLine size={13} />
-                  Repères OMR
+                  Repères
                 </button>
               )}
             </>
@@ -1203,7 +1203,7 @@ export function ScoreViewer({
               {renderPageStepper()}
 
               <ZoomControlBar
-                label="Zoom partition Verovio"
+                label="Zoom de la partition"
                 zoom={verovioZoom}
                 onChange={setVerovioZoom}
               />
@@ -1222,7 +1222,7 @@ export function ScoreViewer({
 
           {verovioVersion && (
             <span className="verovio-badge">
-              Verovio WASM {verovioVersion} • {notes.length} notes
+              {measures.length} mes. · {notes.length} notes
             </span>
           )}
         </div>
@@ -1284,7 +1284,7 @@ export function ScoreViewer({
       {isLoading && (
         <div className="score-scroll-area">
           <div className="score-state-card">
-            Gravure de la partition avec Verovio WASM…
+            Préparation de la partition…
           </div>
         </div>
       )}
@@ -1314,10 +1314,10 @@ export function ScoreViewer({
                   type="button"
                   className={`btn-secondary-sm ${showRasterGuides ? "active-pill" : ""}`}
                   onClick={() => onToggleRasterGuides(!showRasterGuides)}
-                  title="Afficher les portées détectées (bleu) et les lignes de coupe ONNX (ambre)"
+                  title="Afficher les repères de portées détectées sur le PDF original"
                 >
                   <ScanLine size={13} />
-                  Repères OMR
+                  Repères
                 </button>
               </div>
               <div className="pane-toolbar-right">
@@ -1369,11 +1369,11 @@ export function ScoreViewer({
             </div>
           </section>
 
-          <section className="viewer-pane" aria-label="Vue partition Verovio">
+          <section className="viewer-pane" aria-label="Vue partition interactive">
             <div className="pane-toolbar">
               <div className="pane-toolbar-left">
                 <span className="pane-toolbar-title">
-                  <Music size={13} /> Verovio
+                  <Music size={13} /> Partition
                 </span>
                 {renderPageStepper()}
                 <button
@@ -1382,8 +1382,8 @@ export function ScoreViewer({
                   onClick={() => setSyncSplitScroll((s) => !s)}
                   title={
                     syncSplitScroll
-                      ? "Défilement synchronisé par interpolation des mesures (actif)"
-                      : "Défilement indépendant des deux volets"
+                      ? "Défilement synchronisé des deux vues (actif)"
+                      : "Défilement indépendant des deux vues"
                   }
                 >
                   {syncSplitScroll ? <Link2 size={12} /> : <Link2Off size={12} />}
@@ -1392,7 +1392,7 @@ export function ScoreViewer({
               </div>
               <div className="pane-toolbar-right">
                 <ZoomControlBar
-                  label="Zoom partition Verovio"
+                  label="Zoom de la partition"
                   zoom={verovioZoom}
                   onChange={setVerovioZoom}
                 />

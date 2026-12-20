@@ -212,12 +212,14 @@ export class TauriAdapter implements PlatformAdapter {
     mode: MixMode,
     octaveOffset: number,
     gmProgram?: number,
+    volume?: number,
   ): Promise<void> {
     await invoke<void>("set_mix", {
       partId,
       mode,
       octaveOffset,
       gmProgram: gmProgram ?? null,
+      volume: volume ?? null,
     });
   }
 

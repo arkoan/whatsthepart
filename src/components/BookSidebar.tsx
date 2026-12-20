@@ -28,6 +28,7 @@ export interface BookSidebarProps {
   onSelectItem: (item: BookItem) => void;
   onCreateBook: (title: string) => void;
   onOpenBookProperties: () => void;
+  onOpenAppPreferences: () => void;
   onReorderItem: (bookId: string, index: number, direction: -1 | 1) => void;
   onRemoveItem: (bookId: string, scoreId: string) => void;
   onExportBook: (bookId: string) => void;
@@ -49,6 +50,7 @@ export function BookSidebar({
   onSelectItem,
   onCreateBook,
   onOpenBookProperties,
+  onOpenAppPreferences,
   onReorderItem,
   onRemoveItem,
   onExportBook,
@@ -97,15 +99,26 @@ export function BookSidebar({
     >
       <div className="sidebar-header">
         <WhatsThePartLogo />
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onClose}
-          title="Replier le panneau latéral"
-          aria-label="Replier le panneau latéral"
-        >
-          <PanelLeftClose size={15} />
-        </button>
+        <div className="sidebar-header-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onOpenAppPreferences}
+            title="Préférences de l'application (pupitre par défaut…)"
+            aria-label="Préférences de l'application"
+          >
+            <Settings2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            title="Replier le panneau latéral"
+            aria-label="Replier le panneau latéral"
+          >
+            <PanelLeftClose size={15} />
+          </button>
+        </div>
       </div>
 
       {/* Mixeur compact de pupitres empilé au-dessus des morceaux */}
@@ -183,20 +196,32 @@ export function BookSidebar({
           />
         </div>
 
-        <label className="keep-voice-toggle">
-          <input
-            type="checkbox"
-            checked={keepMyVoice}
-            onChange={(e) => onToggleKeepMyVoice(e.target.checked)}
-          />
-          <Lock size={12} />
-          <span>
-            Garder mon pupitre
-            {keepMyVoice && preferredVoiceLabel ? (
-              <strong> ({preferredVoiceLabel})</strong>
-            ) : null}
-          </span>
-        </label>
+        <div className="keep-voice-row">
+          <label className="keep-voice-toggle">
+            <input
+              type="checkbox"
+              checked={keepMyVoice}
+              onChange={(e) => onToggleKeepMyVoice(e.target.checked)}
+            />
+            <Lock size={12} />
+            <span>
+              Mon pupitre
+              {preferredVoiceLabel ? (
+                <strong> ({preferredVoiceLabel})</strong>
+              ) : (
+                <span className="muted-inline"> (aucun)</span>
+              )}
+            </span>
+          </label>
+          <button
+            type="button"
+            className="keep-voice-edit-btn"
+            onClick={onOpenAppPreferences}
+            title="Choisir votre pupitre par défaut dans les préférences de l'application"
+          >
+            Choisir
+          </button>
+        </div>
 
         <div className="sidebar-items">
           {!activeBook || filteredItems.length === 0 ? (
@@ -299,7 +324,7 @@ export function BookSidebar({
             onClick={() => onExportBook(activeBook.book_id)}
           >
             <Download size={12} />
-            Exporter .choralbook
+            Exporter le Book
           </button>
         )}
 
@@ -310,14 +335,14 @@ export function BookSidebar({
             onClick={onImportBookNative}
           >
             <Upload size={12} />
-            Importer .choralbook
+            Importer un Book
           </button>
         )}
 
         {onImportChoralbookFile && (
           <label className="btn-secondary-sm file-upload-btn">
             <Upload size={12} />
-            Importer .choralbook
+            Importer un Book
             <input
               type="file"
               accept=".choralbook,.zip"

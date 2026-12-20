@@ -377,10 +377,11 @@ fn set_mix(
     mode: MixMode,
     octave_offset: i8,
     gm_program: Option<u8>,
+    volume: Option<f32>,
 ) -> Result<(), String> {
     state
         .audio
-        .set_mix(&part_id, mode, octave_offset, gm_program)
+        .set_mix(&part_id, mode, octave_offset, gm_program, volume)
 }
 
 #[tauri::command]
@@ -626,6 +627,8 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
 
     #[cfg(target_os = "macos")]
     {
+        let prefs_item =
+            MenuItem::with_id(app, "preferences", "Préférences…", true, Some("CmdOrCtrl+,"))?;
         let app_menu = Submenu::with_items(
             app,
             "What's The Part!",
@@ -633,6 +636,7 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
             &[
                 &PredefinedMenuItem::about(app, Some("À propos de What's The Part!"), None)?,
                 &PredefinedMenuItem::separator(app)?,
+                &prefs_item,
                 &book_props_item,
                 &PredefinedMenuItem::separator(app)?,
                 &PredefinedMenuItem::services(app, Some("Services"))?,
@@ -754,6 +758,7 @@ pub fn run() {
                     | "export-book"
                     | "book-properties"
                     | "new-book"
+                    | "preferences"
                     | "play-pause"
                     | "restart"
                     | "starting-chord"
