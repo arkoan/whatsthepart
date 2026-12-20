@@ -1,5 +1,3 @@
-import logoPng from "../assets/whatsthepart-logo.png";
-
 interface WhatsThePartLogoProps {
   compact?: boolean;
 }
@@ -16,7 +14,7 @@ export function WhatsThePartLogo({ compact = false }: WhatsThePartLogoProps) {
     >
       <img
         className="wtp-logo-mark"
-        src={logoPng}
+        src="/logo.png"
         alt="What's The Part!"
         width={size}
         height={size}

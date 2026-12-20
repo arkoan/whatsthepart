@@ -12,7 +12,7 @@ export default defineConfig(({ mode }) => {
         ? [
             VitePWA({
               registerType: "autoUpdate",
-              includeAssets: ["icon.png", "icon-192.png", "favicon.png"],
+              includeAssets: ["icon.png", "icon-192.png", "favicon.png", "logo.png"],
               manifest: {
                 name: "What's The Part!",
                 short_name: "What's The Part!",
