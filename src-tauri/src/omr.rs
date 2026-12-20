@@ -72,6 +72,7 @@ pub struct RasterizedPage {
     pub dpi: u32,
     pub gray: Vec<u8>,
     pub staves: Vec<DetectedStaff>,
+    pub staff_labels: Vec<Option<String>>,
     pub systems: Vec<Vec<usize>>,
     pub systems_detected: usize,
     pub preview_data_url: String,
@@ -406,12 +407,29 @@ impl OmrBackend for LocalOnnxOmrBackend {
             }
         }
 
-        // Consensus inter-voix (affectation des portées aux pupitres en cas d'entrées progressives,
-        // armure par système autorisant les modulations, et clef par pupitre) AVANT l'alignement pixel.
+        // Consensus inter-voix (affectation des portées aux pupitres via étiquettes PDF de marge,
+        // clefs et continuité chantée, armure par système autorisant les modulations, et clef par
+        // pupitre) AVANT l'alignement pixel.
+        let canonical_voice_labels = collect_canonical_voice_labels(pages, voice_count);
+        let system_staff_labels: Vec<Vec<Option<String>>> = all_systems
+            .iter()
+            .map(|sys| {
+                let page = &pages[sys.page_idx];
+                sys.staff_indices
+                    .iter()
+                    .map(|&si| page.staff_labels.get(si).cloned().flatten())
+                    .collect()
+            })
+            .collect();
         let reconciliation = {
             let mut decoded_refs: Vec<&mut Vec<Vec<DecodedSymbol>>> =
                 all_systems.iter_mut().map(|s| &mut s.decoded).collect();
-            reconcile_score_clefs_and_keys(&mut decoded_refs, voice_count)
+            reconcile_score_clefs_and_keys_with_labels(
+                &mut decoded_refs,
+                &system_staff_labels,
+                &canonical_voice_labels,
+                voice_count,
+            )
         };
 
         // Suivi chronologique de la durée de mesure attendue (par système, sans jamais
@@ -1095,7 +1113,7 @@ where
     let total_staves: usize = rasterized_pages.iter().map(|p| p.staves.len()).sum();
     let total_systems: usize = rasterized_pages.iter().map(|p| p.systems_detected).sum();
     let detected_voices = estimate_voice_count(&rasterized_pages);
-    let parts = build_choral_parts(detected_voices);
+    let parts = build_choral_parts_from_pages(&rasterized_pages, detected_voices);
 
     let detected_tempo_opt = detect_tempo_from_pdf_bytes(&pdf_bytes);
     let detected_bpm = detected_tempo_opt.unwrap_or(90.0).clamp(30.0, 220.0);
@@ -1940,8 +1958,10 @@ pub fn build_omr_measure_map_from_pages(
     parts: &[PartConfig],
 ) -> OmrMeasureMap {
     let voice_count = parts.len().max(1);
+    let canonical_labels = collect_canonical_voice_labels(pages, voice_count);
     let mut voice_measure_cursor = vec![0usize; voice_count];
     let mut locations = Vec::new();
+    let mut prev_active: Option<Vec<bool>> = None;
 
     for page in pages {
         let pw = (page.width as f32).max(1.0);
@@ -1969,9 +1989,29 @@ pub fn build_omr_measure_map_from_pages(
             let (consensus_m, consensus_bars) =
                 compute_system_consensus_barlines(&empty_decoded, &sys_pix_bars);
 
+            let sys_labels: Vec<Option<String>> = sys
+                .iter()
+                .map(|&si| page.staff_labels.get(si).cloned().flatten())
+                .collect();
+            let empty_clefs: Vec<Option<String>> = vec![None; sys.len()];
+            let canonical_clefs: Vec<Option<String>> = vec![None; voice_count];
+            let slot_to_voice = assign_system_staves_to_voices(
+                &empty_clefs,
+                &canonical_clefs,
+                &sys_labels,
+                &canonical_labels,
+                prev_active.as_deref(),
+                None,
+                voice_count,
+            );
+
             let mut present_voices = vec![false; voice_count];
             for (slot, &staff_idx) in sys.iter().enumerate() {
-                let voice_idx = slot.min(voice_count - 1);
+                let voice_idx = slot_to_voice
+                    .get(slot)
+                    .copied()
+                    .unwrap_or_else(|| slot.min(voice_count - 1))
+                    .min(voice_count - 1);
                 present_voices[voice_idx] = true;
                 let part_id = parts
                     .get(voice_idx)
@@ -2018,6 +2058,7 @@ pub fn build_omr_measure_map_from_pages(
                     voice_measure_cursor[v_idx] += consensus_m;
                 }
             }
+            prev_active = Some(present_voices);
         }
     }
 
@@ -3196,34 +3237,77 @@ fn rasterize_single_pdf_page<'a>(
         gray.push(luma);
     }
 
-    if curved_scan_mode {
+    let clean_digital_bg = is_uniform_clean_white_page(&gray);
+    let apply_scan_norm = curved_scan_mode && !clean_digital_bg;
+
+    if apply_scan_norm {
         normalize_scan_illumination(&mut gray, width as usize, height as usize);
     }
 
     let mut threshold = compute_otsu_threshold(&gray);
-    if curved_scan_mode {
+    if apply_scan_norm {
         // Après normalisation locale du fond papier vers ~255, un plancher à 185 préserve
         // les lignes de portée fines/pâles sur les photos de livrets.
         threshold = threshold.max(185);
     }
     if deskew_gray_page_if_needed(&mut gray, width as usize, height as usize, threshold) {
         threshold = compute_otsu_threshold(&gray);
-        if curved_scan_mode {
+        if apply_scan_norm {
             threshold = threshold.max(185);
-        }
-    }
-    if curved_scan_mode {
-        // Jusqu'à 2 passes paraboliques : la 1re aplatit les fortes courbures (20–50 px),
-        // la 2e affine tout résidu asymétrique (> 1.5 px) sur les pages très gondolées.
-        for _ in 0..2 {
-            if !unwarp_parabolic_scan_page(&mut gray, width as usize, height as usize, threshold) {
-                break;
-            }
-            threshold = compute_otsu_threshold(&gray).max(185);
         }
     }
 
     let mut staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
+    if curved_scan_mode {
+        // Garde-fou anti-régression : exécute le redressement parabolique (jusqu'à 2 passes)
+        // sur une copie et ne le valide que s'il conserve ou augmente le nombre de portées
+        // détectées (ou améliore nettement leur netteté horizontale). Une partition numérique
+        // déjà droite reste ainsi strictement intacte même si l'option scan gondolé est cochée.
+        let baseline_score =
+            staff_detection_quality_score(&gray, width as usize, height as usize, threshold, &staves);
+        let mut cand_gray = gray.clone();
+        let mut cand_threshold = threshold;
+        let mut did_unwarp = false;
+        for _ in 0..2 {
+            if !unwarp_parabolic_scan_page(
+                &mut cand_gray,
+                width as usize,
+                height as usize,
+                cand_threshold,
+            ) {
+                break;
+            }
+            did_unwarp = true;
+            cand_threshold = compute_otsu_threshold(&cand_gray);
+            if apply_scan_norm {
+                cand_threshold = cand_threshold.max(185);
+            }
+        }
+        if did_unwarp {
+            let cand_staves = detect_five_line_staves(
+                &cand_gray,
+                width as usize,
+                height as usize,
+                cand_threshold,
+            );
+            let cand_score = staff_detection_quality_score(
+                &cand_gray,
+                width as usize,
+                height as usize,
+                cand_threshold,
+                &cand_staves,
+            );
+            let accept = cand_staves.len() > staves.len()
+                || (cand_staves.len() == staves.len()
+                    && (staves.len() < 4 || cand_score > baseline_score + 0.12));
+            if accept {
+                gray = cand_gray;
+                threshold = cand_threshold;
+                staves = cand_staves;
+            }
+        }
+    }
+
     let systems =
         group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
     align_system_staff_horizontal_bounds(&mut staves, &systems, width);
@@ -3234,10 +3318,11 @@ fn rasterize_single_pdf_page<'a>(
         &mut staves,
         &systems,
         threshold,
-        curved_scan_mode,
+        curved_scan_mode && !clean_digital_bg,
     ) {
         align_system_staff_horizontal_bounds(&mut staves, &systems, width);
     }
+    let staff_labels = extract_staff_labels_from_pdf_page(page, &staves, width, height);
     let systems_detected = systems.len();
     let preview_data_url =
         render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
@@ -3249,6 +3334,7 @@ fn rasterize_single_pdf_page<'a>(
         dpi: effective_dpi,
         gray,
         staves,
+        staff_labels,
         systems,
         systems_detected,
         preview_data_url,
@@ -4218,36 +4304,61 @@ fn unwarp_parabolic_scan_page(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Lisse uniquement une courbe isolée qui divergerait brutalement de ses deux voisines verticales
-    // (tout en préservant librement le gradient de pente `b(y)` dû à la perspective/keystone entre
-    // le haut et le bas d'une page photographiée).
+    // Lisse toute courbe aberrante (ex. doubles ligatures de doubles-croches sur une portée isolée)
+    // qui divergerait de ses voisines verticales ou de la courbure médiane de la page, tout en
+    // préservant le gradient de pente `b(y)` dû à la perspective/keystone entre haut et bas.
     if curves.len() >= 3 {
         let orig = curves.clone();
-        let max_local_jump_a = (median_unit * 1.4).max(16.0);
-        let max_local_jump_b = (median_unit * 1.8).max(20.0);
-        for i in 1..(curves.len() - 1) {
-            let avg_a = (orig[i - 1].a + orig[i + 1].a) * 0.5;
-            let avg_b = (orig[i - 1].b + orig[i + 1].b) * 0.5;
-            if (orig[i].a - avg_a).abs() > max_local_jump_a {
-                curves[i].a = avg_a;
+        let mut all_a: Vec<f32> = orig.iter().map(|c| c.a).collect();
+        all_a.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        let median_a = all_a[all_a.len() / 2];
+        let max_local_jump_a = (median_unit * 0.55).max(8.0);
+        let max_local_jump_b = (median_unit * 0.65).max(10.0);
+        for i in 0..curves.len() {
+            let neigh_a = if i == 0 {
+                orig[1].a
+            } else if i + 1 == curves.len() {
+                orig[i - 1].a
+            } else {
+                (orig[i - 1].a + orig[i + 1].a) * 0.5
+            };
+            let neigh_b = if i == 0 {
+                orig[1].b
+            } else if i + 1 == curves.len() {
+                orig[i - 1].b
+            } else {
+                (orig[i - 1].b + orig[i + 1].b) * 0.5
+            };
+            if (orig[i].a - neigh_a).abs() > max_local_jump_a
+                || (orig[i].a - median_a).abs() > max_local_jump_a * 1.4
+            {
+                curves[i].a = neigh_a;
             }
-            if (orig[i].b - avg_b).abs() > max_local_jump_b {
-                curves[i].b = avg_b;
+            if (orig[i].b - neigh_b).abs() > max_local_jump_b {
+                curves[i].b = neigh_b;
             }
         }
     }
 
-    // Vérifie si la déformation réelle mérite un ré-échantillonnage (>= 1.5 px d'amplitude).
-    let mut max_deflection = 0.0_f32;
-    for c in &curves {
-        for &u in &[-0.85_f32, -0.45, 0.0, 0.45, 0.85] {
-            let d = (c.a * u * u + c.b * u).abs();
-            if d > max_deflection {
-                max_deflection = d;
-            }
-        }
-    }
-    if max_deflection < 1.5 {
+    // Vérifie si la déformation réelle de la page mérite un ré-échantillonnage (>= 1.5 px).
+    // Utilise la médiane des flèches par portée lorsqu'il y a >= 3 portées afin qu'un seul
+    // outlier ne déclenche jamais un déformation inutile d'une page parfaitement droite.
+    let mut curve_deflections: Vec<f32> = curves
+        .iter()
+        .map(|c| {
+            [-0.85_f32, -0.45, 0.0, 0.45, 0.85]
+                .into_iter()
+                .map(|u| (c.a * u * u + c.b * u).abs())
+                .fold(0.0_f32, f32::max)
+        })
+        .collect();
+    curve_deflections.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let effective_deflection = if curve_deflections.len() >= 3 {
+        curve_deflections[curve_deflections.len() / 2]
+    } else {
+        *curve_deflections.last().unwrap_or(&0.0)
+    };
+    if effective_deflection < 1.5 {
         return false;
     }
 
@@ -5334,6 +5445,423 @@ fn estimate_voice_count(pages: &[RasterizedPage]) -> usize {
     }
     // Prend le nombre maximal de portées dans un système complet (les systèmes partiels cachent des voix au repos).
     *system_sizes.iter().max().unwrap_or(&4)
+}
+
+/// Retourne `true` si la page présente un fond blanc numérique homogène (>= 82 % de pixels >= 248),
+/// typique d'un PDF vectoriel exporté (MuseScore, Finale, Sibelius, Dorico).
+fn is_uniform_clean_white_page(gray: &[u8]) -> bool {
+    if gray.is_empty() {
+        return false;
+    }
+    let mut white = 0usize;
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < gray.len() {
+        if gray[i] >= 248 {
+            white += 1;
+        }
+        total += 1;
+        i += 16;
+    }
+    total > 0 && white * 100 >= total * 82
+}
+
+/// Mesure la netteté horizontale moyenne des lignes de portée détectées (somme des taux d'encre
+/// sur les 5 lignes de chaque portée). Permet de vérifier qu'un redressement parabolique améliore
+/// réellement la rectitude des portées avant de le valider.
+fn staff_detection_quality_score(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    threshold: u8,
+    staves: &[DetectedStaff],
+) -> f32 {
+    if staves.is_empty() || width == 0 || height == 0 {
+        return 0.0;
+    }
+    let mut total_score = 0.0_f32;
+    for st in staves {
+        let x0 = (st.x_min as usize).min(width.saturating_sub(1));
+        let x1 = (st.x_max as usize).min(width);
+        let span = x1.saturating_sub(x0).max(1);
+        let mut staff_cov = 0.0_f32;
+        for &ly in &st.line_ys {
+            let y0 = (ly as usize).saturating_sub(1);
+            let y1 = ((ly as usize) + 1).min(height.saturating_sub(1));
+            let mut hits = 0usize;
+            for x in x0..x1 {
+                let mut dark = false;
+                for y in y0..=y1 {
+                    if gray[y * width + x] < threshold {
+                        dark = true;
+                        break;
+                    }
+                }
+                if dark {
+                    hits += 1;
+                }
+            }
+            staff_cov += hits as f32 / span as f32;
+        }
+        total_score += staff_cov / (st.line_ys.len().max(1) as f32);
+    }
+    total_score
+}
+
+fn estimate_label_char_advance_pt(ch: char) -> f32 {
+    if matches!(ch, 'i' | 'l' | 'I' | 'j' | 't' | 'f' | '.' | ',' | ':' | ';' | '\'' | '!' | '|') {
+        3.2
+    } else if matches!(ch, 'm' | 'w' | 'M' | 'W') {
+        8.2
+    } else if ch.is_uppercase() {
+        6.7
+    } else if ch.is_ascii_digit() {
+        5.4
+    } else {
+        5.0
+    }
+}
+
+fn is_non_voice_margin_token(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 28 {
+        return true;
+    }
+    // Ignore les numéros de page / de mesure purs et la ponctuation isolée.
+    if !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let clean = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    matches!(
+        clean,
+        "p" | "pp"
+            | "ppp"
+            | "mp"
+            | "mf"
+            | "f"
+            | "ff"
+            | "fff"
+            | "fp"
+            | "sf"
+            | "sfz"
+            | "rfz"
+            | "cresc"
+            | "dim"
+            | "rit"
+            | "rall"
+            | "accel"
+            | "a"
+            | "fine"
+            | "dc"
+            | "ds"
+    ) && !matches!(trimmed, "A" | "A." | "S" | "S." | "T" | "T." | "B" | "B.")
+}
+
+/// Extrait les étiquettes de pupitres imprimées dans la marge gauche de chaque portée depuis la
+/// couche texte vectorielle du PDF (ex. `Soli`, `Soprano`/`S.`, `Alto 1`/`A1`, `Ténor`/`T.`, `Basse`/`B.`).
+/// Retourne `None` pour les portées sans texte vectoriel (scans/photos).
+fn extract_staff_labels_from_pdf_page(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    staves: &[DetectedStaff],
+    img_width: u32,
+    img_height: u32,
+) -> Vec<Option<String>> {
+    if staves.is_empty() || img_width == 0 || img_height == 0 {
+        return Vec::new();
+    }
+    let (page_w, page_h) = page.base_dimensions();
+    if page_w <= 1.0 || page_h <= 1.0 {
+        return vec![None; staves.len()];
+    }
+
+    let mut spans: Vec<PdfTextSpan> = Vec::new();
+    if let Some(stream) = page.page_stream() {
+        extract_stream_text_spans(
+            stream,
+            page.resources(),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            page_h,
+            0,
+            &mut spans,
+        );
+    }
+    let text_spans: Vec<PdfTextSpan> = spans
+        .into_iter()
+        .filter(|sp| !sp.is_music_font && !sp.text.trim().is_empty())
+        .collect();
+    if text_spans.is_empty() {
+        return vec![None; staves.len()];
+    }
+
+    let iw = img_width as f32;
+    let ih = img_height as f32;
+    let mut labels = Vec::with_capacity(staves.len());
+
+    for st in staves {
+        let x_limit_norm = (st.x_min as f32 / iw) + 0.004;
+        let y_top_norm = st.y_top as f32 / ih;
+        let y_bot_norm = st.y_bottom as f32 / ih;
+        let y_mid_norm = (y_top_norm + y_bot_norm) * 0.5;
+        let staff_h_norm = (y_bot_norm - y_top_norm).max(0.018);
+
+        let y_lo = (y_top_norm - staff_h_norm * 0.55).max(0.0);
+        let y_hi = (y_bot_norm + staff_h_norm * 0.75).min(1.0);
+
+        let mut cand: Vec<&PdfTextSpan> = text_spans
+            .iter()
+            .filter(|sp| {
+                let xn = sp.x / page_w;
+                let yn = sp.y_from_top / page_h;
+                xn >= 0.0 && xn < x_limit_norm && yn >= y_lo && yn <= y_hi
+            })
+            .collect();
+
+        if cand.is_empty() {
+            labels.push(None);
+            continue;
+        }
+
+        // Regroupe en lignes horizontales (`|dy| <= 6 pt`).
+        cand.sort_by(|a, b| {
+            a.y_from_top
+                .partial_cmp(&b.y_from_top)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut lines: Vec<(f32, Vec<&PdfTextSpan>)> = Vec::new();
+        for sp in cand {
+            if let Some((ly, grp)) = lines.last_mut() {
+                if (sp.y_from_top - *ly).abs() <= 6.0 {
+                    grp.push(sp);
+                    continue;
+                }
+            }
+            lines.push((sp.y_from_top, vec![sp]));
+        }
+
+        // Reconstruit chaque ligne de gauche à droite en préservant les espaces réels (ex. `Alto 1`).
+        let mut rendered_lines: Vec<(f32, String)> = Vec::new();
+        for (ly, mut grp) in lines {
+            grp.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            let mut text = String::new();
+            let mut prev_end_x: Option<f32> = None;
+            for sp in grp {
+                let piece = sp.text.trim();
+                if piece.is_empty() {
+                    continue;
+                }
+                if let Some(end_x) = prev_end_x {
+                    if sp.x - end_x > 2.2 && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                }
+                text.push_str(piece);
+                let adv: f32 = piece.chars().map(estimate_label_char_advance_pt).sum();
+                prev_end_x = Some(sp.x + adv);
+            }
+            let cleaned = text.trim().to_string();
+            if !cleaned.is_empty() {
+                rendered_lines.push((ly / page_h, cleaned));
+            }
+        }
+
+        // Si deux lignes proches constituent un nom sur deux lignes (ex. `"Alto"` + `"1"`), les joint.
+        let best_label = if rendered_lines.len() == 2
+            && (rendered_lines[1].0 - rendered_lines[0].0).abs() <= staff_h_norm * 0.9
+            && !is_non_voice_margin_token(&format!(
+                "{} {}",
+                rendered_lines[0].1, rendered_lines[1].1
+            ))
+        {
+            Some(format!("{} {}", rendered_lines[0].1, rendered_lines[1].1))
+        } else {
+            rendered_lines
+                .into_iter()
+                .filter(|(_, txt)| !is_non_voice_margin_token(txt))
+                .min_by(|(ya, _), (yb, _)| {
+                    (ya - y_mid_norm)
+                        .abs()
+                        .partial_cmp(&(yb - y_mid_norm).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(_, txt)| txt)
+        };
+
+        labels.push(best_label);
+    }
+
+    labels
+}
+
+fn normalize_voice_label_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = true;
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'à' | 'â' | 'ä' | 'À' | 'Â' | 'Ä' => 'a',
+            'î' | 'ï' | 'Î' | 'Ï' => 'i',
+            'ô' | 'ö' | 'Ô' | 'Ö' => 'o',
+            'ù' | 'û' | 'ü' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            c => c.to_ascii_lowercase(),
+        };
+        if mapped.is_ascii_alphanumeric() {
+            out.push(mapped);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Décompose une étiquette de pupitre (ex. `Alto 1`, `A1`, `S.`, `Soli`, `Ténor`, `B.`)
+/// en `(forme_normalisée, famille_chorale, numéro_de_voix_optionnel)`.
+fn parse_voice_label_identity(raw: &str) -> (String, Option<&'static str>, Option<u8>) {
+    let norm = normalize_voice_label_ascii(raw);
+    if norm.is_empty() {
+        return (norm, None, None);
+    }
+
+    let mut num: Option<u8> = None;
+    let mut stem = norm.clone();
+
+    // Extrait un éventuel chiffre final collé ou séparé (`a1`, `alto 2`, `soprano ii`).
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.len() >= 2 {
+        let last = *tokens.last().unwrap();
+        let parsed_n = match last {
+            "1" | "i" => Some(1),
+            "2" | "ii" => Some(2),
+            "3" | "iii" => Some(3),
+            "4" | "iv" => Some(4),
+            _ => None,
+        };
+        if let Some(n) = parsed_n {
+            num = Some(n);
+            stem = tokens[..tokens.len() - 1].join(" ");
+        }
+    } else if tokens.len() == 1 {
+        let tok = tokens[0];
+        if let Some(last_ch) = tok.chars().last() {
+            if matches!(last_ch, '1'..='4') && tok.len() >= 2 {
+                let prefix = &tok[..tok.len() - 1];
+                if prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+                    num = Some((last_ch as u8) - b'0');
+                    stem = prefix.to_string();
+                }
+            }
+        }
+    }
+
+    let compact_stem = stem.replace(' ', "");
+    let family = match compact_stem.as_str() {
+        "solo" | "soli" | "sol" | "soliste" | "solistes" | "lead" | "chanteur" | "chanteuse" => {
+            Some("solo")
+        }
+        "s" | "sop" | "sopr" | "soprano" | "sopranos" | "sopran" => Some("soprano"),
+        "ms" | "mez" | "mezzo" | "mezzosoprano" => Some("mezzo"),
+        "a" | "alt" | "alto" | "altos" | "contralto" | "c" => Some("alto"),
+        "t" | "ten" | "tenor" | "tenors" => Some("tenor"),
+        "bar" | "bary" | "baryton" | "baritone" | "baritones" => Some("baritone"),
+        "b" | "bas" | "bass" | "basse" | "basses" => Some("bass"),
+        "choeur" | "choir" | "ch" | "tutti" => Some("choir"),
+        "piano" | "pno" | "acc" | "accompagnement" => Some("piano"),
+        _ => None,
+    };
+
+    (norm, family, num)
+}
+
+fn voice_label_match_score(staff_label: &str, canonical_labels: &[String]) -> i32 {
+    if canonical_labels.is_empty() {
+        return 0;
+    }
+    let (s_norm, s_fam, s_num) = parse_voice_label_identity(staff_label);
+    if s_norm.is_empty() {
+        return 0;
+    }
+    let mut best = i32::MIN;
+    for canon in canonical_labels {
+        let (c_norm, c_fam, c_num) = parse_voice_label_identity(canon);
+        if c_norm.is_empty() {
+            continue;
+        }
+        let sc = if s_norm == c_norm {
+            500
+        } else if let (Some(sf), Some(cf)) = (s_fam, c_fam) {
+            if sf == cf {
+                match (s_num, c_num) {
+                    (a, b) if a == b => 450,
+                    (Some(_), Some(_)) => -350,
+                    _ => 120,
+                }
+            } else {
+                -350
+            }
+        } else if s_num == c_num && (c_norm.starts_with(&s_norm) || s_norm.starts_with(&c_norm)) {
+            240
+        } else {
+            -120
+        };
+        if sc > best {
+            best = sc;
+        }
+    }
+    if best == i32::MIN {
+        0
+    } else {
+        best
+    }
+}
+
+fn collect_canonical_voice_labels(pages: &[RasterizedPage], voice_count: usize) -> Vec<Vec<String>> {
+    let mut labels_per_voice: Vec<Vec<String>> = vec![Vec::new(); voice_count];
+    if voice_count == 0 {
+        return labels_per_voice;
+    }
+    for page in pages {
+        for sys in &page.systems {
+            if sys.len() != voice_count {
+                continue;
+            }
+            for (slot, &staff_idx) in sys.iter().enumerate() {
+                if let Some(Some(lbl)) = page.staff_labels.get(staff_idx) {
+                    let norm = normalize_voice_label_ascii(lbl);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    let exists = labels_per_voice[slot]
+                        .iter()
+                        .any(|existing| normalize_voice_label_ascii(existing) == norm);
+                    if !exists {
+                        labels_per_voice[slot].push(lbl.clone());
+                    }
+                }
+            }
+        }
+    }
+    labels_per_voice
+}
+
+fn build_choral_parts_from_pages(pages: &[RasterizedPage], voice_count: usize) -> Vec<PartConfig> {
+    let mut parts = build_choral_parts(voice_count);
+    let canonical = collect_canonical_voice_labels(pages, voice_count);
+    for (idx, part) in parts.iter_mut().enumerate() {
+        if let Some(cands) = canonical.get(idx) {
+            // Préfère le nom complet le plus explicite (ex. `Soprano` plutôt que `S.`, `Alto 1` plutôt que `A1`).
+            if let Some(best) = cands.iter().max_by_key(|s| {
+                let no_dot = if s.ends_with('.') { 0usize } else { 4usize };
+                s.chars().count() + no_dot
+            }) {
+                part.label = best.trim().to_string();
+            }
+        }
+    }
+    parts
 }
 
 fn build_choral_parts(voice_count: usize) -> Vec<PartConfig> {
@@ -6597,22 +7125,25 @@ fn enumerate_increasing_voice_combos(
     }
 }
 
-/// Associe les `k` portées d'un système (éventuellement partiel lors d'entrées progressives de
-/// voix, ex. `[S]`, `[S, T]`, `[S, A, T]` dans un chœur SATB) à une sous-suite strictement
-/// croissante de pupitres canoniques `0 <= v_0 < ... < v_{k-1} < voice_count`.
+/// Associe les `k` portées d'un système (éventuellement partiel lorsque des voix sont tacets ou
+/// masquées, ex. `[S, A1, A2, T, B]` sans `Soli`, `[T, B]`, ou entrées progressives `[S]`, `[S, T]`)
+/// à une sous-suite strictement croissante de pupitres canoniques `0 <= v_0 < ... < v_{k-1} < voice_count`.
 ///
 /// Critères par ordre de priorité :
-/// 1. Correspondance exacte de clef (`G2`, `G2_8vb`, `F4`) avec la clef canonique du pupitre
-///    (permet par ex. d'identifier `[S, T]` sur un système à 2 portées `[G2, G2_8vb]` au lieu de `[S, A]`).
-/// 2. Continuité d'entrée progressive avec le système précédent (une voix entrée reste active).
-/// 3. Préférence naturelle des voix supérieures en cas d'égalité stricte (ex. Soprano avant Alto).
+/// 1. Correspondance d'étiquette de marge gauche du PDF (`Soli`, `S.`/`Soprano`, `A1`/`Alto 1`, `A2`/`Alto 2`, `T.`/`Ténor`, `B.`/`Basse`).
+/// 2. Correspondance exacte de clef (`G2`, `G2_8vb`, `F4`) avec la clef canonique du pupitre.
+/// 3. Continuité des voix qui chantaient réellement (avec notes, et pas uniquement des silences) au système précédent.
+/// 4. Préférence naturelle des voix supérieures uniquement en cas d'égalité stricte.
 fn assign_system_staves_to_voices(
     staff_clefs: &[Option<String>],
     canonical_clefs: &[Option<String>],
+    staff_labels: &[Option<String>],
+    canonical_labels: &[Vec<String>],
     prev_active_voices: Option<&[bool]>,
+    prev_singing_voices: Option<&[bool]>,
     voice_count: usize,
 ) -> Vec<usize> {
-    let k = staff_clefs.len();
+    let k = staff_clefs.len().max(staff_labels.len());
     if k == 0 || voice_count == 0 {
         return Vec::new();
     }
@@ -6630,8 +7161,14 @@ fn assign_system_staves_to_voices(
     for combo in combos {
         let mut score = 0i32;
         for (slot, &v) in combo.iter().enumerate() {
+            if let (Some(sl), Some(cl)) = (
+                staff_labels.get(slot).and_then(|o| o.as_deref()),
+                canonical_labels.get(v),
+            ) {
+                score += voice_label_match_score(sl, cl);
+            }
             if let (Some(sc), Some(cc)) = (
-                staff_clefs[slot].as_deref(),
+                staff_clefs.get(slot).and_then(|o| o.as_deref()),
                 canonical_clefs.get(v).and_then(|c| c.as_deref()),
             ) {
                 if sc == cc {
@@ -6642,11 +7179,16 @@ fn assign_system_staves_to_voices(
                     score -= 80;
                 }
             }
-            if prev_active_voices
+            if prev_singing_voices
                 .and_then(|prev| prev.get(v).copied())
                 .unwrap_or(false)
             {
-                score += 20;
+                score += 35;
+            } else if prev_active_voices
+                .and_then(|prev| prev.get(v).copied())
+                .unwrap_or(false)
+            {
+                score += 12;
             }
             score += ((voice_count - v) as i32) * 3;
         }
@@ -6659,11 +7201,30 @@ fn assign_system_staves_to_voices(
     best_combo.unwrap_or_else(|| (0..k).collect())
 }
 
-/// Harmonise les affectations voix/système (en cas d'entrées progressives), les clefs (par pupitre
-/// à travers la partition) et les armures (par système entre toutes les voix, tout en préservant
-/// les vraies modulations en cours de morceau) AVANT la passe de correction pixel des hauteurs.
+/// Harmonise les affectations voix/système (en cas d'entrées progressives ou portées masquées),
+/// les clefs (par pupitre à travers la partition) et les armures (par système entre toutes les voix,
+/// tout en préservant les vraies modulations en cours de morceau) AVANT la passe pixel des hauteurs.
 fn reconcile_score_clefs_and_keys(
     all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
+    voice_count: usize,
+) -> ScoreReconciliationPlan {
+    let empty_sys_labels: Vec<Vec<Option<String>>> = all_systems
+        .iter()
+        .map(|sys| vec![None; sys.len()])
+        .collect();
+    let empty_canon: Vec<Vec<String>> = vec![Vec::new(); voice_count];
+    reconcile_score_clefs_and_keys_with_labels(
+        all_systems,
+        &empty_sys_labels,
+        &empty_canon,
+        voice_count,
+    )
+}
+
+fn reconcile_score_clefs_and_keys_with_labels(
+    all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
+    system_staff_labels: &[Vec<Option<String>>],
+    canonical_voice_labels: &[Vec<String>],
     voice_count: usize,
 ) -> ScoreReconciliationPlan {
     if all_systems.is_empty() || voice_count == 0 {
@@ -6714,24 +7275,42 @@ fn reconcile_score_clefs_and_keys(
     // 1b. Affecte les portées de chaque système aux pupitres canoniques AVANT toute réécriture de clef.
     let mut system_voice_assignments: Vec<Vec<usize>> = Vec::with_capacity(all_systems.len());
     let mut prev_active: Option<Vec<bool>> = None;
-    for sys in all_systems.iter() {
+    let mut prev_singing: Option<Vec<bool>> = None;
+    for (sys_idx, sys) in all_systems.iter().enumerate() {
         let staff_clefs: Vec<Option<String>> = sys
             .iter()
             .map(|st| extract_leading_header(st).clef_tok)
             .collect();
+        let empty_labels: Vec<Option<String>> = Vec::new();
+        let staff_labels = system_staff_labels
+            .get(sys_idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&empty_labels);
         let assignment = assign_system_staves_to_voices(
             &staff_clefs,
             &voice_consensus_clef,
+            staff_labels,
+            canonical_voice_labels,
             prev_active.as_deref(),
+            prev_singing.as_deref(),
             voice_count,
         );
         let mut active_now = vec![false; voice_count];
-        for &v in &assignment {
+        let mut singing_now = vec![false; voice_count];
+        for (slot, &v) in assignment.iter().enumerate() {
             if v < voice_count {
                 active_now[v] = true;
+                let has_notes = sys
+                    .get(slot)
+                    .map(|st| st.iter().any(|s| s.rhythm.starts_with("note_")))
+                    .unwrap_or(false);
+                if has_notes {
+                    singing_now[v] = true;
+                }
             }
         }
         prev_active = Some(active_now);
+        prev_singing = Some(singing_now);
         system_voice_assignments.push(assignment);
     }
 
@@ -10483,5 +11062,132 @@ mod tests {
         assert_eq!(last_loc.page_number, 9);
         assert_eq!(last_loc.measure_number, 66);
         assert!(last_approx);
+    }
+
+    #[test]
+    fn hidden_soli_staff_keeps_soprano_alto1_alto2_aligned_by_labels_and_singing_continuity() {
+        let mk_staff = |clef: &str, with_notes: bool| -> Vec<DecodedSymbol> {
+            let mut syms = vec![
+                make_header_symbol(clef.to_string()),
+                make_header_symbol("keySignature_-5".to_string()),
+            ];
+            if with_notes {
+                syms.push(DecodedSymbol {
+                    rhythm: "note_4".to_string(),
+                    pitch: "D4".to_string(),
+                    lift: ".".to_string(),
+                    position: ".".to_string(),
+                    articulation: ".".to_string(),
+                    slur: ".".to_string(),
+                    attention: None,
+                });
+            } else {
+                syms.push(make_whole_rest_symbol());
+            }
+            syms.push(make_barline_symbol());
+            syms
+        };
+
+        // 1. Avec étiquettes de marge PDF (`Soli`, `Soprano`, `Alto 1`, `Alto 2`, `Ténor`, `Basse`) :
+        //    Système 1 (6 voix), Système 2 (5 voix sans Soli : `S.`, `A1`, `A2`, `T.`, `B.`),
+        //    Système 3 (2 voix : `T.`, `B.`), Système 4 (6 voix avec retour de `Soli`).
+        let mut s1 = vec![
+            mk_staff("clef_G2", false),
+            mk_staff("clef_G2", false),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2_8vb", false),
+            mk_staff("clef_F4", true),
+        ];
+        let mut s2 = vec![
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2_8vb", true),
+            mk_staff("clef_F4", true),
+        ];
+        let mut s3 = vec![
+            mk_staff("clef_G2_8vb", true),
+            mk_staff("clef_F4", true),
+        ];
+        let mut s4 = vec![
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2_8vb", true),
+            mk_staff("clef_F4", true),
+        ];
+        let mut all_sys: Vec<&mut Vec<Vec<DecodedSymbol>>> =
+            vec![&mut s1, &mut s2, &mut s3, &mut s4];
+        let sys_labels = vec![
+            vec![
+                Some("Soli".to_string()),
+                Some("Soprano".to_string()),
+                Some("Alto 1".to_string()),
+                Some("Alto 2".to_string()),
+                Some("Ténor".to_string()),
+                Some("Basse".to_string()),
+            ],
+            vec![
+                Some("S.".to_string()),
+                Some("A1".to_string()),
+                Some("A2".to_string()),
+                Some("T.".to_string()),
+                Some("B.".to_string()),
+            ],
+            vec![Some("T.".to_string()), Some("B.".to_string())],
+            vec![
+                Some("Soli".to_string()),
+                Some("S.".to_string()),
+                Some("A1".to_string()),
+                Some("A2".to_string()),
+                Some("T.".to_string()),
+                Some("B.".to_string()),
+            ],
+        ];
+        let canonical = vec![
+            vec!["Soli".to_string()],
+            vec!["Soprano".to_string(), "S.".to_string()],
+            vec!["Alto 1".to_string(), "A1".to_string()],
+            vec!["Alto 2".to_string(), "A2".to_string()],
+            vec!["Ténor".to_string(), "T.".to_string()],
+            vec!["Basse".to_string(), "B.".to_string()],
+        ];
+        let plan =
+            reconcile_score_clefs_and_keys_with_labels(&mut all_sys, &sys_labels, &canonical, 6);
+        assert_eq!(plan.system_voice_assignments[0], vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            plan.system_voice_assignments[1],
+            vec![1, 2, 3, 4, 5],
+            "S., A1, A2, T., B. doivent rester sur les voix 1..5 (sans décaler dans Soli)"
+        );
+        assert_eq!(plan.system_voice_assignments[2], vec![4, 5]);
+        assert_eq!(plan.system_voice_assignments[3], vec![0, 1, 2, 3, 4, 5]);
+
+        // 2. Même sans aucune étiquette PDF (scan photo), si Soli était au repos au système 1
+        //    alors que S, A1, A2 chantaient, le système 2 à 5 portées écarte Soli (0) et conserve 1..5.
+        let mut t1 = vec![
+            mk_staff("clef_G2", false),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2_8vb", true),
+            mk_staff("clef_F4", true),
+        ];
+        let mut t2 = vec![
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2", true),
+            mk_staff("clef_G2_8vb", true),
+            mk_staff("clef_F4", true),
+        ];
+        let mut scan_sys: Vec<&mut Vec<Vec<DecodedSymbol>>> = vec![&mut t1, &mut t2];
+        let scan_plan = reconcile_score_clefs_and_keys(&mut scan_sys, 6);
+        assert_eq!(
+            scan_plan.system_voice_assignments[1],
+            vec![1, 2, 3, 4, 5],
+            "La continuité des voix chantées doit conserver les voix actives 1..5"
+        );
     }
 }
