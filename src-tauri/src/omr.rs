@@ -6800,28 +6800,58 @@ fn reconcile_score_clefs_and_keys(
     }
 }
 
-/// Calcule par vote majoritaire le nombre consensuel de mesures d'un système SATB ainsi que
-/// les abscisses médianes des barres de mesure internes (poids 2 pour les barres visuelles du
-/// raster 300 DPI, poids 1 pour le comptage `homr` de chaque voix).
+/// Calcule par vote majoritaire le nombre consensuel de mesures d'un système choral ainsi que
+/// les abscisses médianes des barres de mesure internes.
+///
+/// - Sur un système mono-portée (ex. entrée solo Soprano), fait confiance au comptage `homr` afin
+///   qu'un trait vertical parasite (hampe longue, annotation au crayon) ne génère jamais de
+///   mesures de silence fantômes en fin de ligne.
+/// - Sur un système multi-voix, combine à poids égal (2) le comptage `homr` de chaque voix et les
+///   barres visuelles `pix_bars`, avec un bonus d'accord inter-modal (`homr` + pixels) pour éviter
+///   qu'une fausse barre visuelle sans aucun accord `homr` n'ajoute de fausses mesures à tout le chœur.
 fn compute_system_consensus_barlines(
     sys_decoded: &[Vec<DecodedSymbol>],
     sys_pix_bars: &[Vec<u32>],
 ) -> (usize, Vec<u32>) {
-    let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for bars in sys_pix_bars {
-        *votes.entry(bars.len() + 1).or_insert(0) += 2;
-    }
-    for syms in sys_decoded {
-        let c = count_decoded_measures(syms);
-        *votes.entry(c).or_insert(0) += 1;
-    }
+    let consensus_m = if sys_decoded.len() == 1 {
+        count_decoded_measures(&sys_decoded[0]).max(1)
+    } else {
+        let mut pix_counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut homr_counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut candidates: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
-    let consensus_m = votes
-        .into_iter()
-        .max_by(|(m_a, w_a), (m_b, w_b)| w_a.cmp(w_b).then_with(|| m_a.cmp(m_b)))
-        .map(|(m, _)| m)
-        .unwrap_or(1)
-        .max(1);
+        for bars in sys_pix_bars {
+            let m = bars.len() + 1;
+            *pix_counts.entry(m).or_insert(0) += 1;
+            candidates.insert(m);
+        }
+        for syms in sys_decoded {
+            let c = count_decoded_measures(syms);
+            *homr_counts.entry(c).or_insert(0) += 1;
+            candidates.insert(c);
+        }
+
+        candidates
+            .into_iter()
+            .max_by(|&m_a, &m_b| {
+                let pa = pix_counts.get(&m_a).copied().unwrap_or(0);
+                let ha = homr_counts.get(&m_a).copied().unwrap_or(0);
+                let pb = pix_counts.get(&m_b).copied().unwrap_or(0);
+                let hb = homr_counts.get(&m_b).copied().unwrap_or(0);
+
+                // Poids 2 par vote `homr`, 2 par vote `pix_bars`, +1 si accord entre les deux modalités.
+                let score_a = ha * 2 + pa * 2 + usize::from(ha > 0 && pa > 0);
+                let score_b = hb * 2 + pb * 2 + usize::from(hb > 0 && pb > 0);
+                score_a
+                    .cmp(&score_b)
+                    .then_with(|| ha.cmp(&hb))
+                    .then_with(|| m_b.cmp(&m_a))
+            })
+            .unwrap_or(1)
+            .max(1)
+    };
 
     let need_bars = consensus_m.saturating_sub(1);
     if need_bars == 0 {
@@ -7767,7 +7797,8 @@ fn detect_internal_barlines_on_staff(
             let bar_center = (run_start + x - 1) / 2;
 
             // Vérifie qu'il ne s'agit pas d'une hampe longue de note (une vraie barre de mesure
-            // n'a pas de tête de note noire collée immédiatement contre elle dans la portée).
+            // n'a pas de tête de note — pleine OU blanche creuse — collée immédiatement contre elle,
+            // y compris sur les lignes supplémentaires basses/hautes comme Ré4 ou La5).
             let mut touches_notehead = false;
             if bar_w <= 8 {
                 let side_off = (0.55 * unit).round() as i32;
@@ -7778,7 +7809,7 @@ fn detect_internal_barlines_on_staff(
                     if cx - check_rx < 0 || cx + check_rx >= w as i32 {
                         continue;
                     }
-                    for s in -2i32..=10 {
+                    for s in -4i32..=12 {
                         let cy = ((staff.y_bottom as f32) - (s as f32) * (unit * 0.5)).round() as i32;
                         if cy - check_ry < 0 || cy + check_ry >= h as i32 {
                             continue;
@@ -7797,6 +7828,16 @@ fn detect_internal_barlines_on_staff(
                         if tot > 0 && dk * 100 >= tot * 74 {
                             touches_notehead = true;
                             break 'check;
+                        }
+                        // Rejette aussi la hampe d'une blanche (`note_2` / `note_2.`) qui traverse
+                        // les 5 lignes de la portée (ex. Ré4/Do4/Mi4 avec hampe montante).
+                        for dx_try in [-2i32, 0, 2] {
+                            if evaluate_hollow_notehead_at(gray, w, h, cx + dx_try, cy, unit)
+                                .is_some()
+                            {
+                                touches_notehead = true;
+                                break 'check;
+                            }
                         }
                     }
                 }
@@ -10148,5 +10189,82 @@ mod tests {
             extract_leading_header(&sys3[1]).clef_tok.as_deref(),
             Some("clef_G2_8vb")
         );
+    }
+
+    #[test]
+    fn internal_barlines_ignore_hollow_half_note_stem_and_solo_system_avoids_phantom_rests() {
+        let w = 900usize;
+        let h = 160usize;
+        let mut gray = vec![255u8; w * h];
+        let line_ys = vec![34u32, 50, 66, 82, 98]; // unit = 16 px
+        for &ly in &line_ys {
+            for x in 40..860 {
+                gray[(ly as usize) * w + x] = 20;
+            }
+        }
+        let staff = DetectedStaff {
+            x_min: 40,
+            x_max: 860,
+            y_top: 34,
+            y_bottom: 98,
+            line_ys: line_ys.clone(),
+        };
+
+        // Dessine une blanche creuse Ré4 (`s = -1`, `cy = 98 + 8 = 106`) centrée en `cx = 310`
+        // avec une longue hampe montante à `x = 319` traversant les 5 lignes (`y = 34..=106`).
+        let cx = 310i32;
+        let cy = 106i32;
+        let rx = 9.0_f32;
+        let ry = 6.5_f32;
+        for y in (cy - 9)..=(cy + 9) {
+            for x in (cx - 11)..=(cx + 11) {
+                let nx = (x - cx) as f32 / rx;
+                let ny = (y - cy) as f32 / ry;
+                let r2 = nx * nx + ny * ny;
+                if (0.36..=1.15).contains(&r2) {
+                    gray[(y as usize) * w + (x as usize)] = 20;
+                }
+            }
+        }
+        for y in 34..=106 {
+            gray[y * w + 319] = 18;
+            gray[y * w + 320] = 18;
+        }
+
+        // Deux vraies barres de mesure propres à `x = 500` et `x = 700`.
+        for &bx in &[500usize, 700usize] {
+            for y in 34..=98 {
+                gray[y * w + bx] = 15;
+                gray[y * w + bx + 1] = 15;
+            }
+        }
+
+        let bars = detect_internal_barlines_on_staff(&gray, w as u32, h as u32, &staff);
+        assert_eq!(
+            bars.len(),
+            2,
+            "La hampe d'une blanche creuse Ré4 ne doit pas être détectée comme barre interne : {bars:?}"
+        );
+        assert!((bars[0] as i32 - 500).abs() <= 2);
+        assert!((bars[1] as i32 - 700).abs() <= 2);
+
+        // Sur un système mono-portée (ex. Soprano solo mes. 1-7), un bruit de barres visuelles
+        // (ex. 8 barres -> 9 mesures) ne doit pas imposer 2 mesures de silences fantômes face aux 7 mesures `homr`.
+        let mut solo_syms = Vec::new();
+        for _ in 0..7 {
+            solo_syms.push(DecodedSymbol {
+                rhythm: "note_2.".to_string(),
+                pitch: "F4".to_string(),
+                lift: "#".to_string(),
+                position: ".".to_string(),
+                articulation: ".".to_string(),
+                slur: ".".to_string(),
+                attention: None,
+            });
+            solo_syms.push(make_barline_symbol());
+        }
+        let noisy_pix = vec![vec![150, 250, 350, 450, 550, 650, 720, 790]];
+        let (cons_m, _) = compute_system_consensus_barlines(&[solo_syms], &noisy_pix);
+        assert_eq!(cons_m, 7, "Le système solo doit conserver ses 7 mesures réelles");
     }
 }
