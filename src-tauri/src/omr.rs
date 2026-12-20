@@ -2444,6 +2444,57 @@ fn summarize_editable_events(events: &[EditableMeasureEvent]) -> String {
         .join(" · ")
 }
 
+fn count_part_measures_in_musicxml(musicxml: &str, part_id: &str) -> usize {
+    let needle = format!("<part id=\"{part_id}\"");
+    let Some(start) = musicxml.find(&needle) else {
+        return 0;
+    };
+    let rest = &musicxml[start..];
+    let body = rest.split("</part>").next().unwrap_or(rest);
+    body.matches("<measure ").count()
+}
+
+/// Résout la localisation `(page, staff, measure_in_staff)` d'une mesure dans `omr_map` :
+/// 1. Correspondance exacte `(part_id, measure_number)` en priorité.
+/// 2. Repli ancré en fin/proportionnel si l'archive `.choral` est ancienne (sans `omr_map.json`)
+///    et que la carte reconstruite présente un léger décalage de ±1–2 mesures (ex. mesure 67/67
+///    ancrée sur la dernière mesure du PDF).
+fn resolve_measure_location_in_map(
+    omr_map: &OmrMeasureMap,
+    part_id: &str,
+    measure_number: usize,
+    total_xml_measures: usize,
+) -> Option<(OmrMeasureLocation, bool)> {
+    if let Some(exact) = omr_map
+        .locations
+        .iter()
+        .find(|l| l.part_id == part_id && l.measure_number == measure_number)
+    {
+        return Some((exact.clone(), false));
+    }
+
+    let mut part_locs: Vec<&OmrMeasureLocation> = omr_map
+        .locations
+        .iter()
+        .filter(|l| l.part_id == part_id)
+        .collect();
+    if part_locs.is_empty() {
+        return None;
+    }
+    part_locs.sort_by_key(|l| l.measure_number);
+
+    if total_xml_measures > 0 && measure_number >= total_xml_measures {
+        return Some(((*part_locs.last().unwrap()).clone(), true));
+    }
+    if measure_number <= 1 {
+        return Some((part_locs[0].clone(), true));
+    }
+
+    let denom = total_xml_measures.max(measure_number).max(1);
+    let idx = ((measure_number - 1) * part_locs.len() / denom).min(part_locs.len() - 1);
+    Some((part_locs[idx].clone(), true))
+}
+
 /// Ré-analyse localement une seule mesure pointée par l'utilisateur à très haute résolution
 /// (`500 DPI`) via 4 passes multi-paramètres (zoom mesure + portée entière + masquage paroles
 /// + contraste adaptatif), et retourne le crop PDF haute définition ainsi que les meilleurs
@@ -2459,18 +2510,14 @@ pub fn reanalyze_measure_in_project(
     let payload = load_project(project_path)?;
     let ctx = extract_editable_measure_from_musicxml(&payload.musicxml, part_id, measure_number)?;
     let time_sig = (ctx.time_beats, ctx.time_beat_type);
+    let total_xml_measures = count_part_measures_in_musicxml(&payload.musicxml, part_id);
 
-    let mut warnings = Vec::new();
-    let Some(pdf_bytes) = read_project_source_pdf(project_path)? else {
-        warnings.push(
-            "Aucun PDF source n'est embarqué dans cette partition : seule l'édition manuelle est disponible."
-                .to_string(),
-        );
-        return Ok(OmrReanalyzeMeasureResult {
+    let make_manual_only_result =
+        |warnings: Vec<String>, page_number: Option<usize>| OmrReanalyzeMeasureResult {
             part_id: part_id.to_string(),
             measure_number,
-            page_number: None,
-            clef: ctx.clef_token,
+            page_number,
+            clef: ctx.clef_token.clone(),
             key_fifths: ctx.key_fifths,
             time_beats: ctx.time_beats,
             time_beat_type: ctx.time_beat_type,
@@ -2479,84 +2526,142 @@ pub fn reanalyze_measure_in_project(
             detected_time_beats: None,
             detected_time_beat_type: None,
             crop_image_data_url: None,
-            current_events: ctx.events,
+            current_events: ctx.events.clone(),
             candidates: Vec::new(),
             elapsed_ms: started.elapsed().as_millis() as u64,
             warnings,
-        });
+        };
+
+    let mut warnings = Vec::new();
+    let Some(pdf_bytes) = read_project_source_pdf(project_path)? else {
+        warnings.push(
+            "Aucun PDF source n'est embarqué dans cette partition : seule l'édition manuelle est disponible."
+                .to_string(),
+        );
+        return Ok(make_manual_only_result(warnings, None));
     };
 
     let settings = load_omr_settings(data_dir);
     let (models_dir, _) = resolve_models_dir_for_profile(data_dir, settings.model_profile);
     if !has_valid_homr_weights(&models_dir) {
-        return Err(
-            "Les modèles ONNX OMR ne sont pas installés. Téléchargez-les depuis la fenêtre d'import PDF."
+        warnings.push(
+            "Les modèles ONNX OMR ne sont pas installés : édition manuelle disponible."
                 .to_string(),
         );
+        return Ok(make_manual_only_result(warnings, None));
     }
 
     // 1. Résout la localisation exacte `(page, staff, measure_in_staff)` via `omr_map.json`
-    //    (ou la reconstruit automatiquement à 220 DPI pour les `.choral` déjà existants).
+    //    (ou la reconstruit automatiquement pour les `.choral` plus anciens, en testant le mode
+    //    alternatif si le compte de mesures diverge du MusicXML).
+    let mut effective_curved_mode = settings.curved_scan_mode;
     let omr_map = match read_project_omr_map(project_path)? {
         Some(m) if !m.locations.is_empty() => m,
         _ => {
             let quick_pages = rasterize_and_analyze_pdf_bytes_with_options(
                 &pdf_bytes,
-                220,
+                260,
                 4,
-                settings.curved_scan_mode,
+                effective_curved_mode,
                 &mut |_| {},
             )?;
-            build_omr_measure_map_from_pages(&quick_pages, &payload.meta.parts)
+            let mut best_map = build_omr_measure_map_from_pages(&quick_pages, &payload.meta.parts);
+            let best_cnt = best_map
+                .locations
+                .iter()
+                .filter(|l| l.part_id == part_id)
+                .count();
+            if total_xml_measures > 0 && best_cnt != total_xml_measures {
+                let alt_mode = !effective_curved_mode;
+                if let Ok(alt_pages) = rasterize_and_analyze_pdf_bytes_with_options(
+                    &pdf_bytes,
+                    260,
+                    4,
+                    alt_mode,
+                    &mut |_| {},
+                ) {
+                    let alt_map = build_omr_measure_map_from_pages(&alt_pages, &payload.meta.parts);
+                    let alt_cnt = alt_map
+                        .locations
+                        .iter()
+                        .filter(|l| l.part_id == part_id)
+                        .count();
+                    let best_diff = best_cnt.abs_diff(total_xml_measures);
+                    let alt_diff = alt_cnt.abs_diff(total_xml_measures);
+                    if alt_cnt > 0 && alt_diff < best_diff {
+                        best_map = alt_map;
+                        effective_curved_mode = alt_mode;
+                    }
+                }
+            }
+            best_map
         }
     };
 
-    let loc = omr_map
-        .locations
-        .iter()
-        .find(|l| l.part_id == part_id && l.measure_number == measure_number)
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "Impossible de localiser la mesure {measure_number} ({part_id}) dans le PDF source."
-            )
-        })?;
+    let Some((loc, is_approx)) =
+        resolve_measure_location_in_map(&omr_map, part_id, measure_number, total_xml_measures)
+    else {
+        warnings.push(format!(
+            "Impossible de localiser la mesure {measure_number} ({part_id}) dans le PDF source : édition manuelle disponible."
+        ));
+        return Ok(make_manual_only_result(warnings, None));
+    };
+    if is_approx {
+        warnings.push(
+            "Localisation ajustée sur le PDF source (archive sans carte des mesures) — vérifiez l'aperçu PDF ci-dessous."
+                .to_string(),
+        );
+    }
 
     // 2. Super-résolution ciblée : rastérise UNIQUEMENT cette page à 500 DPI (+ deskew/dewarp).
-    let page500 = rasterize_single_page_number_from_pdf(
+    let mut page500 = rasterize_single_page_number_from_pdf(
         &pdf_bytes,
         loc.page_number,
         500,
-        settings.curved_scan_mode,
+        effective_curved_mode,
     )?;
     if page500.staves.is_empty() {
-        return Err(format!(
-            "Aucune portée détectée sur la page {} à 500 DPI.",
+        if let Ok(alt_page) = rasterize_single_page_number_from_pdf(
+            &pdf_bytes,
+            loc.page_number,
+            500,
+            !effective_curved_mode,
+        ) {
+            if !alt_page.staves.is_empty() {
+                page500 = alt_page;
+            }
+        }
+    }
+    if page500.staves.is_empty() {
+        warnings.push(format!(
+            "Aucune portée détectée sur la page {} à 500 DPI : édition manuelle disponible.",
             loc.page_number
         ));
+        return Ok(make_manual_only_result(warnings, Some(loc.page_number)));
     }
 
-    // Retrouve la portée correspondante (par indice ou ordonnée normalisée la plus proche).
-    let staff_idx = if loc.staff_index < page500.staves.len() {
-        let st = &page500.staves[loc.staff_index];
-        let y_norm = st.y_top as f32 / (page500.height as f32).max(1.0);
-        if (y_norm - loc.y_top_norm).abs() <= 0.05 {
-            loc.staff_index
-        } else {
-            page500
-                .staves
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da = ((a.y_top as f32 / page500.height as f32) - loc.y_top_norm).abs();
-                    let db = ((b.y_top as f32 / page500.height as f32) - loc.y_top_norm).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        }
+    // Retrouve la portée correspondante (par indice si cohérent, sinon ordonnée normalisée la plus proche).
+    let staff_idx = if loc.staff_index < page500.staves.len()
+        && ((page500.staves[loc.staff_index].y_top as f32 / (page500.height as f32).max(1.0))
+            - loc.y_top_norm)
+            .abs()
+            <= 0.05
+    {
+        loc.staff_index
     } else {
-        0
+        page500
+            .staves
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = ((a.y_top as f32 / (page500.height as f32).max(1.0)) - loc.y_top_norm)
+                    .abs();
+                let db = ((b.y_top as f32 / (page500.height as f32).max(1.0)) - loc.y_top_norm)
+                    .abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
     };
     let staff = &page500.staves[staff_idx];
 
@@ -10266,5 +10371,41 @@ mod tests {
         let noisy_pix = vec![vec![150, 250, 350, 450, 550, 650, 720, 790]];
         let (cons_m, _) = compute_system_consensus_barlines(&[solo_syms], &noisy_pix);
         assert_eq!(cons_m, 7, "Le système solo doit conserver ses 7 mesures réelles");
+    }
+
+    #[test]
+    fn resolve_measure_location_anchors_final_measure_when_legacy_map_is_one_short() {
+        let map = OmrMeasureMap {
+            locations: (1..=66)
+                .map(|m| OmrMeasureLocation {
+                    part_id: "P1".to_string(),
+                    measure_number: m,
+                    page_number: if m >= 64 { 9 } else { 2 },
+                    system_index: 2,
+                    staff_index: 8,
+                    measure_in_staff: (m - 1) % 4,
+                    total_measures_in_staff: 4,
+                    x0_norm: 0.72,
+                    x1_norm: 0.94,
+                    y_top_norm: 0.68,
+                    y_bottom_norm: 0.71,
+                    clef: "clef_G2".to_string(),
+                    key_fifths: 3,
+                    time_beats: 4,
+                    time_beat_type: 4,
+                })
+                .collect(),
+        };
+
+        let (exact_loc, exact_approx) =
+            resolve_measure_location_in_map(&map, "P1", 66, 67).expect("M66 found");
+        assert_eq!(exact_loc.measure_number, 66);
+        assert!(!exact_approx);
+
+        let (last_loc, last_approx) =
+            resolve_measure_location_in_map(&map, "P1", 67, 67).expect("M67 anchored to last");
+        assert_eq!(last_loc.page_number, 9);
+        assert_eq!(last_loc.measure_number, 66);
+        assert!(last_approx);
     }
 }
