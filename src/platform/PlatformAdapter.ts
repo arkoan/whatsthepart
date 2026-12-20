@@ -8,6 +8,7 @@ import type {
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
+  OmrMeasureMap,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
@@ -44,6 +45,7 @@ export interface PlatformAdapter {
     path: string,
     showGuides?: boolean,
   ): Promise<SourcePdfPagePreview[]>;
+  getProjectMeasureMap(path: string): Promise<OmrMeasureMap | null>;
   omrReanalyzeMeasure(
     path: string,
     partId: string,

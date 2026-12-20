@@ -21,6 +21,7 @@ import type {
   MixMode,
   NoteEntry,
   OmrImportResult,
+  OmrMeasureMap,
   PartConfig,
   ProjectMeta,
   ProjectPayload,
@@ -89,6 +90,7 @@ export default function App() {
   const [sourcePdfPages, setSourcePdfPages] = useState<SourcePdfPagePreview[]>(
     [],
   );
+  const [measureMap, setMeasureMap] = useState<OmrMeasureMap | null>(null);
   const [showRasterGuides, setShowRasterGuides] = useState<boolean>(true);
 
   const [touchMode, setTouchMode] = useState<TouchMode>("ear");
@@ -118,10 +120,11 @@ export default function App() {
     },
   });
 
-  // Charge les pages rasterisées du `source.pdf` embarqué si le projet .choral en contient un.
+  // Charge les pages rasterisées du `source.pdf` et la carte des mesures (`omr_map.json`).
   useEffect(() => {
     if (!activeProjectPath) {
       setSourcePdfPages([]);
+      setMeasureMap(null);
       return;
     }
     let cancelled = false;
@@ -135,6 +138,19 @@ export default function App() {
       .catch(() => {
         if (!cancelled) {
           setSourcePdfPages([]);
+        }
+      });
+
+    void adapter
+      .getProjectMeasureMap(activeProjectPath)
+      .then((map) => {
+        if (!cancelled) {
+          setMeasureMap(map);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMeasureMap(null);
         }
       });
 
@@ -778,6 +794,14 @@ export default function App() {
         activeScoreId={activeScoreId}
         keepMyVoice={keepMyVoice}
         preferredVoiceLabel={preferredVoice?.label ?? null}
+        mixerSlot={
+          <MixerPanel
+            parts={meta.parts}
+            isCollapsed={isMixerCollapsed}
+            onToggleCollapse={() => setIsMixerCollapsed((c) => !c)}
+            onUpdatePart={(partId, patch) => void handleUpdatePart(partId, patch)}
+          />
+        }
         onClose={() => setIsSidebarOpen(false)}
         onSelectBook={setActiveBookId}
         onSelectItem={(item) => void openBookItem(item)}
@@ -800,6 +824,7 @@ export default function App() {
       <main className="workspace-main">
         <TransportBar
           title={meta.title}
+          isSidebarOpen={isSidebarOpen}
           isPlaying={tempo.isRunning}
           bpm={tempo.bpm}
           transposition={meta.transposition_semitones}
@@ -852,13 +877,6 @@ export default function App() {
           onChangeTransposition={(st) => void handleChangeTransposition(st)}
         />
 
-        <MixerPanel
-          parts={meta.parts}
-          isCollapsed={isMixerCollapsed}
-          onToggleCollapse={() => setIsMixerCollapsed((c) => !c)}
-          onUpdatePart={(partId, patch) => void handleUpdatePart(partId, patch)}
-        />
-
         <ScoreViewer
           pages={svgPages}
           parts={meta.parts}
@@ -871,6 +889,7 @@ export default function App() {
           verovioVersion={verovioVersion}
           continuousMode={continuousMode}
           sourcePdfPages={sourcePdfPages}
+          measureMap={measureMap}
           showRasterGuides={showRasterGuides}
           onToggleContinuousMode={setContinuousMode}
           onToggleRasterGuides={setShowRasterGuides}

@@ -10,6 +10,7 @@ import type {
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
+  OmrMeasureMap,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
@@ -73,6 +74,10 @@ export class TauriAdapter implements PlatformAdapter {
       path,
       showGuides,
     });
+  }
+
+  async getProjectMeasureMap(path: string): Promise<OmrMeasureMap | null> {
+    return invoke<OmrMeasureMap | null>("get_project_measure_map", { path });
   }
 
   async omrReanalyzeMeasure(

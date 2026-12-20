@@ -9,6 +9,7 @@ import type {
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
+  OmrMeasureMap,
   OmrModelDownloadEvent,
   OmrModelProfile,
   OmrProgressEvent,
@@ -413,6 +414,10 @@ export class WebAdapter implements PlatformAdapter {
     _showGuides = false,
   ): Promise<SourcePdfPagePreview[]> {
     return [];
+  }
+
+  async getProjectMeasureMap(_path: string): Promise<OmrMeasureMap | null> {
+    return null;
   }
 
   async omrReanalyzeMeasure(

@@ -17,10 +17,10 @@ use crate::audio::AudioEngine;
 use crate::gdrive::GDriveClient;
 use crate::models::{
     BookPayload, BookSummary, DriveFileItem, DriveRole, EditableMeasureEvent,
-    MeasureAttributeOverride, MixMode, OmrHardwareMode, OmrImportResult, OmrModelProfile,
-    OmrReanalyzeMeasureResult, OmrReanalyzeOptions, OmrSettings, OmrStatus, PartConfig,
-    ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote, TransportAction,
-    TransportState,
+    MeasureAttributeOverride, MixMode, OmrHardwareMode, OmrImportResult, OmrMeasureMap,
+    OmrModelProfile, OmrReanalyzeMeasureResult, OmrReanalyzeOptions, OmrSettings, OmrStatus,
+    PartConfig, ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote,
+    TransportAction, TransportState,
 };
 
 pub struct AppState {
@@ -141,6 +141,14 @@ async fn get_project_source_pdf_pages(
     })
     .await
     .map_err(|err| format!("Rendu aperçu source.pdf interrompu : {err}"))?
+}
+
+#[tauri::command]
+fn get_project_measure_map(path: String) -> Result<Option<OmrMeasureMap>, String> {
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    books::read_project_omr_map(Path::new(&path))
 }
 
 #[tauri::command]
@@ -501,6 +509,7 @@ pub fn run() {
             omr_download_models,
             import_pdf,
             get_project_source_pdf_pages,
+            get_project_measure_map,
             omr_reanalyze_measure,
             replace_measure_in_project,
             load_project,

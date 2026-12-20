@@ -1,17 +1,18 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
   BookOpen,
   Download,
   Lock,
+  PanelLeftClose,
   Plus,
   Search,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import type { BookItem, BookPayload } from "../types/choral";
+import { WhatsThePartLogo } from "./WhatsThePartLogo";
 
 export interface BookSidebarProps {
   isOpen: boolean;
@@ -20,6 +21,7 @@ export interface BookSidebarProps {
   activeScoreId: string | null;
   keepMyVoice: boolean;
   preferredVoiceLabel: string | null;
+  mixerSlot?: ReactNode;
   onClose: () => void;
   onSelectBook: (bookId: string) => void;
   onSelectItem: (item: BookItem) => void;
@@ -38,6 +40,7 @@ export function BookSidebar({
   activeScoreId,
   keepMyVoice,
   preferredVoiceLabel,
+  mixerSlot,
   onClose,
   onSelectBook,
   onSelectItem,
@@ -83,173 +86,186 @@ export function BookSidebar({
   };
 
   return (
-    <aside className="book-sidebar" aria-label="Panneau latéral des Books">
+    <aside
+      className="book-sidebar"
+      aria-label="Panneau latéral Mixeur et Books"
+    >
       <div className="sidebar-header">
-        <div className="sidebar-title-row">
-          <BookOpen size={18} />
-          <h2>Books de répétition</h2>
-        </div>
+        <WhatsThePartLogo />
         <button
           type="button"
           className="icon-btn"
           onClick={onClose}
-          title="Replier le panneau"
-          aria-label="Replier le panneau des Books"
+          title="Replier le panneau latéral"
+          aria-label="Replier le panneau latéral"
         >
-          <X size={16} />
+          <PanelLeftClose size={15} />
         </button>
       </div>
 
-      <div className="sidebar-book-selector">
-        <select
-          aria-label="Sélectionner un Book"
-          value={activeBook?.book_id ?? ""}
-          onChange={(e) => onSelectBook(e.target.value)}
-        >
-          {books.map((book) => (
-            <option key={book.book_id} value={book.book_id}>
-              {book.title} ({book.items.length})
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={() => setIsCreating((prev) => !prev)}
-          title="Nouveau Book"
-          aria-label="Créer un nouveau Book"
-        >
-          <Plus size={16} />
-        </button>
-      </div>
+      {/* Mixeur compact de pupitres empilé au-dessus des morceaux */}
+      {mixerSlot}
 
-      {isCreating && (
-        <form className="sidebar-create-form" onSubmit={handleCreateSubmit}>
-          <input
-            type="text"
-            placeholder="Ex. Concert de Noël…"
-            value={newBookTitle}
-            onChange={(e) => setNewBookTitle(e.target.value)}
-            autoFocus
-          />
-          <button type="submit" className="btn-primary-sm">
-            Créer
+      <div className="sidebar-books-section">
+        <div className="sidebar-section-heading">
+          <BookOpen size={13} />
+          <span>Répertoire</span>
+        </div>
+
+        <div className="sidebar-book-selector">
+          <select
+            aria-label="Sélectionner un Book"
+            value={activeBook?.book_id ?? ""}
+            onChange={(e) => onSelectBook(e.target.value)}
+          >
+            {books.map((book) => (
+              <option key={book.book_id} value={book.book_id}>
+                {book.title} ({book.items.length})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setIsCreating((prev) => !prev)}
+            title="Nouveau Book"
+            aria-label="Créer un nouveau Book"
+          >
+            <Plus size={14} />
           </button>
-        </form>
-      )}
+        </div>
 
-      <div className="sidebar-search">
-        <Search size={14} />
-        <input
-          type="search"
-          placeholder="Filtrer par titre ou mémo…"
-          value={filterQuery}
-          onChange={(e) => setFilterQuery(e.target.value)}
-        />
-      </div>
-
-      <label className="keep-voice-toggle">
-        <input
-          type="checkbox"
-          checked={keepMyVoice}
-          onChange={(e) => onToggleKeepMyVoice(e.target.checked)}
-        />
-        <Lock size={14} />
-        <span>
-          Garder mon pupitre
-          {keepMyVoice && preferredVoiceLabel ? (
-            <strong> ({preferredVoiceLabel})</strong>
-          ) : null}
-        </span>
-      </label>
-
-      <div className="sidebar-items">
-        {!activeBook || filteredItems.length === 0 ? (
-          <p className="sidebar-empty">
-            {activeBook
-              ? "Aucun morceau ne correspond au filtre."
-              : "Créez votre premier Book pour préparer la répétition."}
-          </p>
-        ) : (
-          filteredItems.map((item, idx) => {
-            const isActive = item.score_id === activeScoreId;
-            return (
-              <div
-                key={item.score_id}
-                className={`book-item-card ${isActive ? "active" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="book-item-main"
-                  onClick={() => onSelectItem(item)}
-                >
-                  <div className="book-item-head">
-                    <span className="book-item-index">{idx + 1}.</span>
-                    <span className="book-item-title">
-                      {item.custom_label || item.score_id}
-                    </span>
-                  </div>
-                  <div className="book-item-meta">
-                    {item.override_bpm ? (
-                      <span className="meta-pill">♩ = {item.override_bpm}</span>
-                    ) : null}
-                    {item.override_transposition ? (
-                      <span className="meta-pill">
-                        {item.override_transposition > 0
-                          ? `+${item.override_transposition}`
-                          : item.override_transposition}{" "}
-                        dt
-                      </span>
-                    ) : null}
-                  </div>
-                  {item.note ? (
-                    <p className="book-item-note">{item.note}</p>
-                  ) : null}
-                </button>
-
-                <div className="book-item-actions">
-                  <button
-                    type="button"
-                    className="icon-btn-xs"
-                    disabled={idx === 0 || filterQuery.length > 0}
-                    onClick={() =>
-                      onReorderItem(activeBook.book_id, idx, -1)
-                    }
-                    title="Monter"
-                    aria-label="Monter le morceau"
-                  >
-                    <ArrowUp size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn-xs"
-                    disabled={
-                      idx === filteredItems.length - 1 || filterQuery.length > 0
-                    }
-                    onClick={() =>
-                      onReorderItem(activeBook.book_id, idx, 1)
-                    }
-                    title="Descendre"
-                    aria-label="Descendre le morceau"
-                  >
-                    <ArrowDown size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn-xs danger"
-                    onClick={() =>
-                      onRemoveItem(activeBook.book_id, item.score_id)
-                    }
-                    title="Retirer du Book"
-                    aria-label="Retirer du Book"
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              </div>
-            );
-          })
+        {isCreating && (
+          <form className="sidebar-create-form" onSubmit={handleCreateSubmit}>
+            <input
+              type="text"
+              placeholder="Ex. Concert d'été…"
+              value={newBookTitle}
+              onChange={(e) => setNewBookTitle(e.target.value)}
+              autoFocus
+            />
+            <button type="submit" className="btn-primary-sm">
+              OK
+            </button>
+          </form>
         )}
+
+        <div className="sidebar-search">
+          <Search size={12} />
+          <input
+            type="search"
+            placeholder="Filtrer les morceaux…"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+          />
+        </div>
+
+        <label className="keep-voice-toggle">
+          <input
+            type="checkbox"
+            checked={keepMyVoice}
+            onChange={(e) => onToggleKeepMyVoice(e.target.checked)}
+          />
+          <Lock size={12} />
+          <span>
+            Garder mon pupitre
+            {keepMyVoice && preferredVoiceLabel ? (
+              <strong> ({preferredVoiceLabel})</strong>
+            ) : null}
+          </span>
+        </label>
+
+        <div className="sidebar-items">
+          {!activeBook || filteredItems.length === 0 ? (
+            <p className="sidebar-empty">
+              {activeBook
+                ? "Aucun morceau ne correspond au filtre."
+                : "Créez votre premier Book."}
+            </p>
+          ) : (
+            filteredItems.map((item, idx) => {
+              const isActive = item.score_id === activeScoreId;
+              return (
+                <div
+                  key={item.score_id}
+                  className={`book-item-card ${isActive ? "active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="book-item-main"
+                    onClick={() => onSelectItem(item)}
+                  >
+                    <div className="book-item-head">
+                      <span className="book-item-index">{idx + 1}.</span>
+                      <span className="book-item-title">
+                        {item.custom_label || item.score_id}
+                      </span>
+                    </div>
+                    {(item.override_bpm || item.override_transposition) && (
+                      <div className="book-item-meta">
+                        {item.override_bpm ? (
+                          <span className="meta-pill">♩={item.override_bpm}</span>
+                        ) : null}
+                        {item.override_transposition ? (
+                          <span className="meta-pill">
+                            {item.override_transposition > 0
+                              ? `+${item.override_transposition}`
+                              : item.override_transposition}{" "}
+                            dt
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
+                    {item.note ? (
+                      <p className="book-item-note">{item.note}</p>
+                    ) : null}
+                  </button>
+
+                  <div className="book-item-actions">
+                    <button
+                      type="button"
+                      className="icon-btn-xs"
+                      disabled={idx === 0 || filterQuery.length > 0}
+                      onClick={() =>
+                        onReorderItem(activeBook.book_id, idx, -1)
+                      }
+                      title="Monter"
+                      aria-label="Monter le morceau"
+                    >
+                      <ArrowUp size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn-xs"
+                      disabled={
+                        idx === filteredItems.length - 1 ||
+                        filterQuery.length > 0
+                      }
+                      onClick={() =>
+                        onReorderItem(activeBook.book_id, idx, 1)
+                      }
+                      title="Descendre"
+                      aria-label="Descendre le morceau"
+                    >
+                      <ArrowDown size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn-xs danger"
+                      onClick={() =>
+                        onRemoveItem(activeBook.book_id, item.score_id)
+                      }
+                      title="Retirer du Book"
+                      aria-label="Retirer du Book"
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
       <div className="sidebar-footer">
@@ -259,14 +275,14 @@ export function BookSidebar({
             className="btn-secondary-sm"
             onClick={() => onExportBook(activeBook.book_id)}
           >
-            <Download size={14} />
+            <Download size={12} />
             Exporter .choralbook
           </button>
         )}
 
         {onImportChoralbookFile && (
           <label className="btn-secondary-sm file-upload-btn">
-            <Upload size={14} />
+            <Upload size={12} />
             Importer .choralbook
             <input
               type="file"

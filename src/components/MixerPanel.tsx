@@ -1,4 +1,5 @@
-import { ChevronDown, ChevronUp, Sliders } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Music2, Sliders } from "lucide-react";
 import {
   CHORAL_TIMBRE_OPTIONS,
   type MixMode,
@@ -11,21 +12,23 @@ export interface MixerPanelProps {
   onToggleCollapse: () => void;
   onUpdatePart: (
     partId: string,
-    patch: Partial<Pick<PartConfig, "label" | "mix_mode" | "octave_offset" | "gm_program">>,
+    patch: Partial<
+      Pick<PartConfig, "label" | "mix_mode" | "octave_offset" | "gm_program">
+    >,
   ) => void;
 }
 
-const MIX_MODES: Array<{ value: MixMode; label: string; short: string }> = [
-  { value: "solo", label: "Solo", short: "Solo" },
-  { value: "focus", label: "En avant", short: "Avant" },
-  { value: "normal", label: "Égal", short: "Égal" },
-  { value: "mute", label: "Muet", short: "Muet" },
+const MIX_MODES: Array<{ value: MixMode; letter: string; title: string }> = [
+  { value: "solo", letter: "S", title: "Solo — isoler cette voix" },
+  { value: "normal", letter: "E", title: "Égal — volume équilibré" },
+  { value: "mute", letter: "M", title: "Muet — couper cette voix" },
+  { value: "focus", letter: "F", title: "Fort — mettre cette voix en avant" },
 ];
 
 const OCTAVE_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: -1, label: "-1 oct" },
+  { value: -1, label: "-1" },
   { value: 0, label: "0" },
-  { value: 1, label: "+1 oct" },
+  { value: 1, label: "+1" },
 ];
 
 export function MixerPanel({
@@ -34,100 +37,163 @@ export function MixerPanel({
   onToggleCollapse,
   onUpdatePart,
 }: MixerPanelProps) {
+  const [openTimbrePartId, setOpenTimbrePartId] = useState<string | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!openTimbrePartId) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (panelRef.current && !panelRef.current.contains(event.target as Node)) {
+        setOpenTimbrePartId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpenTimbrePartId(null);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openTimbrePartId]);
+
   return (
-    <section className="mixer-panel" aria-label="Mixeur par pupitre">
+    <section
+      ref={panelRef}
+      className="sidebar-mixer-section"
+      aria-label="Mixeur par pupitre"
+    >
       <button
         type="button"
-        className="mixer-header"
+        className="sidebar-section-toggle"
         onClick={onToggleCollapse}
         aria-expanded={!isCollapsed}
       >
-        <span className="mixer-title">
-          <Sliders size={15} />
-          Mixeur chorale ({parts.length} pupitres)
+        <span className="sidebar-section-label">
+          <Sliders size={13} />
+          <span>Pupitres ({parts.length})</span>
         </span>
-        <span className="mixer-chevron">
-          {isCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
-        </span>
+        {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
       </button>
 
       {!isCollapsed && (
-        <div className="mixer-rows">
-          {parts.map((part) => (
-            <div key={part.part_id} className="mixer-row">
-              <div className="mixer-part-identity">
-                <span className="part-badge">{part.part_id}</span>
+        <div className="compact-mixer-list">
+          {parts.map((part) => {
+            const activeTimbre =
+              CHORAL_TIMBRE_OPTIONS.find((o) => o.program === part.gm_program)
+                ?.label ?? "Piano acoustique";
+            const isMenuOpen = openTimbrePartId === part.part_id;
+
+            return (
+              <div
+                key={part.part_id}
+                className={`compact-mixer-row mode-${part.mix_mode}`}
+              >
                 <input
                   type="text"
-                  className="part-label-input"
+                  className="compact-voice-input"
                   value={part.label}
+                  title={`Renommer ${part.label}`}
                   aria-label={`Nom du pupitre ${part.part_id}`}
                   onChange={(e) =>
                     onUpdatePart(part.part_id, { label: e.target.value })
                   }
                 />
-              </div>
 
-              <div
-                className="segmented-control"
-                role="group"
-                aria-label={`Mode d'écoute ${part.label}`}
-              >
-                {MIX_MODES.map((option) => (
+                <div
+                  className="semf-group"
+                  role="group"
+                  aria-label={`Mixage ${part.label}`}
+                >
+                  {MIX_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      className={`semf-btn semf-${m.value} ${
+                        part.mix_mode === m.value ? "active" : ""
+                      }`}
+                      title={m.title}
+                      aria-label={`${part.label} : ${m.title}`}
+                      onClick={() =>
+                        onUpdatePart(part.part_id, { mix_mode: m.value })
+                      }
+                    >
+                      {m.letter}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  className={`compact-oct-select ${
+                    part.octave_offset !== 0 ? "shifted" : ""
+                  }`}
+                  title={`Octaveur ${part.label} (${part.octave_offset > 0 ? `+${part.octave_offset}` : part.octave_offset} oct)`}
+                  aria-label={`Octaveur ${part.label}`}
+                  value={part.octave_offset}
+                  onChange={(e) =>
+                    onUpdatePart(part.part_id, {
+                      octave_offset: Number(e.target.value),
+                    })
+                  }
+                >
+                  {OCTAVE_OPTIONS.map((oct) => (
+                    <option key={oct.value} value={oct.value}>
+                      {oct.label}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="timbre-dropdown-wrap">
                   <button
-                    key={option.value}
                     type="button"
-                    className={`seg-btn mode-${option.value} ${
-                      part.mix_mode === option.value ? "active" : ""
-                    }`}
+                    className={`timbre-icon-btn ${isMenuOpen ? "open" : ""}`}
+                    title={`Instrument : ${activeTimbre}`}
+                    aria-label={`Choisir l'instrument pour ${part.label} (${activeTimbre})`}
+                    aria-expanded={isMenuOpen}
+                    aria-haspopup="menu"
                     onClick={() =>
-                      onUpdatePart(part.part_id, { mix_mode: option.value })
+                      setOpenTimbrePartId((prev) =>
+                        prev === part.part_id ? null : part.part_id,
+                      )
                     }
                   >
-                    {option.label}
+                    <Music2 size={12} />
                   </button>
-                ))}
-              </div>
 
-              <div
-                className="segmented-control compact"
-                role="group"
-                aria-label={`Correction d'octave ${part.label}`}
-              >
-                {OCTAVE_OPTIONS.map((oct) => (
-                  <button
-                    key={oct.value}
-                    type="button"
-                    className={`seg-btn ${
-                      part.octave_offset === oct.value ? "active" : ""
-                    }`}
-                    onClick={() =>
-                      onUpdatePart(part.part_id, { octave_offset: oct.value })
-                    }
-                  >
-                    {oct.label}
-                  </button>
-                ))}
+                  {isMenuOpen && (
+                    <div className="timbre-popover" role="menu">
+                      {CHORAL_TIMBRE_OPTIONS.map((opt) => {
+                        const selected = opt.program === part.gm_program;
+                        return (
+                          <button
+                            key={opt.program}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={selected}
+                            className={`timbre-popover-item ${
+                              selected ? "active" : ""
+                            }`}
+                            onClick={() => {
+                              onUpdatePart(part.part_id, {
+                                gm_program: opt.program,
+                              });
+                              setOpenTimbrePartId(null);
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {selected && <Check size={12} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
-
-              <select
-                className="timbre-select"
-                aria-label={`Timbre ${part.label}`}
-                value={part.gm_program}
-                onChange={(e) =>
-                  onUpdatePart(part.part_id, {
-                    gm_program: Number(e.target.value),
-                  })
-                }
-              >
-                {CHORAL_TIMBRE_OPTIONS.map((opt) => (
-                  <option key={opt.program} value={opt.program}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </section>

@@ -1,13 +1,12 @@
 import {
   Activity,
-  BookOpen,
   ChevronLeft,
   ChevronRight,
   Ear,
   FileScan,
   FolderOpen,
-  ListMusic,
   Music,
+  PanelLeftOpen,
   Pause,
   Play,
   SkipBack,
@@ -16,9 +15,11 @@ import {
 } from "lucide-react";
 import type { TempoTapFeedback } from "../hooks/useTempoTap";
 import type { PlatformCapabilities, TouchMode } from "../types/choral";
+import { WhatsThePartLogo } from "./WhatsThePartLogo";
 
 export interface TransportBarProps {
   title: string;
+  isSidebarOpen: boolean;
   isPlaying: boolean;
   bpm: number;
   transposition: number;
@@ -52,6 +53,7 @@ export interface TransportBarProps {
 
 export function TransportBar({
   title,
+  isSidebarOpen,
   isPlaying,
   bpm,
   transposition,
@@ -85,17 +87,22 @@ export function TransportBar({
   return (
     <header className="transport-bar">
       <div className="transport-group">
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onToggleSidebar}
-          title="Afficher / masquer le panneau des Books"
-          aria-label="Basculer le panneau des Books"
-        >
-          <BookOpen size={18} />
-        </button>
+        {!isSidebarOpen && (
+          <>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onToggleSidebar}
+              title="Ouvrir le panneau Pupitres & Books"
+              aria-label="Ouvrir le panneau latéral"
+            >
+              <PanelLeftOpen size={15} />
+            </button>
+            <WhatsThePartLogo compact />
+          </>
+        )}
 
-        {/* Navigation entre morceaux du Book — visuellement distincte des contrôles de lecture */}
+        {/* Navigation entre morceaux du Book */}
         <div
           className="book-piece-switcher"
           role="group"
@@ -109,24 +116,16 @@ export function TransportBar({
             title="Morceau précédent du Book"
             aria-label="Morceau précédent du Book"
           >
-            <ChevronLeft size={15} />
+            <ChevronLeft size={13} />
           </button>
 
-          <div className="piece-heading-meta">
-            <div className="piece-title-row">
-              <ListMusic size={14} className="piece-icon" />
-              <h1 title={title}>{title}</h1>
-            </div>
-            <div className="piece-sub-row">
-              {totalBookScores > 0 && activeScoreIndex >= 0 && (
-                <span className="book-index-pill">
-                  Morceau {activeScoreIndex + 1} / {totalBookScores}
-                </span>
-              )}
-              <span className="runtime-pill">
-                {capabilities.runtime === "tauri" ? "Tauri Natif" : "Web PWA"}
+          <div className="piece-heading-inline">
+            <h1 title={title}>{title}</h1>
+            {totalBookScores > 0 && activeScoreIndex >= 0 && (
+              <span className="book-index-pill">
+                {activeScoreIndex + 1}/{totalBookScores}
               </span>
-            </div>
+            )}
           </div>
 
           <button
@@ -137,7 +136,7 @@ export function TransportBar({
             title="Morceau suivant du Book"
             aria-label="Morceau suivant du Book"
           >
-            <ChevronRight size={15} />
+            <ChevronRight size={13} />
           </button>
         </div>
 
@@ -145,10 +144,10 @@ export function TransportBar({
           type="button"
           className="btn-secondary-sm"
           onClick={onOpenPdfModal}
-          title="Importer et scanner une partition PDF (moteur OMR portable)"
+          title="Importer et scanner une partition PDF (OMR local)"
         >
-          <FileScan size={14} />
-          Importer PDF
+          <FileScan size={13} />
+          <span>PDF</span>
         </button>
 
         {capabilities.runtime === "tauri" ? (
@@ -158,16 +157,16 @@ export function TransportBar({
             onClick={onOpenScoreNative}
             title="Ouvrir une partition .musicxml, .xml ou .choral"
           >
-            <FolderOpen size={14} />
-            Ouvrir MusicXML / .choral
+            <FolderOpen size={13} />
+            <span>Ouvrir</span>
           </button>
         ) : (
           <label
             className="btn-secondary-sm file-upload-btn"
             title="Ouvrir un fichier .musicxml, .xml, .mxl ou .choral"
           >
-            <FolderOpen size={14} />
-            Ouvrir MusicXML / .choral
+            <FolderOpen size={13} />
+            <span>Ouvrir</span>
             <input
               type="file"
               accept=".musicxml,.xml,.mxl,.choral"
@@ -184,7 +183,7 @@ export function TransportBar({
         )}
       </div>
 
-      {/* Contrôles de lecture de la partition en cours (Début, -1 mes., Lecture/Pause, +1 mes.) */}
+      {/* Contrôles de lecture compacts */}
       <div className="transport-group">
         <div
           className="playback-transport-deck"
@@ -196,11 +195,10 @@ export function TransportBar({
             className="transport-deck-btn"
             disabled={!canRestart}
             onClick={onRestart}
-            title="Revenir au début de la partition (touche Début)"
+            title="Revenir au début (touche Début)"
             aria-label="Revenir au début"
           >
-            <SkipBack size={15} />
-            <span className="deck-btn-label">Début</span>
+            <SkipBack size={13} />
           </button>
 
           <button
@@ -208,21 +206,24 @@ export function TransportBar({
             className="transport-deck-btn"
             disabled={!canPrevMeasure}
             onClick={onPrevMeasure}
-            title="Reculer d'une mesure (←)"
+            title="Mesure précédente (←)"
             aria-label="Mesure précédente"
           >
-            <StepBack size={15} />
-            <span className="deck-btn-label">−1 mes.</span>
+            <StepBack size={13} />
           </button>
 
           <button
             type="button"
             className={`btn-transport-primary ${isPlaying ? "playing" : ""}`}
             onClick={onPlayPause}
-            title={isPlaying ? "Mettre en pause (Espace)" : "Lancer la lecture (Espace)"}
+            title={
+              isPlaying
+                ? "Mettre en pause (Espace)"
+                : "Lancer la lecture (Espace)"
+            }
             aria-label={isPlaying ? "Pause" : "Lecture"}
           >
-            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            {isPlaying ? <Pause size={13} /> : <Play size={13} />}
             <span>{isPlaying ? "Pause" : "Lecture"}</span>
           </button>
 
@@ -231,11 +232,10 @@ export function TransportBar({
             className="transport-deck-btn"
             disabled={!canNextMeasure}
             onClick={onNextMeasure}
-            title="Avancer d'une mesure (→)"
+            title="Mesure suivante (→)"
             aria-label="Mesure suivante"
           >
-            <span className="deck-btn-label">+1 mes.</span>
-            <StepForward size={15} />
+            <StepForward size={13} />
           </button>
 
           {totalMeasures > 0 && (
@@ -243,7 +243,7 @@ export function TransportBar({
               className="measure-readout"
               title="Mesure courante du marqueur de lecture"
             >
-              Mes. {currentMeasure} / {totalMeasures}
+              M.{currentMeasure}/{totalMeasures}
             </span>
           )}
         </div>
@@ -254,8 +254,8 @@ export function TransportBar({
           onClick={onPlayStartingChord}
           title="Jouer l'accord de départ à la mesure courante"
         >
-          <Music size={15} />
-          <span>Accord de départ</span>
+          <Music size={13} />
+          <span>Accord</span>
         </button>
       </div>
 
@@ -269,9 +269,10 @@ export function TransportBar({
             type="button"
             className={`mode-btn ${touchMode === "ear" ? "active ear" : ""}`}
             onClick={() => onChangeTouchMode("ear")}
+            title="Mode Oreille : cliquer une note pour l'entendre"
           >
-            <Ear size={14} />
-            Oreille
+            <Ear size={12} />
+            <span>Oreille</span>
           </button>
           <button
             type="button"
@@ -279,9 +280,10 @@ export function TransportBar({
               touchMode === "follow" ? "active follow" : ""
             }`}
             onClick={() => onChangeTouchMode("follow")}
+            title="Mode Suivi : taper les notes en rythme pour recaler et ajuster le tempo"
           >
-            <Activity size={14} />
-            Suivi / Recalage
+            <Activity size={12} />
+            <span>Suivi</span>
           </button>
         </div>
 
@@ -294,7 +296,7 @@ export function TransportBar({
             −
           </button>
           <label className="stepper-value">
-            <span>♩=</span>
+            <span>♩</span>
             <input
               type="number"
               min={30}
@@ -343,7 +345,7 @@ export function TransportBar({
             role="status"
           >
             {lastFeedback.kind === "tempo_updated"
-              ? `♩ = ${Math.round(lastFeedback.bpm)}`
+              ? `♩=${Math.round(lastFeedback.bpm)}`
               : "Recalé"}
           </span>
         )}

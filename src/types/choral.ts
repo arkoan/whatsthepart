@@ -220,6 +220,28 @@ export interface SourcePdfPagePreview {
   image_data_url: string;
 }
 
+export interface OmrMeasureLocation {
+  part_id: string;
+  measure_number: number;
+  page_number: number;
+  system_index: number;
+  staff_index: number;
+  measure_in_staff: number;
+  total_measures_in_staff: number;
+  x0_norm: number;
+  x1_norm: number;
+  y_top_norm: number;
+  y_bottom_norm: number;
+  clef: string;
+  key_fifths: number;
+  time_beats: number;
+  time_beat_type: number;
+}
+
+export interface OmrMeasureMap {
+  locations: OmrMeasureLocation[];
+}
+
 export interface OmrReanalyzeOptions {
   mask_lyrics: boolean;
   faint_scan: boolean;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -6,6 +6,8 @@ import {
   Eye,
   FileImage,
   Layers,
+  Link2,
+  Link2Off,
   Moon,
   Music,
   RotateCcw,
@@ -20,6 +22,7 @@ import { usePinchZoom } from "../hooks/usePinchZoom";
 import type {
   MeasureEntry,
   NoteEntry,
+  OmrMeasureMap,
   PartConfig,
   SourcePdfPagePreview,
   TouchMode,
@@ -43,6 +46,7 @@ export interface ScoreViewerProps {
   verovioVersion: string | null;
   continuousMode: boolean;
   sourcePdfPages: SourcePdfPagePreview[];
+  measureMap?: OmrMeasureMap | null;
   showRasterGuides: boolean;
   onToggleContinuousMode: (continuous: boolean) => void;
   onToggleRasterGuides: (show: boolean) => void;
@@ -55,27 +59,28 @@ export interface ScoreViewerProps {
 interface BeatAnchorRect {
   beat: number;
   pageIndex: number;
-  x: number;
-  top: number;
-  height: number;
+  /** Coordonnées normalisées en % (0..100) dans le repère du `<svg>` Verovio — invariantes au zoom */
+  xPct: number;
+  topPct: number;
+  heightPct: number;
   systemKey: string;
 }
 
 interface SystemGeometry {
   pageIndex: number;
   systemKey: string;
-  top: number;
-  bottom: number;
-  height: number;
+  topPct: number;
+  bottomPct: number;
+  heightPct: number;
   anchors: BeatAnchorRect[];
 }
 
 interface CursorOverlay {
   pageIndex: number;
   systemKey: string;
-  x: number;
-  top: number;
-  height: number;
+  xPct: number;
+  topPct: number;
+  heightPct: number;
 }
 
 interface ZoomControlBarProps {
@@ -146,6 +151,7 @@ export function ScoreViewer({
   verovioVersion,
   continuousMode,
   sourcePdfPages,
+  measureMap = null,
   showRasterGuides,
   onToggleContinuousMode,
   onToggleRasterGuides,
@@ -156,6 +162,7 @@ export function ScoreViewer({
 }: ScoreViewerProps) {
   const [verovioZoom, setVerovioZoom] = useState<number>(100);
   const [rasterZoom, setRasterZoom] = useState<number>(100);
+  const [syncSplitScroll, setSyncSplitScroll] = useState<boolean>(true);
   const [darkStandMode, setDarkStandMode] = useState<boolean>(false);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [beatAnchors, setBeatAnchors] = useState<BeatAnchorRect[]>([]);
@@ -169,9 +176,14 @@ export function ScoreViewer({
   const [overlayScale, setOverlayScale] = useState<number>(100);
 
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const rasterPageImgRefs = useRef<Map<number, HTMLImageElement | null>>(
+    new Map(),
+  );
   const singleViewportRef = useRef<HTMLDivElement | null>(null);
   const splitVerovioViewportRef = useRef<HTMLDivElement | null>(null);
   const splitRasterViewportRef = useRef<HTMLDivElement | null>(null);
+  const syncLockRef = useRef<"verovio" | "raster" | null>(null);
+  const syncUnlockTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const lastFlashedElRef = useRef<Element | null>(null);
   const isDraggingCursorRef = useRef<boolean>(false);
@@ -301,8 +313,9 @@ export function ScoreViewer({
     });
   }, [pages, parts, currentPageIndex, continuousMode, rasterMode]);
 
-  // Mesure les coordonnées réelles des notes et mesures rendues par Verovio pour placer
-  // et glisser le curseur de lecture de manière fluide, même sur les mesures de silence.
+  // Mesure les coordonnées normalisées (% 0..100 du `<svg>`) des notes, portées et mesures Verovio.
+  // Exprimées dans le repère propre du `<svg>`, ces coordonnées restent 100 % exactes quel que soit
+  // le niveau de zoom, la largeur de la fenêtre ou l'ouverture/fermeture du panneau latéral.
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const anchorsByBeat = new Map<string, BeatAnchorRect>();
@@ -315,26 +328,73 @@ export function ScoreViewer({
       for (const pageIdx of indicesToMeasure) {
         const container = pageRefs.current[pageIdx];
         if (!container) continue;
-        const containerRect = container.getBoundingClientRect();
-        if (containerRect.width === 0 || containerRect.height === 0) continue;
+        const svgEl = container.querySelector(".verovio-svg-host svg");
+        if (!svgEl) continue;
+        const svgRect = svgEl.getBoundingClientRect();
+        if (svgRect.width <= 1 || svgRect.height <= 1) continue;
 
-        const systems = Array.from(container.querySelectorAll("g.system"));
+        const systems = Array.from(svgEl.querySelectorAll("g.system"));
+        const rawBands: Array<{
+          systemEl: Element;
+          sysIdx: number;
+          topPct: number;
+          bottomPct: number;
+        }> = [];
+
         systems.forEach((systemEl, sysIdx) => {
-          const sysRect = systemEl.getBoundingClientRect();
-          const sysTop = sysRect.top - containerRect.top;
-          const sysHeight = Math.max(40, sysRect.height);
+          // Utilise strictement les `<g class="staff">` pour borner la hauteur du système :
+          // empêche les liaisons/nuances ou repères débordants de faire chevaucher deux lignes.
+          const staffEls = Array.from(systemEl.querySelectorAll("g.staff"));
+          let minTop = Number.POSITIVE_INFINITY;
+          let maxBottom = Number.NEGATIVE_INFINITY;
+          for (const stEl of staffEls) {
+            const stRect = stEl.getBoundingClientRect();
+            if (stRect.height <= 0.5) continue;
+            if (stRect.top < minTop) minTop = stRect.top;
+            if (stRect.bottom > maxBottom) maxBottom = stRect.bottom;
+          }
+          if (!Number.isFinite(minTop) || !Number.isFinite(maxBottom)) {
+            const sr = systemEl.getBoundingClientRect();
+            minTop = sr.top;
+            maxBottom = sr.bottom;
+          }
+          const rawTopPct = ((minTop - svgRect.top) / svgRect.height) * 100;
+          const rawBotPct = ((maxBottom - svgRect.top) / svgRect.height) * 100;
+          const span = Math.max(0.5, rawBotPct - rawTopPct);
+          const pad = Math.min(0.45, span * 0.05);
+          rawBands.push({
+            systemEl,
+            sysIdx,
+            topPct: Math.max(0, rawTopPct - pad),
+            bottomPct: Math.min(100, rawBotPct + pad),
+          });
+        });
+
+        // Empêche mathématiquement tout chevauchement vertical entre deux systèmes consécutifs.
+        for (let i = 0; i < rawBands.length - 1; i += 1) {
+          if (rawBands[i].bottomPct > rawBands[i + 1].topPct) {
+            const mid = (rawBands[i].bottomPct + rawBands[i + 1].topPct) / 2;
+            rawBands[i].bottomPct = Math.max(rawBands[i].topPct + 0.4, mid - 0.1);
+            rawBands[i + 1].topPct = Math.min(rawBands[i + 1].bottomPct - 0.4, mid + 0.1);
+          }
+        }
+
+        for (const band of rawBands) {
+          const { systemEl, sysIdx, topPct, bottomPct } = band;
+          const heightPct = Math.max(0.5, bottomPct - topPct);
           const systemKey = `${pageIdx}:${sysIdx}`;
           const systemAnchorsByBeat = new Map<string, BeatAnchorRect>();
 
-          const registerAnchor = (beat: number, x: number, overwrite = false) => {
+          const registerAnchor = (beat: number, xPct: number, overwrite = false) => {
+            const clampedX = Math.max(0, Math.min(100, xPct));
             const beatKey = `${systemKey}:${beat.toFixed(4)}`;
             if (overwrite || !systemAnchorsByBeat.has(beatKey)) {
               const anchor: BeatAnchorRect = {
                 beat,
                 pageIndex: pageIdx,
-                x,
-                top: sysTop,
-                height: sysHeight,
+                xPct: clampedX,
+                topPct,
+                heightPct,
                 systemKey,
               };
               systemAnchorsByBeat.set(beatKey, anchor);
@@ -350,12 +410,14 @@ export function ScoreViewer({
             if (!entry) return;
 
             const noteRect = noteEl.getBoundingClientRect();
-            const centerX =
-              noteRect.left - containerRect.left + noteRect.width * 0.5;
-            registerAnchor(entry.beatPosition, centerX, false);
+            const centerXPct =
+              ((noteRect.left - svgRect.left + noteRect.width * 0.5) /
+                svgRect.width) *
+              100;
+            registerAnchor(entry.beatPosition, centerXPct, false);
           });
 
-          // Ajoute des ancres aux bornes des mesures (utile pour les mesures de silences et le glisser fluide).
+          // Ajoute des ancres aux bornes des mesures (mesures de silences et glisser fluide).
           const measureEls = Array.from(
             systemEl.querySelectorAll("g.measure[id]"),
           );
@@ -365,22 +427,28 @@ export function ScoreViewer({
             const mEntry = measureById.get(mId);
             if (!mEntry) return;
             const mRect = measureEl.getBoundingClientRect();
-            if (mRect.width <= 4) return;
-            const leftX = mRect.left - containerRect.left + Math.min(12, mRect.width * 0.12);
-            const rightX = mRect.right - containerRect.left - Math.min(6, mRect.width * 0.05);
+            if (mRect.width <= 2) return;
+            const leftXPct =
+              ((mRect.left - svgRect.left + Math.min(10, mRect.width * 0.1)) /
+                svgRect.width) *
+              100;
+            const rightXPct =
+              ((mRect.right - svgRect.left - Math.min(5, mRect.width * 0.04)) /
+                svgRect.width) *
+              100;
 
             const hasStartNote = Array.from(systemAnchorsByBeat.values()).some(
               (a) => Math.abs(a.beat - mEntry.startBeat) < 0.05,
             );
             if (!hasStartNote) {
-              registerAnchor(mEntry.startBeat, leftX, false);
+              registerAnchor(mEntry.startBeat, leftXPct, false);
             }
             if (mIdx === measureEls.length - 1) {
               const hasEndAnchor = Array.from(systemAnchorsByBeat.values()).some(
                 (a) => Math.abs(a.beat - mEntry.endBeat) < 0.05,
               );
               if (!hasEndAnchor) {
-                registerAnchor(mEntry.endBeat, rightX, false);
+                registerAnchor(mEntry.endBeat, rightXPct, false);
               }
             }
           });
@@ -392,13 +460,13 @@ export function ScoreViewer({
             collectedSystems.push({
               pageIndex: pageIdx,
               systemKey,
-              top: sysTop,
-              bottom: sysTop + sysHeight,
-              height: sysHeight,
+              topPct,
+              bottomPct,
+              heightPct,
               anchors: sysSorted,
             });
           }
-        });
+        }
       }
 
       const sorted = Array.from(anchorsByBeat.values()).sort((a, b) => {
@@ -417,7 +485,6 @@ export function ScoreViewer({
     pages,
     noteIndex,
     measureById,
-    verovioZoom,
     continuousMode,
     currentPageIndex,
     rasterMode,
@@ -452,18 +519,18 @@ export function ScoreViewer({
       return {
         pageIndex: prev.pageIndex,
         systemKey: prev.systemKey,
-        x: prev.x + (next.x - prev.x) * ratio,
-        top: prev.top,
-        height: prev.height,
+        xPct: prev.xPct + (next.xPct - prev.xPct) * ratio,
+        topPct: prev.topPct,
+        heightPct: prev.heightPct,
       };
     }
 
     return {
       pageIndex: prev.pageIndex,
       systemKey: prev.systemKey,
-      x: prev.x,
-      top: prev.top,
-      height: prev.height,
+      xPct: prev.xPct,
+      topPct: prev.topPct,
+      heightPct: prev.heightPct,
     };
   }, [beatAnchors, currentBeat]);
 
@@ -512,16 +579,18 @@ export function ScoreViewer({
   ): number | null => {
     if (systemsGeometry.length === 0) return null;
 
-    // 1. Trouve la page la plus proche verticalement du pointeur.
+    // 1. Trouve le `<svg>` Verovio le plus proche verticalement du pointeur.
     let bestPageIdx: number | null = null;
-    let bestPageRect: DOMRect | null = null;
+    let bestSvgRect: DOMRect | null = null;
     let bestPageDist = Number.POSITIVE_INFINITY;
 
     for (const pageIdx of visiblePageIndices) {
       const container = pageRefs.current[pageIdx];
       if (!container) continue;
-      const rect = container.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
+      const svgEl = container.querySelector(".verovio-svg-host svg");
+      if (!svgEl) continue;
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.width <= 1 || rect.height <= 1) continue;
       const dist =
         clientY < rect.top
           ? rect.top - clientY
@@ -531,16 +600,16 @@ export function ScoreViewer({
       if (dist < bestPageDist) {
         bestPageDist = dist;
         bestPageIdx = pageIdx;
-        bestPageRect = rect;
+        bestSvgRect = rect;
       }
     }
 
-    if (bestPageIdx === null || !bestPageRect) return null;
+    if (bestPageIdx === null || !bestSvgRect) return null;
 
-    const localX = clientX - bestPageRect.left;
-    const localY = clientY - bestPageRect.top;
+    const localXPct = ((clientX - bestSvgRect.left) / bestSvgRect.width) * 100;
+    const localYPct = ((clientY - bestSvgRect.top) / bestSvgRect.height) * 100;
 
-    // 2. Sélectionne le système de cette page contenant `localY` (ou le plus proche verticalement).
+    // 2. Sélectionne le système de cette page contenant `localYPct` (ou le plus proche verticalement).
     const pageSystems = systemsGeometry.filter(
       (s) => s.pageIndex === bestPageIdx,
     );
@@ -550,10 +619,10 @@ export function ScoreViewer({
     let bestSysDist = Number.POSITIVE_INFINITY;
     for (const sys of pageSystems) {
       const dist =
-        localY < sys.top
-          ? sys.top - localY
-          : localY > sys.bottom
-            ? localY - sys.bottom
+        localYPct < sys.topPct
+          ? sys.topPct - localYPct
+          : localYPct > sys.bottomPct
+            ? localYPct - sys.bottomPct
             : 0;
       if (dist < bestSysDist) {
         bestSysDist = dist;
@@ -566,17 +635,17 @@ export function ScoreViewer({
     if (anchors.length === 1) return anchors[0].beat;
 
     // 3. Interpole la position en noires le long des ancres horizontales du système.
-    const byX = [...anchors].sort((a, b) => a.x - b.x);
-    if (localX <= byX[0].x) return byX[0].beat;
-    if (localX >= byX[byX.length - 1].x) return byX[byX.length - 1].beat;
+    const byX = [...anchors].sort((a, b) => a.xPct - b.xPct);
+    if (localXPct <= byX[0].xPct) return byX[0].beat;
+    if (localXPct >= byX[byX.length - 1].xPct) return byX[byX.length - 1].beat;
 
     for (let i = 0; i < byX.length - 1; i += 1) {
       const left = byX[i];
       const right = byX[i + 1];
-      if (localX >= left.x && localX <= right.x) {
-        const spanX = right.x - left.x;
-        if (spanX <= 0.5) return left.beat;
-        const ratio = (localX - left.x) / spanX;
+      if (localXPct >= left.xPct && localXPct <= right.xPct) {
+        const spanX = right.xPct - left.xPct;
+        if (spanX <= 0.05) return left.beat;
+        const ratio = (localXPct - left.xPct) / spanX;
         return Math.max(0, left.beat + (right.beat - left.beat) * ratio);
       }
     }
@@ -752,6 +821,155 @@ export function ScoreViewer({
     onRequestMeasureRepair(resolvedPartId, resolvedMeasureNum);
   };
 
+  // Index mesure -> position PDF normalisée (pour la synchronisation par interpolation en mode Côte à côte).
+  const pdfMeasureTopByNumber = useMemo(() => {
+    const map = new Map<number, { pageNumber: number; yTopNorm: number }>();
+    if (!measureMap?.locations?.length) return map;
+    for (const loc of measureMap.locations) {
+      const existing = map.get(loc.measure_number);
+      if (
+        !existing ||
+        loc.page_number < existing.pageNumber ||
+        (loc.page_number === existing.pageNumber &&
+          loc.y_top_norm < existing.yTopNorm)
+      ) {
+        map.set(loc.measure_number, {
+          pageNumber: loc.page_number,
+          yTopNorm: loc.y_top_norm,
+        });
+      }
+    }
+    return map;
+  }, [measureMap]);
+
+  const computeSplitScrollAnchors = useCallback((): Array<{
+    vY: number;
+    rY: number;
+  }> => {
+    const vEl = splitVerovioViewportRef.current;
+    const rEl = splitRasterViewportRef.current;
+    if (!vEl || !rEl) return [];
+
+    const vMax = Math.max(0, vEl.scrollHeight - vEl.clientHeight);
+    const rMax = Math.max(0, rEl.scrollHeight - rEl.clientHeight);
+    const anchors: Array<{ vY: number; rY: number }> = [{ vY: 0, rY: 0 }];
+
+    if (pdfMeasureTopByNumber.size > 0) {
+      const vRect = vEl.getBoundingClientRect();
+      const rRect = rEl.getBoundingClientRect();
+      const systems = Array.from(vEl.querySelectorAll("g.system"));
+      const rawPairs: Array<{ vY: number; rY: number }> = [];
+
+      for (const sysEl of systems) {
+        const firstMeasure = sysEl.querySelector("g.measure[id]");
+        const mId = firstMeasure?.getAttribute("id");
+        const mEntry = mId ? measureById.get(mId) : undefined;
+        if (!mEntry) continue;
+        const pdfLoc = pdfMeasureTopByNumber.get(mEntry.measureNumber);
+        if (!pdfLoc) continue;
+        const imgEl = rasterPageImgRefs.current.get(pdfLoc.pageNumber);
+        if (!imgEl) continue;
+        const imgRect = imgEl.getBoundingClientRect();
+        if (imgRect.height <= 4) continue;
+
+        const sysRect = sysEl.getBoundingClientRect();
+        const vY = Math.max(
+          0,
+          Math.min(vMax, sysRect.top - vRect.top + vEl.scrollTop - 16),
+        );
+        const rImgTop = imgRect.top - rRect.top + rEl.scrollTop;
+        const rY = Math.max(
+          0,
+          Math.min(rMax, rImgTop + pdfLoc.yTopNorm * imgRect.height - 16),
+        );
+        rawPairs.push({ vY, rY });
+      }
+
+      rawPairs.sort((a, b) => a.vY - b.vY);
+      for (const pt of rawPairs) {
+        const last = anchors[anchors.length - 1];
+        if (pt.vY > last.vY + 6) {
+          anchors.push({
+            vY: pt.vY,
+            rY: Math.max(last.rY, pt.rY),
+          });
+        }
+      }
+    }
+
+    const last = anchors[anchors.length - 1];
+    if (vMax > last.vY + 1 || rMax > last.rY + 1) {
+      anchors.push({ vY: Math.max(last.vY + 1, vMax), rY: Math.max(last.rY, rMax) });
+    }
+    return anchors;
+  }, [measureById, pdfMeasureTopByNumber]);
+
+  const handleSplitPaneScroll = useCallback(
+    (source: "verovio" | "raster") => {
+      if (!syncSplitScroll || !isSplitMode) return;
+      if (syncLockRef.current && syncLockRef.current !== source) return;
+
+      const vEl = splitVerovioViewportRef.current;
+      const rEl = splitRasterViewportRef.current;
+      if (!vEl || !rEl) return;
+
+      const anchors = computeSplitScrollAnchors();
+      if (anchors.length < 2) return;
+
+      syncLockRef.current = source;
+      if (syncUnlockTimerRef.current !== null) {
+        window.clearTimeout(syncUnlockTimerRef.current);
+      }
+      syncUnlockTimerRef.current = window.setTimeout(() => {
+        syncLockRef.current = null;
+        syncUnlockTimerRef.current = null;
+      }, 65);
+
+      const interpolate = (
+        val: number,
+        fromKey: "vY" | "rY",
+        toKey: "vY" | "rY",
+      ): number => {
+        if (val <= anchors[0][fromKey]) return anchors[0][toKey];
+        const lastAnchor = anchors[anchors.length - 1];
+        if (val >= lastAnchor[fromKey]) return lastAnchor[toKey];
+
+        for (let i = 0; i < anchors.length - 1; i += 1) {
+          const a = anchors[i];
+          const b = anchors[i + 1];
+          if (val >= a[fromKey] && val <= b[fromKey]) {
+            const span = b[fromKey] - a[fromKey];
+            if (span <= 0.5) return a[toKey];
+            const ratio = (val - a[fromKey]) / span;
+            return a[toKey] + (b[toKey] - a[toKey]) * ratio;
+          }
+        }
+        return lastAnchor[toKey];
+      };
+
+      if (source === "verovio") {
+        const targetR = interpolate(vEl.scrollTop, "vY", "rY");
+        if (Math.abs(rEl.scrollTop - targetR) > 1) {
+          rEl.scrollTop = targetR;
+        }
+      } else {
+        const targetV = interpolate(rEl.scrollTop, "rY", "vY");
+        if (Math.abs(vEl.scrollTop - targetV) > 1) {
+          vEl.scrollTop = targetV;
+        }
+      }
+    },
+    [computeSplitScrollAnchors, isSplitMode, syncSplitScroll],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (syncUnlockTimerRef.current !== null) {
+        window.clearTimeout(syncUnlockTimerRef.current);
+      }
+    };
+  }, []);
+
   const renderVerovioSheets = () => (
     <div
       className="verovio-pages-stack"
@@ -776,10 +994,37 @@ export function ScoreViewer({
             onDoubleClick={handleSvgDoubleClick}
             onContextMenu={handleSvgContextMenu}
           >
-            <div
-              className="verovio-svg-host"
-              dangerouslySetInnerHTML={{ __html: svgMarkup }}
-            />
+            <div className="verovio-svg-host">
+              <div
+                className="verovio-svg-markup"
+                dangerouslySetInnerHTML={{ __html: svgMarkup }}
+              />
+
+              {showCursor && cursorOverlay && (
+                <div
+                  ref={cursorElRef}
+                  className={`verovio-tempo-cursor ${isDraggingCursor ? "dragging" : ""}`}
+                  style={{
+                    left: `${cursorOverlay.xPct}%`,
+                    top: `${cursorOverlay.topPct}%`,
+                    height: `${cursorOverlay.heightPct}%`,
+                  }}
+                >
+                  <span
+                    className="cursor-grab-handle"
+                    role="slider"
+                    aria-label="Poignée du marqueur de lecture"
+                    aria-valuenow={Math.round(currentBeat * 10) / 10}
+                    title="Glissez cette poignée rouge (ou double-cliquez sur la partition) pour déplacer la lecture"
+                    onPointerDown={handleCursorPointerDown}
+                    onPointerMove={handleCursorPointerMove}
+                    onPointerUp={handleCursorPointerUp}
+                    onPointerCancel={handleCursorPointerUp}
+                  />
+                  <span className="cursor-line" />
+                </div>
+              )}
+            </div>
 
             {rasterMode === "overlay" && hasSourcePdf && (
               <div
@@ -803,30 +1048,6 @@ export function ScoreViewer({
                     alt={`Raster superposé page ${pageIdx + 1}`}
                   />
                 ) : null}
-              </div>
-            )}
-
-            {showCursor && cursorOverlay && (
-              <div
-                ref={cursorElRef}
-                className={`verovio-tempo-cursor ${isDraggingCursor ? "dragging" : ""}`}
-                style={{
-                  transform: `translate3d(${cursorOverlay.x}px, ${cursorOverlay.top}px, 0)`,
-                  height: `${cursorOverlay.height}px`,
-                }}
-              >
-                <span
-                  className="cursor-grab-handle"
-                  role="slider"
-                  aria-label="Poignée du marqueur de lecture"
-                  aria-valuenow={Math.round(currentBeat * 10) / 10}
-                  title="Glissez cette poignée rouge (ou double-cliquez sur la partition) pour déplacer la lecture"
-                  onPointerDown={handleCursorPointerDown}
-                  onPointerMove={handleCursorPointerMove}
-                  onPointerUp={handleCursorPointerUp}
-                  onPointerCancel={handleCursorPointerUp}
-                />
-                <span className="cursor-line" />
               </div>
             )}
           </div>
@@ -867,8 +1088,8 @@ export function ScoreViewer({
       <div className="score-viewer-banner">
         <span className="banner-hint">
           {touchMode === "ear"
-            ? "Mode Oreille — cliquez une note pour l'entendre, double-cliquez pour déplacer le marqueur, clic droit sur une mesure pour la corriger."
-            : "Mode Suivi / Recalage — 1er tap pour recaler, 2e tap pour ajuster le BPM, clic droit sur une mesure pour la corriger."}
+            ? "Clic = écouter · Double-clic = placer curseur · Clic droit = corriger"
+            : "Taper les notes en rythme pour suivre · Clic droit = corriger"}
         </span>
 
         <div className="viewer-controls">
@@ -882,10 +1103,10 @@ export function ScoreViewer({
                   activePlayheadMeasureNumber,
                 )
               }
-              title="Réanalyser une mesure à 500 DPI ou corriger ses notes manuellement (ou clic droit sur une mesure)"
+              title="Réanalyser une mesure à 500 DPI ou corriger ses notes (clic droit sur une mesure)"
             >
-              <Sparkles size={13} />
-              Corriger mesure
+              <Sparkles size={12} />
+              Corriger
             </button>
           )}
           {hasSourcePdf && (
@@ -1092,6 +1313,7 @@ export function ScoreViewer({
             <div
               ref={splitRasterViewportRef}
               className="pane-scroll-viewport"
+              onScroll={() => handleSplitPaneScroll("raster")}
             >
               <div
                 className="raster-column"
@@ -1103,6 +1325,9 @@ export function ScoreViewer({
                 {sourcePdfPages.map((pdfPage) => (
                   <figure key={pdfPage.page_number} className="raster-page-card">
                     <img
+                      ref={(el) => {
+                        rasterPageImgRefs.current.set(pdfPage.page_number, el);
+                      }}
                       src={pdfPage.image_data_url}
                       alt={`PDF original page ${pdfPage.page_number}`}
                     />
@@ -1117,9 +1342,22 @@ export function ScoreViewer({
             <div className="pane-toolbar">
               <div className="pane-toolbar-left">
                 <span className="pane-toolbar-title">
-                  <Music size={14} /> Partition Verovio
+                  <Music size={13} /> Verovio
                 </span>
                 {renderPageStepper()}
+                <button
+                  type="button"
+                  className={`btn-secondary-sm ${syncSplitScroll ? "active-pill" : ""}`}
+                  onClick={() => setSyncSplitScroll((s) => !s)}
+                  title={
+                    syncSplitScroll
+                      ? "Défilement synchronisé par interpolation des mesures (actif)"
+                      : "Défilement indépendant des deux volets"
+                  }
+                >
+                  {syncSplitScroll ? <Link2 size={12} /> : <Link2Off size={12} />}
+                  Sync
+                </button>
               </div>
               <div className="pane-toolbar-right">
                 <ZoomControlBar
@@ -1134,7 +1372,7 @@ export function ScoreViewer({
                   title="Basculer le mode pupitre sombre"
                   aria-label="Mode pupitre sombre"
                 >
-                  {darkStandMode ? <Sun size={15} /> : <Moon size={15} />}
+                  {darkStandMode ? <Sun size={14} /> : <Moon size={14} />}
                 </button>
               </div>
             </div>
@@ -1142,6 +1380,7 @@ export function ScoreViewer({
             <div
               ref={splitVerovioViewportRef}
               className="pane-scroll-viewport"
+              onScroll={() => handleSplitPaneScroll("verovio")}
             >
               {renderVerovioSheets()}
             </div>
