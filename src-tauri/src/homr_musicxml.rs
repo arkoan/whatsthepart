@@ -302,17 +302,19 @@ fn parse_voice_symbols(
             continue;
         }
 
-        if let Some(denom_str) = tok.strip_prefix("timeSignature/") {
-            if let Ok(denom) = denom_str.parse::<u8>() {
-                let valid_denom = match denom {
-                    1 | 2 | 4 | 8 | 16 => denom,
-                    _ => 4,
-                };
-                pending_beat_type = Some(valid_denom);
-                time_sig_sections.push((measures.len(), valid_denom));
-                let default_beats = if valid_denom == 8 { 6 } else { 4 };
-                current_time_sig = (default_beats, valid_denom);
-                current.time_sig = Some(current_time_sig);
+        if let Some(ts_rest) = tok.strip_prefix("timeSignature/") {
+            if let Some((explicit_beats, valid_denom)) = parse_time_signature_parts(ts_rest) {
+                if let Some(beats) = explicit_beats {
+                    pending_beat_type = None;
+                    current_time_sig = (beats, valid_denom);
+                    current.time_sig = Some(current_time_sig);
+                } else {
+                    pending_beat_type = Some(valid_denom);
+                    time_sig_sections.push((measures.len(), valid_denom));
+                    let default_beats = if valid_denom == 8 { 6 } else { 4 };
+                    current_time_sig = (default_beats, valid_denom);
+                    current.time_sig = Some(current_time_sig);
+                }
             }
             continue;
         }
@@ -530,11 +532,30 @@ fn enforce_time_signature_integrity(
     let mut active_time_sig: (u8, u8) = (4, 4);
 
     for m_idx in 0..max_measures {
-        // Met à jour la signature rythmique si une voix en déclare une nouvelle sur cette mesure.
+        // Met à jour la signature rythmique par vote inter-voix (privilégiant nettement les voix
+        // qui chantent par rapport aux voix muettes en silence entier qui retombent sur 4/4).
+        let mut sig_votes: HashMap<(u8, u8), usize> = HashMap::new();
         for voice in parsed_parts.iter() {
-            if let Some(sig) = voice.get(m_idx).and_then(|m| m.time_sig) {
-                active_time_sig = sig;
-                break;
+            let Some(m) = voice.get(m_idx) else { continue };
+            let Some(sig) = m.time_sig else { continue };
+            let has_notes = m
+                .events
+                .iter()
+                .any(|e| matches!(e, MeasureEvent::Note { .. }));
+            let weight = if has_notes { 4 } else { 1 };
+            *sig_votes.entry(sig).or_insert(0) += weight;
+        }
+        if let Some((winning_sig, _)) = sig_votes
+            .into_iter()
+            .max_by(|(sa, wa), (sb, wb)| wa.cmp(wb).then_with(|| sa.0.cmp(&sb.0)))
+        {
+            active_time_sig = winning_sig;
+            for voice in parsed_parts.iter_mut() {
+                if let Some(m) = voice.get_mut(m_idx) {
+                    if m.time_sig.is_some() {
+                        m.time_sig = Some(winning_sig);
+                    }
+                }
             }
         }
         let sig_ticks = measure_duration_ticks(active_time_sig);
@@ -711,7 +732,9 @@ fn synchronize_time_signatures_across_parts(
     let mut active_sig: (u8, u8) = (4, 4);
 
     for m_idx in 0..max_measures {
-        let mut votes: std::collections::HashMap<(u8, u8), usize> =
+        let mut all_votes: std::collections::HashMap<(u8, u8), usize> =
+            std::collections::HashMap::new();
+        let mut singing_votes: std::collections::HashMap<(u8, u8), usize> =
             std::collections::HashMap::new();
         let mut explicit_count = 0usize;
 
@@ -719,10 +742,23 @@ fn synchronize_time_signatures_across_parts(
             if let Some(m) = voice.get(m_idx) {
                 if let Some(ts) = m.time_sig {
                     explicit_count += 1;
-                    *votes.entry(ts).or_insert(0) += 1;
+                    *all_votes.entry(ts).or_insert(0) += 1;
+                    let has_notes = m
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, MeasureEvent::Note { .. }));
+                    if has_notes {
+                        *singing_votes.entry(ts).or_insert(0) += 1;
+                    }
                 }
             }
         }
+
+        let votes = if !singing_votes.is_empty() {
+            singing_votes
+        } else {
+            all_votes
+        };
 
         if m_idx == 0 {
             if let Some((best_ts, _)) = votes.into_iter().max_by(|(ta, wa), (tb, wb)| {
@@ -1999,6 +2035,27 @@ fn sanitize_beams(measures: &mut [ParsedMeasure]) {
     }
 }
 
+fn parse_time_signature_parts(ts_rest: &str) -> Option<(Option<u8>, u8)> {
+    let valid_denom = |d: u8| match d {
+        1 | 2 | 4 | 8 | 16 => Some(d),
+        _ => None,
+    };
+    if let Some((b_str, d_str)) = ts_rest.split_once('/') {
+        let beats = b_str.parse::<u8>().ok()?;
+        let denom = valid_denom(d_str.parse::<u8>().ok()?)?;
+        if (1..=16).contains(&beats) {
+            return Some((Some(beats), denom));
+        }
+        return None;
+    }
+    let denom = ts_rest.parse::<u8>().ok()?;
+    let d = match denom {
+        1 | 2 | 4 | 8 | 16 => denom,
+        _ => 4,
+    };
+    Some((None, d))
+}
+
 fn infer_beats_from_measure(measure: &ParsedMeasure, beat_type: u8) -> Option<u8> {
     let beat_ticks = WHOLE_NOTE_TICKS / (beat_type.max(1) as u32);
     if beat_ticks == 0 {
@@ -2006,16 +2063,15 @@ fn infer_beats_from_measure(measure: &ParsedMeasure, beat_type: u8) -> Option<u8
     }
     let total_ticks = measure_events_ticks(&measure.events);
     // N'infère le numérateur que si la mesure tombe exactement sur un multiple de temps
-    // correspondant à une mesure chorale usuelle (évite qu'une anacrouse ou un dépassement
-    // de 0.5 temps ne fausse la signature rythmique de tout le morceau).
+    // correspondant à une mesure chorale usuelle (y compris les mesures asymétriques 5/4, 7/4, 5/8, 7/8).
     if total_ticks == 0 || total_ticks % beat_ticks != 0 {
         return None;
     }
     let beats = total_ticks / beat_ticks;
     let is_standard = match beat_type {
-        8 => matches!(beats, 3 | 6 | 9 | 12),
+        8 => matches!(beats, 3 | 5 | 6 | 7 | 9 | 12),
         2 => matches!(beats, 2 | 3 | 4),
-        _ => matches!(beats, 2 | 3 | 4 | 6),
+        _ => matches!(beats, 2 | 3 | 4 | 5 | 6 | 7),
     };
     if is_standard {
         Some(beats as u8)

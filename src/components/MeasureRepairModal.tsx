@@ -79,12 +79,17 @@ const TIME_SIGNATURE_CHOICES: {
   { beats: 4, beatType: 4, label: "4/4" },
   { beats: 3, beatType: 4, label: "3/4" },
   { beats: 2, beatType: 4, label: "2/4" },
+  { beats: 5, beatType: 4, label: "5/4" },
+  { beats: 6, beatType: 4, label: "6/4" },
+  { beats: 7, beatType: 4, label: "7/4" },
   { beats: 6, beatType: 8, label: "6/8" },
+  { beats: 5, beatType: 8, label: "5/8" },
+  { beats: 7, beatType: 8, label: "7/8" },
   { beats: 9, beatType: 8, label: "9/8" },
   { beats: 12, beatType: 8, label: "12/8" },
   { beats: 3, beatType: 8, label: "3/8" },
   { beats: 2, beatType: 2, label: "2/2" },
-  { beats: 6, beatType: 4, label: "6/4" },
+  { beats: 3, beatType: 2, label: "3/2" },
 ];
 
 const CLEF_CHOICES: { token: string; label: string }[] = [

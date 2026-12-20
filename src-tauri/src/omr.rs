@@ -73,6 +73,7 @@ pub struct RasterizedPage {
     pub gray: Vec<u8>,
     pub staves: Vec<DetectedStaff>,
     pub staff_labels: Vec<Option<String>>,
+    pub staff_time_sigs: Vec<Option<(u8, u8)>>,
     pub systems: Vec<Vec<usize>>,
     pub systems_detected: usize,
     pub preview_data_url: String,
@@ -421,6 +422,16 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     .collect()
             })
             .collect();
+        let system_pdf_time_sigs: Vec<Vec<Option<(u8, u8)>>> = all_systems
+            .iter()
+            .map(|sys| {
+                let page = &pages[sys.page_idx];
+                sys.staff_indices
+                    .iter()
+                    .map(|&si| page.staff_time_sigs.get(si).copied().flatten())
+                    .collect()
+            })
+            .collect();
         let reconciliation = {
             let mut decoded_refs: Vec<&mut Vec<Vec<DecodedSymbol>>> =
                 all_systems.iter_mut().map(|s| &mut s.decoded).collect();
@@ -428,6 +439,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                 &mut decoded_refs,
                 &system_staff_labels,
                 &canonical_voice_labels,
+                &system_pdf_time_sigs,
                 voice_count,
             )
         };
@@ -460,38 +472,50 @@ impl OmrBackend for LocalOnnxOmrBackend {
                 std::collections::HashMap::new();
             let mut denom_votes: std::collections::HashMap<u8, usize> =
                 std::collections::HashMap::new();
+            let mut explicit_ts_votes: std::collections::HashMap<(u8, u8), usize> =
+                std::collections::HashMap::new();
             for st_dec in &sys.decoded {
+                let has_notes = st_dec.iter().any(|s| s.rhythm.starts_with("note_"));
+                let vote_w = if has_notes { 3 } else { 1 };
                 if let Some(t) = infer_staff_expected_measure_ticks(st_dec) {
-                    *tick_votes.entry(t).or_insert(0) += 1;
+                    *tick_votes.entry(t).or_insert(0) += vote_w;
                 }
                 if let Some(ts) = extract_leading_header(st_dec).time_tok {
-                    if let Some(d) = ts
-                        .strip_prefix("timeSignature/")
-                        .and_then(|s| s.parse::<u8>().ok())
-                    {
-                        if matches!(d, 1 | 2 | 4 | 8 | 16) {
-                            *denom_votes.entry(d).or_insert(0) += 1;
+                    if let Some((exp_b, d)) = parse_time_signature_token_omr(&ts) {
+                        *denom_votes.entry(d).or_insert(0) += 1;
+                        if let Some(b) = exp_b {
+                            *explicit_ts_votes.entry((b, d)).or_insert(0) += 1;
                         }
                     }
                 }
             }
-            let next_expected_ticks = tick_votes
-                .into_iter()
-                .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.cmp(tb)))
-                .map(|(t, _)| t)
-                .unwrap_or(current_expected_ticks);
-            let voted_denom = denom_votes
+            let explicit_sys_ts = explicit_ts_votes
                 .into_iter()
                 .max_by_key(|&(_, w)| w)
-                .map(|(d, _)| d)
-                .unwrap_or(current_time_sig.1);
-            let beat_ticks = (192u32 / (voted_denom.max(1) as u32)).max(1);
-            if next_expected_ticks % beat_ticks == 0 {
-                let beats = (next_expected_ticks / beat_ticks) as u8;
-                if (1..=12).contains(&beats) {
-                    current_time_sig = (beats, voted_denom);
+                .map(|(ts, _)| ts);
+            let next_expected_ticks = if let Some((b, d)) = explicit_sys_ts {
+                current_time_sig = (b, d);
+                (b as u32) * (192u32 / (d.max(1) as u32)).max(1)
+            } else {
+                let next_t = tick_votes
+                    .into_iter()
+                    .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.cmp(tb)))
+                    .map(|(t, _)| t)
+                    .unwrap_or(current_expected_ticks);
+                let voted_denom = denom_votes
+                    .into_iter()
+                    .max_by_key(|&(_, w)| w)
+                    .map(|(d, _)| d)
+                    .unwrap_or(current_time_sig.1);
+                let beat_ticks = (192u32 / (voted_denom.max(1) as u32)).max(1);
+                if next_t % beat_ticks == 0 {
+                    let beats = (next_t / beat_ticks) as u8;
+                    if (1..=16).contains(&beats) {
+                        current_time_sig = (beats, voted_denom);
+                    }
                 }
-            }
+                next_t
+            };
             let sys_has_mid_time_change = sys.decoded.iter().any(|st_dec| {
                 let mut saw_note = false;
                 for s in st_dec {
@@ -513,8 +537,11 @@ impl OmrBackend for LocalOnnxOmrBackend {
             // Verrouille le nombre de mesures consensuel du système entre toutes les voix
             // pour empêcher qu'une barre oubliée sur une portée (ex. Basse mes. 21-22) ne décale
             // tout le reste du morceau.
-            let (consensus_m, consensus_bars) =
-                compute_system_consensus_barlines(&sys.decoded, &sys.pix_bars);
+            let (consensus_m, consensus_bars) = compute_system_consensus_barlines_with_ticks(
+                &sys.decoded,
+                &sys.pix_bars,
+                Some(expected_measure_ticks),
+            );
 
             let slot_to_voice = reconciliation
                 .system_voice_assignments
@@ -1962,6 +1989,7 @@ pub fn build_omr_measure_map_from_pages(
     let mut voice_measure_cursor = vec![0usize; voice_count];
     let mut locations = Vec::new();
     let mut prev_active: Option<Vec<bool>> = None;
+    let mut active_time_sig: (u8, u8) = (4, 4);
 
     for page in pages {
         let pw = (page.width as f32).max(1.0);
@@ -2004,6 +2032,16 @@ pub fn build_omr_measure_map_from_pages(
                 None,
                 voice_count,
             );
+
+            let mut ts_votes: HashMap<(u8, u8), usize> = HashMap::new();
+            for &si in sys {
+                if let Some(Some(ts)) = page.staff_time_sigs.get(si) {
+                    *ts_votes.entry(*ts).or_insert(0) += 1;
+                }
+            }
+            if let Some((ts, _)) = ts_votes.into_iter().max_by_key(|&(_, c)| c) {
+                active_time_sig = ts;
+            }
 
             let mut present_voices = vec![false; voice_count];
             for (slot, &staff_idx) in sys.iter().enumerate() {
@@ -2048,8 +2086,8 @@ pub fn build_omr_measure_map_from_pages(
                         y_bottom_norm: (st.y_bottom as f32 / ph).clamp(0.0, 1.0),
                         clef: "clef_G2".to_string(),
                         key_fifths: 0,
-                        time_beats: 4,
-                        time_beat_type: 4,
+                        time_beats: active_time_sig.0,
+                        time_beat_type: active_time_sig.1,
                     });
                 }
             }
@@ -3323,6 +3361,7 @@ fn rasterize_single_pdf_page<'a>(
         align_system_staff_horizontal_bounds(&mut staves, &systems, width);
     }
     let staff_labels = extract_staff_labels_from_pdf_page(page, &staves, width, height);
+    let staff_time_sigs = extract_staff_time_sigs_from_pdf_page(page, &staves, width, height);
     let systems_detected = systems.len();
     let preview_data_url =
         render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
@@ -3335,6 +3374,7 @@ fn rasterize_single_pdf_page<'a>(
         gray,
         staves,
         staff_labels,
+        staff_time_sigs,
         systems,
         systems_detected,
         preview_data_url,
@@ -5694,6 +5734,213 @@ fn extract_staff_labels_from_pdf_page(
     labels
 }
 
+fn decode_time_sig_glyph(text: &str) -> Option<(Option<(u8, u8)>, Option<String>)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        match ch {
+            '0'..='9' => digits.push(ch),
+            // SMuFL time signature digits U+E080..=U+E089
+            '\u{E080}'..='\u{E089}' => {
+                let d = ((ch as u32) - 0xE080) as u8;
+                digits.push((b'0' + d) as char);
+            }
+            // SMuFL Common time (C = 4/4) et Cut time (¢ = 2/2)
+            '\u{E08A}' if trimmed.chars().count() == 1 => return Some((Some((4, 4)), None)),
+            '\u{E08B}' if trimmed.chars().count() == 1 => return Some((Some((2, 2)), None)),
+            _ => return None,
+        }
+    }
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    Some((None, Some(digits)))
+}
+
+/// Extrait les chiffrages de mesure explicites `(numérateur, dénominateur)` (ex. `7/4`, `5/4`,
+/// `6/8`, `12/8`, `4/4`, `2/2`) présents dans l'en-tête vectoriel de chaque portée du PDF.
+fn extract_staff_time_sigs_from_pdf_page(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    staves: &[DetectedStaff],
+    img_width: u32,
+    img_height: u32,
+) -> Vec<Option<(u8, u8)>> {
+    if staves.is_empty() || img_width == 0 || img_height == 0 {
+        return Vec::new();
+    }
+    let (page_w, page_h) = page.base_dimensions();
+    if page_w <= 1.0 || page_h <= 1.0 {
+        return vec![None; staves.len()];
+    }
+
+    let mut spans: Vec<PdfTextSpan> = Vec::new();
+    if let Some(stream) = page.page_stream() {
+        extract_stream_text_spans(
+            stream,
+            page.resources(),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            page_h,
+            0,
+            &mut spans,
+        );
+    }
+
+    struct DigitAtom {
+        x: f32,
+        y: f32,
+        text: String,
+    }
+    struct FullSigAtom {
+        x: f32,
+        y: f32,
+        sig: (u8, u8),
+    }
+
+    let mut digit_atoms: Vec<DigitAtom> = Vec::new();
+    let mut full_atoms: Vec<FullSigAtom> = Vec::new();
+    for sp in &spans {
+        if let Some((full_sig, digits)) = decode_time_sig_glyph(&sp.text) {
+            if let Some(sig) = full_sig {
+                full_atoms.push(FullSigAtom {
+                    x: sp.x,
+                    y: sp.y_from_top,
+                    sig,
+                });
+            } else if let Some(d) = digits {
+                digit_atoms.push(DigitAtom {
+                    x: sp.x,
+                    y: sp.y_from_top,
+                    text: d,
+                });
+            }
+        }
+    }
+
+    let iw = img_width as f32;
+    let ih = img_height as f32;
+    let mut results = Vec::with_capacity(staves.len());
+
+    for st in staves {
+        let x_min_pt = (st.x_min as f32 / iw) * page_w;
+        let x_max_hdr_pt = x_min_pt + page_w * 0.18;
+        let y_top_pt = (st.y_top as f32 / ih) * page_h;
+        let y_bot_pt = (st.y_bottom as f32 / ih) * page_h;
+        let staff_h_pt = (y_bot_pt - y_top_pt).max(12.0);
+        let y_lo = (y_top_pt - staff_h_pt * 0.45).max(0.0);
+        let y_hi = (y_bot_pt + staff_h_pt * 0.55).min(page_h);
+
+        // 1. Regroupe les chiffres voisins sur une même ligne horizontale (ex. `"1"` + `"2"` -> `12`).
+        let mut local: Vec<&DigitAtom> = digit_atoms
+            .iter()
+            .filter(|a| a.x >= x_min_pt - 2.0 && a.x <= x_max_hdr_pt && a.y >= y_lo && a.y <= y_hi)
+            .collect();
+        local.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        let mut numbers: Vec<(f32, f32, u8)> = Vec::new(); // (x_center, y, value)
+        let mut used = vec![false; local.len()];
+        for i in 0..local.len() {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            let mut combined = local[i].text.clone();
+            let mut x_sum = local[i].x;
+            let mut cnt = 1.0_f32;
+            let base_y = local[i].y;
+            let mut last_x = local[i].x;
+            for j in (i + 1)..local.len() {
+                if used[j] {
+                    continue;
+                }
+                if (local[j].y - base_y).abs() <= 2.5
+                    && local[j].x >= last_x
+                    && (local[j].x - last_x) <= 10.0
+                    && combined.len() + local[j].text.len() <= 2
+                {
+                    used[j] = true;
+                    combined.push_str(&local[j].text);
+                    x_sum += local[j].x;
+                    cnt += 1.0;
+                    last_x = local[j].x;
+                }
+            }
+            if let Ok(val) = combined.parse::<u8>() {
+                numbers.push((x_sum / cnt, base_y, val));
+            }
+        }
+
+        // 2. Cherche la paire empilée verticalement (numérateur au-dessus du dénominateur).
+        let min_dy = staff_h_pt * 0.22;
+        let max_dy = staff_h_pt * 0.95;
+        let mut best_pair: Option<(f32, u8, u8)> = None; // (x, beats, denom)
+        for i in 0..numbers.len() {
+            let (tx, ty, top_v) = numbers[i];
+            if !(1..=16).contains(&top_v) {
+                continue;
+            }
+            for j in 0..numbers.len() {
+                if i == j {
+                    continue;
+                }
+                let (bx, by, bot_v) = numbers[j];
+                if !matches!(bot_v, 1 | 2 | 4 | 8 | 16) {
+                    continue;
+                }
+                let dy = by - ty;
+                let dx = (bx - tx).abs();
+                if dy >= min_dy && dy <= max_dy && dx <= 10.0 {
+                    let mid_x = (tx + bx) * 0.5;
+                    let is_better = best_pair.map(|(px, _, _)| mid_x < px).unwrap_or(true);
+                    if is_better {
+                        best_pair = Some((mid_x, top_v, bot_v));
+                    }
+                }
+            }
+        }
+
+        let found = if let Some((_, beats, denom)) = best_pair {
+            Some((beats, denom))
+        } else {
+            full_atoms
+                .iter()
+                .filter(|a| {
+                    a.x >= x_min_pt - 2.0 && a.x <= x_max_hdr_pt && a.y >= y_lo && a.y <= y_hi
+                })
+                .min_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|a| a.sig)
+        };
+
+        results.push(found);
+    }
+
+    results
+}
+
+fn parse_time_signature_token_omr(tok: &str) -> Option<(Option<u8>, u8)> {
+    let rest = tok.strip_prefix("timeSignature/")?;
+    let valid_denom = |d: u8| match d {
+        1 | 2 | 4 | 8 | 16 => Some(d),
+        _ => None,
+    };
+    if let Some((b_str, d_str)) = rest.split_once('/') {
+        let beats = b_str.parse::<u8>().ok()?;
+        let denom = valid_denom(d_str.parse::<u8>().ok()?)?;
+        if (1..=16).contains(&beats) {
+            return Some((Some(beats), denom));
+        }
+        return None;
+    }
+    let denom = valid_denom(rest.parse::<u8>().ok()?)?;
+    Some((None, denom))
+}
+
 fn normalize_voice_label_ascii(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_space = true;
@@ -6830,6 +7077,7 @@ fn ticks_to_filled_rhythm(ticks: u32) -> Option<&'static str> {
 /// apparaît explicitement sur la portée (vote sur l'ensemble des mesures complètes afin qu'une
 /// anacrouse en mesure 1 — ex. 2 noires avant du 3/4 — ne fasse pas inférer du 2/4).
 fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> {
+    let mut explicit_ticks: Option<u32> = None;
     let mut denom: Option<u32> = None;
     let mut cur_ticks = 0u32;
     let mut cur_is_whole_rest_only = true;
@@ -6843,16 +7091,16 @@ fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> 
             in_chord = true;
             continue;
         }
-        if let Some(d_str) = tok.strip_prefix("timeSignature/") {
-            if let Ok(d) = d_str.parse::<u32>() {
-                if matches!(d, 1 | 2 | 4 | 8 | 16) {
-                    denom = Some(d);
-                    measure_ticks.clear();
-                    cur_ticks = 0;
-                    cur_is_whole_rest_only = true;
-                    saw_timed = false;
-                }
+        if let Some((exp_b, d)) = parse_time_signature_token_omr(tok) {
+            if let Some(b) = exp_b {
+                let beat_ticks = (192u32 / (d as u32)).max(1);
+                explicit_ticks = Some((b as u32) * beat_ticks);
             }
+            denom = Some(d as u32);
+            measure_ticks.clear();
+            cur_ticks = 0;
+            cur_is_whole_rest_only = true;
+            saw_timed = false;
             continue;
         }
         if tok.contains("barline") || tok.contains("repeat") {
@@ -6882,6 +7130,10 @@ fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> 
         measure_ticks.push((cur_ticks, cur_is_whole_rest_only));
     }
 
+    if let Some(et) = explicit_ticks {
+        return Some(et);
+    }
+
     let d = denom?;
     let beat_ticks = 192 / d;
     if beat_ticks == 0 {
@@ -6909,7 +7161,7 @@ fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> 
     for t in vote_slice {
         if t >= beat_ticks {
             let beats = ((t as f32) / (beat_ticks as f32)).round() as u32;
-            if (1..=12).contains(&beats) {
+            if (1..=16).contains(&beats) {
                 *votes.entry(beats * beat_ticks).or_insert(0) += 1;
             }
         }
@@ -7213,10 +7465,15 @@ fn reconcile_score_clefs_and_keys(
         .map(|sys| vec![None; sys.len()])
         .collect();
     let empty_canon: Vec<Vec<String>> = vec![Vec::new(); voice_count];
+    let empty_pdf_ts: Vec<Vec<Option<(u8, u8)>>> = all_systems
+        .iter()
+        .map(|sys| vec![None; sys.len()])
+        .collect();
     reconcile_score_clefs_and_keys_with_labels(
         all_systems,
         &empty_sys_labels,
         &empty_canon,
+        &empty_pdf_ts,
         voice_count,
     )
 }
@@ -7225,6 +7482,7 @@ fn reconcile_score_clefs_and_keys_with_labels(
     all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
     system_staff_labels: &[Vec<Option<String>>],
     canonical_voice_labels: &[Vec<String>],
+    system_pdf_time_sigs: &[Vec<Option<(u8, u8)>>],
     voice_count: usize,
 ) -> ScoreReconciliationPlan {
     if all_systems.is_empty() || voice_count == 0 {
@@ -7417,19 +7675,44 @@ fn reconcile_score_clefs_and_keys_with_labels(
         }
     }
 
-    // 3. Consensus de chiffre de mesure sur le système 1.
-    let sys0_time_sig: Option<String> = if !all_systems.is_empty() {
-        let mut t_votes: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for staff_syms in all_systems[0].iter() {
-            if let Some(ts) = extract_leading_header(staff_syms).time_tok {
-                *t_votes.entry(ts).or_insert(0) += 1;
+    // 3. Consensus de chiffre de mesure par système (PDF explicite prioritaire : ex. `7/4`, `5/4`,
+    //    `6/8`, sinon consensus `homr` sur le système 1).
+    let system_explicit_ts: Vec<Option<String>> = (0..all_systems.len())
+        .map(|sys_idx| {
+            let mut votes: std::collections::HashMap<(u8, u8), usize> =
+                std::collections::HashMap::new();
+            if let Some(sys_ts) = system_pdf_time_sigs.get(sys_idx) {
+                for ts in sys_ts.iter().flatten() {
+                    *votes.entry(*ts).or_insert(0) += 1;
+                }
             }
-        }
-        t_votes.into_iter().max_by_key(|&(_, c)| c).map(|(t, _)| t)
-    } else {
-        None
-    };
+            let min_req = if all_systems[sys_idx].len() >= 2 { 2 } else { 1 };
+            votes
+                .into_iter()
+                .filter(|&(_, c)| c >= min_req)
+                .max_by_key(|&(_, c)| c)
+                .map(|((b, d), _)| format!("timeSignature/{b}/{d}"))
+        })
+        .collect();
+
+    let sys0_time_sig: Option<String> = system_explicit_ts
+        .first()
+        .cloned()
+        .flatten()
+        .or_else(|| {
+            if !all_systems.is_empty() {
+                let mut t_votes: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for staff_syms in all_systems[0].iter() {
+                    if let Some(ts) = extract_leading_header(staff_syms).time_tok {
+                        *t_votes.entry(ts).or_insert(0) += 1;
+                    }
+                }
+                t_votes.into_iter().max_by_key(|&(_, c)| c).map(|(t, _)| t)
+            } else {
+                None
+            }
+        });
 
     // 4. Applique les clefs, armures et chiffre de mesure consensuels à chaque portée.
     for (sys_idx, sys) in all_systems.iter_mut().enumerate() {
@@ -7484,18 +7767,26 @@ fn reconcile_score_clefs_and_keys_with_labels(
                 }
             }
 
-            // C. Propagation du chiffre de mesure sur le système 1 s'il manque sur une voix.
-            if sys_idx == 0 {
-                if let Some(ref ts) = sys0_time_sig {
-                    let hdr_now = extract_leading_header(staff_syms);
-                    if hdr_now.time_idx.is_none() {
-                        let ins_pos = hdr_now
-                            .key_idx
-                            .or(hdr_now.clef_idx)
-                            .map(|i| i + 1)
-                            .unwrap_or(0);
-                        staff_syms.insert(ins_pos, make_header_symbol(ts.clone()));
+            // C. Propagation ou enrichissement du chiffre de mesure (ex. `timeSignature/4` -> `timeSignature/7/4`
+            //    lorsque le PDF vectoriel déclare explicitement un chiffrage complet).
+            let target_ts = system_explicit_ts
+                .get(sys_idx)
+                .cloned()
+                .flatten()
+                .or_else(|| if sys_idx == 0 { sys0_time_sig.clone() } else { None });
+            if let Some(ref ts) = target_ts {
+                let hdr_now = extract_leading_header(staff_syms);
+                if let Some(t_idx) = hdr_now.time_idx {
+                    if system_explicit_ts.get(sys_idx).and_then(|o| o.as_ref()).is_some() {
+                        staff_syms[t_idx].rhythm = ts.clone();
                     }
+                } else {
+                    let ins_pos = hdr_now
+                        .key_idx
+                        .or(hdr_now.clef_idx)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    staff_syms.insert(ins_pos, make_header_symbol(ts.clone()));
                 }
             }
 
@@ -7573,6 +7864,57 @@ fn compute_system_consensus_barlines(
     sys_decoded: &[Vec<DecodedSymbol>],
     sys_pix_bars: &[Vec<u32>],
 ) -> (usize, Vec<u32>) {
+    compute_system_consensus_barlines_with_ticks(sys_decoded, sys_pix_bars, None)
+}
+
+fn compute_system_consensus_barlines_with_ticks(
+    sys_decoded: &[Vec<DecodedSymbol>],
+    sys_pix_bars: &[Vec<u32>],
+    expected_measure_ticks: Option<u32>,
+) -> (usize, Vec<u32>) {
+    // Lorsque la durée attendue par mesure est connue (ex. 7/4 = 336 ticks), calcule le nombre
+    // approximatif de mesures compatibles avec la somme totale des notes du système afin d'éviter
+    // qu'une sous-barre en pointillés (ex. découpe 4+3 dans du 7/4) ne scinde 1 mesure en 2.
+    let duration_preferred_m: Option<usize> = expected_measure_ticks.and_then(|exp_t| {
+        if exp_t < 96 || sys_decoded.is_empty() {
+            return None;
+        }
+        let mut staff_totals: Vec<u32> = sys_decoded
+            .iter()
+            .filter(|st| st.iter().any(|s| s.rhythm.starts_with("note_")))
+            .map(|st| {
+                let mut sum = 0u32;
+                let mut in_chord = false;
+                for s in st {
+                    if s.rhythm == "chord" {
+                        in_chord = true;
+                    } else if s.rhythm.starts_with("note_") || s.rhythm.starts_with("rest_") {
+                        if !in_chord {
+                            sum += symbol_duration_ticks(&s.rhythm, exp_t);
+                        }
+                        in_chord = false;
+                    } else {
+                        in_chord = false;
+                    }
+                }
+                sum
+            })
+            .filter(|&t| t >= exp_t / 2)
+            .collect();
+        if staff_totals.is_empty() {
+            return None;
+        }
+        staff_totals.sort_unstable();
+        let med_t = staff_totals[staff_totals.len() / 2];
+        let est = ((med_t as f32) / (exp_t as f32)).round() as usize;
+        if est >= 1 && (med_t as i64 - (est as i64 * exp_t as i64)).abs() * 100 <= (exp_t as i64) * 30
+        {
+            Some(est)
+        } else {
+            None
+        }
+    });
+
     let consensus_m = if sys_decoded.len() == 1 {
         count_decoded_measures(&sys_decoded[0]).max(1)
     } else {
@@ -7601,9 +7943,12 @@ fn compute_system_consensus_barlines(
                 let pb = pix_counts.get(&m_b).copied().unwrap_or(0);
                 let hb = homr_counts.get(&m_b).copied().unwrap_or(0);
 
-                // Poids 2 par vote `homr`, 2 par vote `pix_bars`, +1 si accord entre les deux modalités.
-                let score_a = ha * 2 + pa * 2 + usize::from(ha > 0 && pa > 0);
-                let score_b = hb * 2 + pb * 2 + usize::from(hb > 0 && pb > 0);
+                // Poids 2 par vote `homr`, 2 par vote `pix_bars`, +1 si accord entre les deux modalités,
+                // et +2 si `m` correspond à la durée totale attendue (tranche les égalités sur sous-barres pointillées).
+                let dur_a = if duration_preferred_m == Some(m_a) { 2 } else { 0 };
+                let dur_b = if duration_preferred_m == Some(m_b) { 2 } else { 0 };
+                let score_a = ha * 2 + pa * 2 + usize::from(ha > 0 && pa > 0) + dur_a;
+                let score_b = hb * 2 + pb * 2 + usize::from(hb > 0 && pb > 0) + dur_b;
                 score_a
                     .cmp(&score_b)
                     .then_with(|| ha.cmp(&hb))
@@ -8555,6 +8900,12 @@ fn detect_internal_barlines_on_staff(
             }
             let bar_w = x - run_start;
             let bar_center = (run_start + x - 1) / 2;
+            // Accepte les barres simples (<= 8 px) ainsi que les barres de reprise épaisses `:||:` (<= 0.75 * unit),
+            // mais ignore les barres de début de reprise `||:` placées en tout début de système juste après la clef/armure.
+            let max_bar_w = (0.75 * unit).round().clamp(10.0, 18.0) as u32;
+            let is_opening_repeat_start =
+                bar_w >= 5 && bar_center < staff.x_min + (10.5 * unit).round() as u32;
+            let is_valid_bar_width = bar_w <= max_bar_w && !is_opening_repeat_start;
 
             // Vérifie qu'il ne s'agit pas d'une hampe longue de note (une vraie barre de mesure
             // n'a pas de tête de note — pleine OU blanche creuse — collée immédiatement contre elle,
@@ -8605,9 +8956,11 @@ fn detect_internal_barlines_on_staff(
 
             // Vérifie que le trait vertical est bien une barre de mesure dégagée et non le fût
             // vertical d'un chiffrage `4/4` (ou d'un dièse `#` d'armure) entouré d'encre dans
-            // plusieurs interlignes (ex. *Dreams* p. 1 système 1 : `4♯` + `4/4`).
+            // plusieurs interlignes (limité à la zone d'en-tête gauche afin de ne jamais rejeter
+            // une barre de reprise `:||:` en milieu de portée dont les points occupent 2 interlignes).
             let mut is_glyph_stroke = false;
-            if bar_w <= 8 && !touches_notehead && staff.line_ys.len() == 5 {
+            let in_header_zone = bar_center < staff.x_min + (14.0 * unit).round() as u32;
+            if bar_w <= 8 && in_header_zone && !touches_notehead && staff.line_ys.len() == 5 {
                 let gap_w = (0.48 * unit).round().max(3.0) as u32;
                 let run_end = x.saturating_sub(1);
                 let mut cluttered_left = 0usize;
@@ -8673,7 +9026,7 @@ fn detect_internal_barlines_on_staff(
             // Vérifie que les lignes de portée continuent réellement à droite de `bar_center`
             // (exclut toute barre finale ou double-barre en fin de système).
             let mut staff_continues_right = true;
-            if bar_w <= 8 && !touches_notehead && !is_glyph_stroke && staff.line_ys.len() == 5 {
+            if is_valid_bar_width && !touches_notehead && !is_glyph_stroke && staff.line_ys.len() == 5 {
                 let r_lo = (bar_center + (1.0 * unit).round().max(8.0) as u32).min(w.saturating_sub(1));
                 let r_hi = (bar_center + (3.2 * unit).round().max(24.0) as u32).min(w.saturating_sub(1));
                 if r_hi <= r_lo + 4 {
@@ -8701,7 +9054,7 @@ fn detect_internal_barlines_on_staff(
                 }
             }
 
-            if bar_w <= 8 && !touches_notehead && !is_glyph_stroke && staff_continues_right {
+            if is_valid_bar_width && !touches_notehead && !is_glyph_stroke && staff_continues_right {
                 bars.push(bar_center);
                 x = bar_center + (2.5 * unit).round() as u32;
                 continue;
@@ -11154,8 +11507,19 @@ mod tests {
             vec!["Ténor".to_string(), "T.".to_string()],
             vec!["Basse".to_string(), "B.".to_string()],
         ];
-        let plan =
-            reconcile_score_clefs_and_keys_with_labels(&mut all_sys, &sys_labels, &canonical, 6);
+        let empty_ts: Vec<Vec<Option<(u8, u8)>>> = vec![
+            vec![None; 6],
+            vec![None; 5],
+            vec![None; 2],
+            vec![None; 6],
+        ];
+        let plan = reconcile_score_clefs_and_keys_with_labels(
+            &mut all_sys,
+            &sys_labels,
+            &canonical,
+            &empty_ts,
+            6,
+        );
         assert_eq!(plan.system_voice_assignments[0], vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(
             plan.system_voice_assignments[1],
@@ -11188,6 +11552,94 @@ mod tests {
             scan_plan.system_voice_assignments[1],
             vec![1, 2, 3, 4, 5],
             "La continuité des voix chantées doit conserver les voix actives 1..5"
+        );
+    }
+
+    #[test]
+    fn seven_four_time_signature_preserved_via_pdf_header_and_inferred_with_silent_top_voices() {
+        let mk_sym = |r: &str, p: &str| DecodedSymbol {
+            rhythm: r.to_string(),
+            pitch: p.to_string(),
+            lift: ".".to_string(),
+            position: ".".to_string(),
+            articulation: ".".to_string(),
+            slur: ".".to_string(),
+            attention: None,
+        };
+
+        // 1. Cas PDF vectoriel : 5 voix dont 4 en silence entier sur m.1 et 1 voix chantant 7 temps.
+        //    Le PDF déclare explicitement `7/4` : `reconcile_score_clefs_and_keys_with_labels` doit
+        //    injecter `timeSignature/7/4` sur toutes les voix et générer du `<beats>7</beats>/<beat-type>4</beat-type>`.
+        let mut s0_voices: Vec<Vec<DecodedSymbol>> = vec![
+            vec![
+                mk_sym("clef_G2", "."),
+                mk_sym("keySignature_-2", "."),
+                mk_sym("timeSignature/4", "."),
+                mk_sym("rest_1", "."),
+                mk_sym("barline", "."),
+            ],
+            vec![
+                mk_sym("clef_F4", "."),
+                mk_sym("keySignature_-2", "."),
+                mk_sym("timeSignature/4", "."),
+                mk_sym("note_4", "D3"),
+                mk_sym("note_4", "D3"),
+                mk_sym("note_4", "F3"),
+                mk_sym("note_4", "G3"),
+                mk_sym("note_4", "A3"),
+                mk_sym("note_4", "G3"),
+                mk_sym("note_4", "F3"),
+                mk_sym("barline", "."),
+            ],
+        ];
+        let mut all_refs: Vec<&mut Vec<Vec<DecodedSymbol>>> = vec![&mut s0_voices];
+        let sys_labels = vec![vec![None, None]];
+        let canon_labels = vec![Vec::new(), Vec::new()];
+        let pdf_ts = vec![vec![Some((7, 4)), Some((7, 4))]];
+        reconcile_score_clefs_and_keys_with_labels(
+            &mut all_refs,
+            &sys_labels,
+            &canon_labels,
+            &pdf_ts,
+            2,
+        );
+        assert_eq!(
+            infer_staff_expected_measure_ticks(&s0_voices[0]),
+            Some(336),
+            "7/4 explicite doit produire 336 ticks (7 × 48)"
+        );
+        let parts = build_choral_parts(2);
+        let (xml, notes) = build_musicxml_from_homr_parts("Test 7/4", &parts, &s0_voices, 60);
+        assert!(notes >= 7);
+        assert!(xml.contains("<beats>7</beats>"), "Le MusicXML doit déclarer 7 temps : {xml}");
+        assert!(xml.contains("<beat-type>4</beat-type>"));
+
+        // 2. Cas scan sans couche texte PDF (`timeSignature/4` uniquement, voix 1 muette, voix 2 chantant 7 noires) :
+        //    le vote inter-voix doit inférer 7/4 depuis la voix active au lieu de laisser la voix 1 muette imposer 4/4.
+        let scan_voices: Vec<Vec<DecodedSymbol>> = vec![
+            vec![
+                mk_sym("clef_G2", "."),
+                mk_sym("timeSignature/4", "."),
+                mk_sym("rest_1", "."),
+                mk_sym("barline", "."),
+            ],
+            vec![
+                mk_sym("clef_F4", "."),
+                mk_sym("timeSignature/4", "."),
+                mk_sym("note_4", "D3"),
+                mk_sym("note_4", "D3"),
+                mk_sym("note_4", "F3"),
+                mk_sym("note_4", "G3"),
+                mk_sym("note_4", "A3"),
+                mk_sym("note_4", "G3"),
+                mk_sym("note_4", "F3"),
+                mk_sym("barline", "."),
+            ],
+        ];
+        let (xml_scan, _) = build_musicxml_from_homr_parts("Scan 7/4", &parts, &scan_voices, 60);
+        assert!(
+            xml_scan.contains("<beats>7</beats>"),
+            "Même sans texte PDF, une mesure complète de 7 noires doit être inférée en 7/4 : {xml_scan}"
         );
     }
 }
