@@ -29,7 +29,7 @@ export interface UseTempoTapResult {
   pause: () => void;
   stop: () => void;
   seekToBeat: (beat: number) => void;
-  setManualBpm: (bpm: number) => void;
+  setManualBpm: (bpm: number, silent?: boolean) => void;
   resetTapAnchor: () => void;
   handleNoteTap: (beatPosition: number, nowMs?: number) => TempoTapFeedback;
 }
@@ -161,7 +161,7 @@ export function useTempoTap(
     setCurrentBeat(clampedBeat);
   }, []);
 
-  const setManualBpm = useCallback((nextBpm: number) => {
+  const setManualBpm = useCallback((nextBpm: number, silent = false) => {
     const clamped = Math.round(clampBpm(nextBpm) * 10) / 10;
     const now = performance.now();
     if (isRunningRef.current) {
@@ -176,7 +176,9 @@ export function useTempoTap(
     }
     bpmRef.current = clamped;
     setBpm(clamped);
-    onBpmChangeRef.current?.(clamped);
+    if (!silent) {
+      onBpmChangeRef.current?.(clamped);
+    }
   }, []);
 
   const resetTapAnchor = useCallback(() => {

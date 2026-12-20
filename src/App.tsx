@@ -124,12 +124,120 @@ export default function App() {
   const lastScheduledBeatRef = useRef<number>(-1);
   const isScrubbingCursorRef = useRef<boolean>(false);
 
+  // Références à jour pour la persistance automatique du tempo par morceau (sans boucle de rendu).
+  const metaRef = useRef<ProjectMeta>(meta);
+  metaRef.current = meta;
+  const booksRef = useRef<BookPayload[]>(books);
+  booksRef.current = books;
+  const activeScoreIdRef = useRef<string>(activeScoreId);
+  activeScoreIdRef.current = activeScoreId;
+  const activeProjectPathRef = useRef<string | null>(activeProjectPath);
+  activeProjectPathRef.current = activeProjectPath;
+
+  const bpmSaveTimerRef = useRef<number | null>(null);
+  const pendingBpmSaveRef = useRef<{
+    projectPath: string | null;
+    meta: ProjectMeta;
+    booksToSave: BookPayload[];
+  } | null>(null);
+
+  const flushPendingBpmSave = useCallback(() => {
+    if (bpmSaveTimerRef.current !== null) {
+      window.clearTimeout(bpmSaveTimerRef.current);
+      bpmSaveTimerRef.current = null;
+    }
+    const pending = pendingBpmSaveRef.current;
+    if (!pending) return;
+    pendingBpmSaveRef.current = null;
+
+    for (const book of pending.booksToSave) {
+      void adapter.saveBook(book).catch(() => {});
+    }
+    if (
+      pending.projectPath &&
+      pending.projectPath.toLowerCase().endsWith(".choral")
+    ) {
+      void adapter
+        .saveProject(pending.projectPath, pending.meta, null)
+        .catch(() => {});
+    }
+  }, [adapter]);
+
+  const schedulePersistBpmForCurrentScore = useCallback(
+    (nextBpm: number) => {
+      const roundedBpm = Math.round(Math.max(30, Math.min(220, nextBpm)));
+      const scoreId = activeScoreIdRef.current;
+      const projectPath = activeProjectPathRef.current;
+      const updatedMeta: ProjectMeta = {
+        ...metaRef.current,
+        bpm: roundedBpm,
+      };
+      metaRef.current = updatedMeta;
+      setMeta(updatedMeta);
+
+      // Met immédiatement à jour `override_bpm` dans tous les Books contenant ce morceau
+      // pour que changer de morceau instantanément conserve le tempo réglé.
+      const nowIso = new Date().toISOString();
+      const booksToSave: BookPayload[] = [];
+      const updatedBooks = booksRef.current.map((book) => {
+        const matches = book.items.some(
+          (item) =>
+            item.score_id === scoreId ||
+            (projectPath !== null && item.file_path === projectPath),
+        );
+        if (!matches) return book;
+        const nextBook: BookPayload = {
+          ...book,
+          updated_at: nowIso,
+          items: book.items.map((item) =>
+            item.score_id === scoreId ||
+            (projectPath !== null && item.file_path === projectPath)
+              ? { ...item, override_bpm: roundedBpm }
+              : item,
+          ),
+        };
+        booksToSave.push(nextBook);
+        return nextBook;
+      });
+
+      if (booksToSave.length > 0) {
+        booksRef.current = updatedBooks;
+        setBooks(updatedBooks);
+      }
+
+      pendingBpmSaveRef.current = {
+        projectPath,
+        meta: updatedMeta,
+        booksToSave,
+      };
+
+      if (bpmSaveTimerRef.current !== null) {
+        window.clearTimeout(bpmSaveTimerRef.current);
+      }
+      bpmSaveTimerRef.current = window.setTimeout(() => {
+        flushPendingBpmSave();
+      }, 380);
+    },
+    [flushPendingBpmSave],
+  );
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingBpmSave();
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      flushPendingBpmSave();
+    };
+  }, [flushPendingBpmSave]);
+
   const tempo = useTempoTap({
     initialBpm: meta.bpm,
     totalBeats,
     onBpmChange: (nextBpm) => {
-      setMeta((prev) => ({ ...prev, bpm: nextBpm }));
       void adapter.setBpm(nextBpm);
+      schedulePersistBpmForCurrentScore(nextBpm);
     },
   });
 
@@ -273,6 +381,17 @@ export default function App() {
         if (stored.length > 0) {
           setBooks(stored);
           setActiveBookId(stored[0].book_id);
+          const initialItem = stored[0].items.find(
+            (i) => i.score_id === activeScoreIdRef.current,
+          );
+          if (initialItem?.override_bpm != null) {
+            const restoredBpm = Math.round(
+              Math.max(30, Math.min(220, initialItem.override_bpm)),
+            );
+            setMeta((prev) => ({ ...prev, bpm: restoredBpm }));
+            tempo.setManualBpm(restoredBpm, true);
+            void adapter.setBpm(restoredBpm);
+          }
         } else {
           const seed = createDefaultBook();
           await adapter.saveBook(seed);
@@ -344,6 +463,7 @@ export default function App() {
       payload: ProjectPayload,
       addToCurrentBook: boolean,
     ) => {
+      flushPendingBpmSave();
       tempo.stop();
       lastScheduledBeatRef.current = -1;
       setTouchMode("ear");
@@ -355,12 +475,26 @@ export default function App() {
       );
       enrichedMeta.parts = applyVoicePreference(enrichedMeta.parts);
 
+      // Si ce morceau existe déjà dans le Book actif avec un tempo personnalisé et que
+      // l'archive ne porte que le tempo par défaut (90 BPM), préserve le tempo du Book.
+      const existingBookItem = activeBook?.items.find(
+        (i) => i.score_id === scoreId || i.file_path === payload.path,
+      );
+      if (
+        existingBookItem?.override_bpm != null &&
+        Math.round(enrichedMeta.bpm) === 90 &&
+        Math.round(existingBookItem.override_bpm) !== 90
+      ) {
+        enrichedMeta.bpm = Math.round(existingBookItem.override_bpm);
+      }
+
       setActiveScoreId(scoreId);
       setActiveProjectPath(payload.path);
       setProjectLoadNonce((n) => n + 1);
       setMeta(enrichedMeta);
       setMusicxml(payload.musicxml);
-      tempo.setManualBpm(enrichedMeta.bpm);
+      tempo.setManualBpm(enrichedMeta.bpm, true);
+      await adapter.setBpm(enrichedMeta.bpm);
       await adapter.syncParts(
         enrichedMeta.parts,
         enrichedMeta.transposition_semitones,
@@ -377,7 +511,7 @@ export default function App() {
             order: activeBook.items.length,
             custom_label: enrichedMeta.title,
             note: null,
-            override_bpm: enrichedMeta.bpm,
+            override_bpm: Math.round(enrichedMeta.bpm),
             override_transposition: enrichedMeta.transposition_semitones,
           };
           await persistBook({
@@ -391,11 +525,19 @@ export default function App() {
         `Partition chargée : ${enrichedMeta.title} (${enrichedMeta.parts.length} voix)`,
       );
     },
-    [activeBook, adapter, applyVoicePreference, persistBook, tempo],
+    [
+      activeBook,
+      adapter,
+      applyVoicePreference,
+      flushPendingBpmSave,
+      persistBook,
+      tempo,
+    ],
   );
 
   const openBookItem = useCallback(
     async (item: BookItem) => {
+      flushPendingBpmSave();
       tempo.stop();
       lastScheduledBeatRef.current = -1;
       setTouchMode("ear");
@@ -446,13 +588,14 @@ export default function App() {
       nextMeta.parts = applyVoicePreference(nextMeta.parts);
       setMeta(nextMeta);
       setMusicxml(nextMusicXml);
-      tempo.setManualBpm(nextMeta.bpm);
+      tempo.setManualBpm(nextMeta.bpm, true);
+      await adapter.setBpm(nextMeta.bpm);
       await adapter.syncParts(nextMeta.parts, nextMeta.transposition_semitones);
       setStatusMessage(
         `Partition ouverte : ${item.custom_label ?? nextMeta.title}`,
       );
     },
-    [adapter, applyVoicePreference, tempo],
+    [adapter, applyVoicePreference, flushPendingBpmSave, tempo],
   );
 
   const handleOpenScoreFile = async (file: File) => {
@@ -656,6 +799,12 @@ export default function App() {
   };
 
   const handleSave = async () => {
+    if (bpmSaveTimerRef.current !== null) {
+      window.clearTimeout(bpmSaveTimerRef.current);
+      bpmSaveTimerRef.current = null;
+    }
+    pendingBpmSaveRef.current = null;
+
     const roundedBpm = Math.round(tempo.bpm);
     const updatedMeta: ProjectMeta = { ...meta, bpm: roundedBpm };
     setMeta(updatedMeta);
