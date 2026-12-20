@@ -2425,6 +2425,63 @@ fn xml_inner_text<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     Some(block[s..e].trim())
 }
 
+/// Extrait le tempo initial (en noires par minute, `30.0..=240.0`) depuis un document MusicXML
+/// (`<sound tempo="..."/>` en priorité, sinon `<metronome><beat-unit>...</beat-unit><per-minute>...</per-minute>`).
+pub fn extract_tempo_from_musicxml(xml: &str) -> Option<f32> {
+    // 1. Attribut `tempo="..."` sur une balise `<sound ...>`
+    let mut pos = 0usize;
+    while let Some((s, e)) = find_xml_element_range(xml, "sound", pos) {
+        let tag = &xml[s..e];
+        for key in ["tempo=\"", "tempo='"] {
+            if let Some(kp) = tag.find(key) {
+                let quote = key.as_bytes()[key.len() - 1] as char;
+                let rest = &tag[kp + key.len()..];
+                if let Some(end_q) = rest.find(quote) {
+                    if let Ok(val) = rest[..end_q].trim().parse::<f32>() {
+                        if val.is_finite() && (25.0..=260.0).contains(&val) {
+                            return Some(val.clamp(30.0, 220.0));
+                        }
+                    }
+                }
+            }
+        }
+        pos = e;
+    }
+
+    // 2. Balise `<metronome>` (`<beat-unit>`, `<beat-unit-dot/>`, `<per-minute>`)
+    if let Some((ms, me)) = find_xml_tag_range(xml, "metronome", 0) {
+        let block = &xml[ms..me];
+        if let Some(pm_raw) = xml_inner_text(block, "per-minute") {
+            let numeric: String = pm_raw
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(pm) = numeric.parse::<f32>() {
+                if pm.is_finite() && pm >= 15.0 && pm <= 320.0 {
+                    let unit = xml_inner_text(block, "beat-unit").unwrap_or("quarter");
+                    let mut factor = match unit {
+                        "whole" => 4.0f32,
+                        "half" => 2.0,
+                        "quarter" => 1.0,
+                        "eighth" => 0.5,
+                        "16th" => 0.25,
+                        _ => 1.0,
+                    };
+                    if block.contains("<beat-unit-dot") {
+                        factor *= 1.5;
+                    }
+                    let quarter_bpm = pm * factor;
+                    if (25.0..=260.0).contains(&quarter_bpm) {
+                        return Some(quarter_bpm.clamp(30.0, 220.0));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn find_part_range(xml: &str, part_id: &str) -> Option<(usize, usize)> {
     let target_attr = format!("id=\"{part_id}\"");
     let mut pos = 0usize;
@@ -4092,5 +4149,17 @@ mod tests {
             !updated.contains("<alter>1</alter>"),
             "Plus aucun G#4 ne doit rester dans M2 : {updated}"
         );
+    }
+
+    #[test]
+    fn extracts_tempo_from_sound_and_dotted_metronome() {
+        let xml_sound = r#"<score-partwise><part id="P1"><measure number="1"><direction><sound tempo="124"/></direction></measure></part></score-partwise>"#;
+        assert_eq!(extract_tempo_from_musicxml(xml_sound), Some(124.0));
+
+        let xml_dotted = r#"<score-partwise><part id="P1"><measure number="1"><direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>66</per-minute></metronome></direction-type></direction></measure></part></score-partwise>"#;
+        assert_eq!(extract_tempo_from_musicxml(xml_dotted), Some(99.0));
+
+        let xml_half = r#"<score-partwise><part id="P1"><measure number="1"><direction><direction-type><metronome><beat-unit>half</beat-unit><per-minute>64</per-minute></metronome></direction-type></direction></measure></part></score-partwise>"#;
+        assert_eq!(extract_tempo_from_musicxml(xml_half), Some(128.0));
     }
 }

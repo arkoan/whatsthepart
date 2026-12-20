@@ -814,6 +814,41 @@ select {
   color: var(--text-primary);
 }
 
+.stepper-value.tempo-scrub-field {
+  cursor: ew-resize;
+  user-select: none;
+  padding: 0 4px;
+}
+
+.stepper-value.tempo-scrub-field .tempo-note-icon {
+  color: var(--accent-strong);
+  font-size: 0.8rem;
+}
+
+.stepper-value.tempo-scrub-field input {
+  cursor: ew-resize;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.stepper-value.tempo-scrub-field input:focus {
+  cursor: text;
+  background: var(--bg-surface);
+  border-radius: 3px;
+}
+
+.stepper-value.tempo-scrub-field input::-webkit-outer-spin-button,
+.stepper-value.tempo-scrub-field input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.stepper-control.is-scrubbing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
+}
+
 .stepper-value input {
   width: 34px;
   border: none;
@@ -2282,6 +2317,101 @@ select {
   }
 
   .score-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------------- Propriétés du Book (popup + sous-titre sidebar) ---------------- */
+.sidebar-book-subtitle {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  padding: 0 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.book-properties-modal {
+  width: min(490px, calc(100vw - 24px));
+}
+
+.book-props-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.book-props-body {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+}
+
+.book-props-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.book-props-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.book-props-field > span {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.book-props-field input,
+.book-props-field textarea {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  outline: none;
+  resize: vertical;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.book-props-field input:focus,
+.book-props-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
+}
+
+.book-props-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.book-props-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.book-props-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .book-props-row {
     grid-template-columns: 1fr;
   }
 }

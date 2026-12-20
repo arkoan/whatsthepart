@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   ChevronLeft,
@@ -84,6 +85,81 @@ export function TransportBar({
   onChangeBpm,
   onChangeTransposition,
 }: TransportBarProps) {
+  const [isScrubbingBpm, setIsScrubbingBpm] = useState(false);
+  const [bpmDraftText, setBpmDraftText] = useState<string | null>(null);
+  const bpmInputRef = useRef<HTMLInputElement | null>(null);
+  const bpmDragRef = useRef<{
+    startX: number;
+    startY: number;
+    startBpm: number;
+    hasDragged: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    const handleMove = (event: PointerEvent) => {
+      const drag = bpmDragRef.current;
+      if (!drag) return;
+      const dx = event.clientX - drag.startX;
+      const dy = drag.startY - event.clientY;
+      if (!drag.hasDragged && Math.hypot(dx, dy) < 4) {
+        return;
+      }
+      if (!drag.hasDragged) {
+        drag.hasDragged = true;
+        setIsScrubbingBpm(true);
+        setBpmDraftText(null);
+        bpmInputRef.current?.blur();
+        document.body.style.cursor = "ew-resize";
+        document.body.style.userSelect = "none";
+      }
+      event.preventDefault();
+      // Glisser vers la droite ou vers le haut augmente le tempo ; gauche ou bas le diminue.
+      // Maintenir Shift active un réglage fin.
+      const dominantPx = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+      const pxPerBpm = event.shiftKey ? 8 : 2.5;
+      const nextBpm = Math.max(
+        30,
+        Math.min(220, Math.round(drag.startBpm + dominantPx / pxPerBpm)),
+      );
+      onChangeBpm(nextBpm);
+    };
+
+    const handleEnd = () => {
+      const drag = bpmDragRef.current;
+      if (!drag) return;
+      const didDrag = drag.hasDragged;
+      bpmDragRef.current = null;
+      if (didDrag) {
+        setIsScrubbingBpm(false);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleEnd);
+    window.addEventListener("pointercancel", handleEnd);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [onChangeBpm]);
+
+  const handleBpmPointerDown = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    // Si l'utilisateur édite déjà le champ au clavier, laisse la sélection texte normale.
+    if (document.activeElement === bpmInputRef.current) return;
+    bpmDragRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      startBpm: Math.round(bpm),
+      hasDragged: false,
+    };
+  };
+
   return (
     <header className="transport-bar">
       <div className="transport-group">
@@ -287,7 +363,10 @@ export function TransportBar({
           </button>
         </div>
 
-        <div className="stepper-control" aria-label="Tempo en BPM">
+        <div
+          className={`stepper-control ${isScrubbingBpm ? "is-scrubbing" : ""}`}
+          aria-label="Tempo en BPM"
+        >
           <button
             type="button"
             onClick={() => onChangeBpm(bpm - 2)}
@@ -295,17 +374,47 @@ export function TransportBar({
           >
             −
           </button>
-          <label className="stepper-value">
-            <span>♩</span>
+          <label
+            className="stepper-value tempo-scrub-field"
+            onPointerDown={handleBpmPointerDown}
+            title="Cliquer-glisser (↔ ou ↕) pour faire varier le tempo (Maj = fin), ou cliquer pour saisir"
+          >
+            <span className="tempo-note-icon" aria-hidden="true">
+              ♩
+            </span>
             <input
+              ref={bpmInputRef}
               type="number"
               min={30}
               max={220}
-              value={Math.round(bpm)}
+              value={bpmDraftText ?? String(Math.round(bpm))}
+              onFocus={(e) => {
+                setBpmDraftText(String(Math.round(bpm)));
+                e.currentTarget.select();
+              }}
               onChange={(e) => {
-                const parsed = Number(e.target.value);
-                if (!Number.isNaN(parsed)) {
+                const raw = e.target.value;
+                setBpmDraftText(raw);
+                const parsed = Number(raw);
+                if (raw.trim() !== "" && Number.isFinite(parsed) && parsed >= 30 && parsed <= 220) {
                   onChangeBpm(parsed);
+                }
+              }}
+              onBlur={() => {
+                if (bpmDraftText !== null) {
+                  const parsed = Number(bpmDraftText);
+                  if (Number.isFinite(parsed)) {
+                    onChangeBpm(Math.max(30, Math.min(220, Math.round(parsed))));
+                  }
+                }
+                setBpmDraftText(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                } else if (e.key === "Escape") {
+                  setBpmDraftText(null);
+                  e.currentTarget.blur();
                 }
               }}
             />

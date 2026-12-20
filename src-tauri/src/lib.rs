@@ -262,6 +262,27 @@ fn save_project(
     Ok(())
 }
 
+#[tauri::command]
+fn save_project_as(
+    state: State<'_, AppState>,
+    src_path: Option<String>,
+    dest_path: String,
+    meta: ProjectMeta,
+    musicxml: Option<String>,
+) -> Result<String, String> {
+    let src = src_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let dest = Path::new(&dest_path);
+    books::save_project_as(src, dest, &meta, musicxml.as_deref())?;
+    state
+        .audio
+        .sync_project_parts(meta.parts.clone(), meta.transposition_semitones)?;
+    Ok(dest_path)
+}
+
 // ============================================================================
 // Commandes IPC — Audio temps réel & Mixage
 // ============================================================================
@@ -466,6 +487,188 @@ async fn gdrive_share_book(
         .await
 }
 
+#[cfg(desktop)]
+fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let open_item = MenuItem::with_id(app, "open", "Ouvrir…", true, Some("CmdOrCtrl+O"))?;
+    let import_pdf_item = MenuItem::with_id(
+        app,
+        "import-pdf",
+        "Importer un PDF (OMR)…",
+        true,
+        Some("CmdOrCtrl+I"),
+    )?;
+    let save_item = MenuItem::with_id(app, "save", "Sauvegarder", true, Some("CmdOrCtrl+S"))?;
+    let save_as_item = MenuItem::with_id(
+        app,
+        "save-as",
+        "Sauvegarder sous…",
+        true,
+        Some("CmdOrCtrl+Shift+S"),
+    )?;
+    let import_book_item = MenuItem::with_id(
+        app,
+        "import-book",
+        "Importer un Book (.choralbook)…",
+        true,
+        None::<&str>,
+    )?;
+    let export_book_item = MenuItem::with_id(
+        app,
+        "export-book",
+        "Exporter le Book (.choralbook)…",
+        true,
+        None::<&str>,
+    )?;
+
+    let file_menu = Submenu::with_items(
+        app,
+        "Fichier",
+        true,
+        &[
+            &open_item,
+            &import_pdf_item,
+            &PredefinedMenuItem::separator(app)?,
+            &save_item,
+            &save_as_item,
+            &PredefinedMenuItem::separator(app)?,
+            &import_book_item,
+            &export_book_item,
+        ],
+    )?;
+
+    let book_props_item = MenuItem::with_id(
+        app,
+        "book-properties",
+        "Propriétés du Book…",
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
+    let new_book_item = MenuItem::with_id(
+        app,
+        "new-book",
+        "Nouveau Book…",
+        true,
+        Some("CmdOrCtrl+N"),
+    )?;
+
+    let book_menu = Submenu::with_items(
+        app,
+        "Book",
+        true,
+        &[
+            &book_props_item,
+            &new_book_item,
+            &PredefinedMenuItem::separator(app)?,
+            &export_book_item,
+        ],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "Édition",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("Annuler"))?,
+            &PredefinedMenuItem::redo(app, Some("Rétablir"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("Couper"))?,
+            &PredefinedMenuItem::copy(app, Some("Copier"))?,
+            &PredefinedMenuItem::paste(app, Some("Coller"))?,
+            &PredefinedMenuItem::select_all(app, Some("Tout sélectionner"))?,
+        ],
+    )?;
+
+    let play_pause_item = MenuItem::with_id(
+        app,
+        "play-pause",
+        "Lecture / Pause",
+        true,
+        None::<&str>,
+    )?;
+    let restart_item = MenuItem::with_id(
+        app,
+        "restart",
+        "Revenir au début",
+        true,
+        None::<&str>,
+    )?;
+    let chord_item = MenuItem::with_id(
+        app,
+        "starting-chord",
+        "Jouer l'accord de départ",
+        true,
+        None::<&str>,
+    )?;
+
+    let playback_menu = Submenu::with_items(
+        app,
+        "Lecture",
+        true,
+        &[&play_pause_item, &restart_item, &chord_item],
+    )?;
+
+    let window_menu = Submenu::with_items(
+        app,
+        "Fenêtre",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("Réduire"))?,
+            &PredefinedMenuItem::maximize(app, Some("Agrandir"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some("Fermer"))?,
+        ],
+    )?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = Submenu::with_items(
+            app,
+            "What's The Part!",
+            true,
+            &[
+                &PredefinedMenuItem::about(app, Some("À propos de What's The Part!"), None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &book_props_item,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::services(app, Some("Services"))?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, Some("Masquer What's The Part!"))?,
+                &PredefinedMenuItem::hide_others(app, Some("Masquer les autres"))?,
+                &PredefinedMenuItem::show_all(app, Some("Tout afficher"))?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::quit(app, Some("Quitter What's The Part!"))?,
+            ],
+        )?;
+        Menu::with_items(
+            app,
+            &[
+                &app_menu,
+                &file_menu,
+                &book_menu,
+                &edit_menu,
+                &playback_menu,
+                &window_menu,
+            ],
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Menu::with_items(
+            app,
+            &[
+                &file_menu,
+                &book_menu,
+                &edit_menu,
+                &playback_menu,
+                &window_menu,
+            ],
+        )
+    }
+}
+
 // ============================================================================
 // Point d'entrée commun Desktop (macOS / Windows) + Mobile (Android)
 // ============================================================================
@@ -477,6 +680,12 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::new())
         .setup(|app| {
+            #[cfg(desktop)]
+            {
+                if let Ok(menu) = build_desktop_menu(app) {
+                    let _ = app.set_menu(menu);
+                }
+            }
             // Recherche automatique d'un SoundFont .sf2 (ressources, app_data_dir ou dossier dev).
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Ok(resource_dir) = app.path().resource_dir() {
@@ -503,6 +712,25 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if matches!(
+                id,
+                "open"
+                    | "import-pdf"
+                    | "save"
+                    | "save-as"
+                    | "import-book"
+                    | "export-book"
+                    | "book-properties"
+                    | "new-book"
+                    | "play-pause"
+                    | "restart"
+                    | "starting-chord"
+            ) {
+                let _ = app.emit("menu-action", id);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             omr_get_status,
             omr_set_settings,
@@ -514,6 +742,7 @@ pub fn run() {
             replace_measure_in_project,
             load_project,
             save_project,
+            save_project_as,
             play_single_note,
             play_starting_chord,
             stop_note,

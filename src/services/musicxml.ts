@@ -30,22 +30,40 @@ export function parseMusicXmlInfo(
     doc.querySelector("movement-title")?.textContent?.trim() ||
     fallbackTitle;
 
-  // Recherche du premier tempo explicite (<sound tempo="..."/> ou <per-minute>)
+  // Recherche du premier tempo explicite (<sound tempo="..."/> ou <metronome>)
   let bpm = 90;
   const soundTempoAttr = doc
     .querySelector("sound[tempo]")
     ?.getAttribute("tempo");
   if (soundTempoAttr) {
     const parsed = Number(soundTempoAttr);
-    if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 220) {
-      bpm = Math.round(parsed);
+    if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 240) {
+      bpm = Math.round(Math.max(30, Math.min(220, parsed)));
     }
   } else {
-    const perMinute = doc.querySelector("metronome > per-minute")?.textContent;
+    const metronomeEl = doc.querySelector("metronome");
+    const perMinute = metronomeEl?.querySelector("per-minute")?.textContent;
     if (perMinute) {
       const parsed = Number(perMinute.trim());
-      if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 220) {
-        bpm = Math.round(parsed);
+      if (Number.isFinite(parsed) && parsed >= 15 && parsed <= 320) {
+        const beatUnit =
+          metronomeEl?.querySelector("beat-unit")?.textContent?.trim() ??
+          "quarter";
+        const hasDot = Boolean(metronomeEl?.querySelector("beat-unit-dot"));
+        const unitFactor =
+          beatUnit === "whole"
+            ? 4
+            : beatUnit === "half"
+              ? 2
+              : beatUnit === "eighth"
+                ? 0.5
+                : beatUnit === "16th"
+                  ? 0.25
+                  : 1;
+        const quarterBpm = parsed * unitFactor * (hasDot ? 1.5 : 1);
+        if (quarterBpm >= 25 && quarterBpm <= 260) {
+          bpm = Math.round(Math.max(30, Math.min(220, quarterBpm)));
+        }
       }
     }
   }

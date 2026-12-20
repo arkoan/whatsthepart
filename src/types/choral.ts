@@ -72,9 +72,25 @@ export interface BookPayload {
   schema_version: number;
   book_id: string;
   title: string;
+  description?: string | null;
+  choir_name?: string | null;
+  season?: string | null;
   updated_at: string;
   items: BookItem[];
 }
+
+export type AppMenuAction =
+  | "open"
+  | "import-pdf"
+  | "save"
+  | "save-as"
+  | "import-book"
+  | "export-book"
+  | "book-properties"
+  | "new-book"
+  | "play-pause"
+  | "restart"
+  | "starting-chord";
 
 export interface BookSummary {
   book_id: string;

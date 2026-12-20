@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,10 @@ use std::time::Instant;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::content::ops::TypedInstruction;
+use hayro::hayro_syntax::content::TypedIter;
+use hayro::hayro_syntax::object::{Array, Dict, Name, Number, Object, Stream};
+use hayro::hayro_syntax::page::Resources;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
@@ -99,6 +104,7 @@ pub struct LocalOnnxOmrBackend {
     pub models_dir: PathBuf,
     pub worker_count: usize,
     pub intra_threads: usize,
+    pub default_bpm: u32,
 }
 
 impl LocalOnnxOmrBackend {
@@ -107,6 +113,7 @@ impl LocalOnnxOmrBackend {
             models_dir,
             worker_count: 1,
             intra_threads: 2,
+            default_bpm: 90,
         }
     }
 
@@ -115,7 +122,13 @@ impl LocalOnnxOmrBackend {
             models_dir,
             worker_count: worker_count.max(1),
             intra_threads: intra_threads.max(1),
+            default_bpm: 90,
         }
+    }
+
+    pub fn with_bpm(mut self, bpm: u32) -> Self {
+        self.default_bpm = bpm.clamp(30, 220);
+        self
     }
 
     pub fn are_models_present(&self) -> bool {
@@ -558,7 +571,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
         }
 
         let (musicxml, recognized_notes) =
-            build_musicxml_from_homr_parts(title, parts, &part_symbols, 90);
+            build_musicxml_from_homr_parts(title, parts, &part_symbols, self.default_bpm);
 
         let mut warnings = Vec::new();
         if recognized_notes == 0 {
@@ -1006,11 +1019,16 @@ where
     let detected_voices = estimate_voice_count(&rasterized_pages);
     let parts = build_choral_parts(detected_voices);
 
+    let detected_tempo_opt = detect_tempo_from_pdf_bytes(&pdf_bytes);
+    let detected_bpm = detected_tempo_opt.unwrap_or(90.0).clamp(30.0, 220.0);
+    let detected_bpm_u32 = detected_bpm.round() as u32;
+
     let backend = LocalOnnxOmrBackend::with_threading(
         models_dir,
         hardware.planned_workers,
         hardware.planned_intra_threads,
-    );
+    )
+    .with_bpm(detected_bpm_u32);
     let recognition = backend.recognize(&title, &rasterized_pages, &parts, &mut on_progress)?;
 
     on_progress(OmrProgressEvent {
@@ -1019,8 +1037,8 @@ where
         total_pages: page_count,
         percent: 96,
         message: format!(
-            "Empaquetage .choral ({} note(s) reconnues + source.pdf)…",
-            recognition.recognized_notes
+            "Empaquetage .choral ({} note(s) reconnues, ♩ = {} BPM + source.pdf)…",
+            recognition.recognized_notes, detected_bpm_u32
         ),
     });
 
@@ -1033,7 +1051,7 @@ where
     let meta = ProjectMeta {
         schema_version: CURRENT_SCHEMA_VERSION,
         title: title.clone(),
-        bpm: 90.0,
+        bpm: detected_bpm,
         transposition_semitones: 0,
         parts: parts.clone(),
     };
@@ -1082,10 +1100,16 @@ where
         percent: 100,
         message: if recognition.used_onnx_recognition {
             format!(
-                "Reconnaissance terminée en {:.1} s ({} workers) : {} note(s) extraites.",
+                "Reconnaissance terminée en {:.1} s ({} workers) : {} note(s), ♩ = {} BPM{}.",
                 elapsed_ms as f64 / 1000.0,
                 hardware.planned_workers,
-                recognition.recognized_notes
+                recognition.recognized_notes,
+                detected_bpm_u32,
+                if detected_tempo_opt.is_some() {
+                    " (lu sur le PDF)"
+                } else {
+                    " (par défaut)"
+                }
             )
         } else {
             "Rastérisation terminée (modèles ONNX non installés).".to_string()
@@ -1105,6 +1129,730 @@ where
         workers_used: hardware.planned_workers,
         profile_used: settings.model_profile,
     })
+}
+
+// ============================================================================
+// Extraction automatique du tempo initial depuis le PDF source (100 % Rust)
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct PdfFontDecoder {
+    cmap: HashMap<u16, String>,
+    code_bytes: usize,
+    is_music_font: bool,
+}
+
+impl PdfFontDecoder {
+    fn decode(&self, raw: &[u8]) -> String {
+        if self.cmap.is_empty() {
+            return raw
+                .iter()
+                .map(|&b| {
+                    if (0x20..=0x7E).contains(&b) {
+                        b as char
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+        }
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            if self.code_bytes >= 2 && i + 1 < raw.len() {
+                let code = u16::from_be_bytes([raw[i], raw[i + 1]]);
+                if let Some(s) = self.cmap.get(&code) {
+                    out.push_str(s);
+                    i += 2;
+                    continue;
+                }
+            }
+            let code1 = raw[i] as u16;
+            if let Some(s) = self.cmap.get(&code1) {
+                out.push_str(s);
+            } else if (0x20..=0x7E).contains(&raw[i]) {
+                out.push(raw[i] as char);
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+fn decode_utf16be_hex(hex: &str) -> String {
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() < 2 {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(clean.len() / 2);
+    let mut idx = 0usize;
+    while idx + 1 < clean.len() {
+        if let Ok(b) = u8::from_str_radix(&clean[idx..idx + 2], 16) {
+            bytes.push(b);
+        }
+        idx += 2;
+    }
+    if bytes.len() == 1 {
+        return (bytes[0] as char).to_string();
+    }
+    let u16s: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
+fn extract_angle_hex_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_l) = s[pos..].find('<') {
+        let l = pos + rel_l + 1;
+        let Some(rel_r) = s[l..].find('>') else {
+            break;
+        };
+        let r = l + rel_r;
+        out.push(s[l..r].trim());
+        pos = r + 1;
+    }
+    out
+}
+
+fn parse_tounicode_cmap(data: &[u8]) -> (HashMap<u16, String>, usize) {
+    let txt = String::from_utf8_lossy(data);
+    let mut map: HashMap<u16, String> = HashMap::new();
+    let mut max_code_bytes = 1usize;
+
+    let mut pos = 0usize;
+    while let Some(rel) = txt[pos..].find("beginbfchar") {
+        let start = pos + rel + "beginbfchar".len();
+        let Some(end_rel) = txt[start..].find("endbfchar") else {
+            break;
+        };
+        let block = &txt[start..start + end_rel];
+        let toks = extract_angle_hex_tokens(block);
+        for pair in toks.chunks_exact(2) {
+            if pair[0].len() > 2 {
+                max_code_bytes = 2;
+            }
+            if let Ok(code) = u16::from_str_radix(pair[0], 16) {
+                let decoded = decode_utf16be_hex(pair[1]);
+                if !decoded.is_empty() {
+                    map.insert(code, decoded);
+                }
+            }
+        }
+        pos = start + end_rel + "endbfchar".len();
+    }
+
+    pos = 0;
+    while let Some(rel) = txt[pos..].find("beginbfrange") {
+        let start = pos + rel + "beginbfrange".len();
+        let Some(end_rel) = txt[start..].find("endbfrange") else {
+            break;
+        };
+        let block = &txt[start..start + end_rel];
+        for line in block.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(br_s) = line.find('[') {
+                let head_toks = extract_angle_hex_tokens(&line[..br_s]);
+                let arr_toks = extract_angle_hex_tokens(&line[br_s..]);
+                if head_toks.len() >= 2 {
+                    if head_toks[0].len() > 2 {
+                        max_code_bytes = 2;
+                    }
+                    if let (Ok(c_start), Ok(c_end)) = (
+                        u16::from_str_radix(head_toks[0], 16),
+                        u16::from_str_radix(head_toks[1], 16),
+                    ) {
+                        for (offset, dst_hex) in arr_toks.iter().enumerate() {
+                            let code = c_start.saturating_add(offset as u16);
+                            if code > c_end {
+                                break;
+                            }
+                            let decoded = decode_utf16be_hex(dst_hex);
+                            if !decoded.is_empty() {
+                                map.insert(code, decoded);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let toks = extract_angle_hex_tokens(line);
+                if toks.len() >= 3 {
+                    if toks[0].len() > 2 {
+                        max_code_bytes = 2;
+                    }
+                    if let (Ok(c_start), Ok(c_end), Ok(dst_start)) = (
+                        u16::from_str_radix(toks[0], 16),
+                        u16::from_str_radix(toks[1], 16),
+                        u32::from_str_radix(toks[2], 16),
+                    ) {
+                        let span = (c_end.saturating_sub(c_start)).min(256);
+                        for offset in 0..=span {
+                            if let Some(ch) = char::from_u32(dst_start + offset as u32) {
+                                map.insert(c_start + offset, ch.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = start + end_rel + "endbfrange".len();
+    }
+
+    (map, max_code_bytes)
+}
+
+fn mul_affine_2d(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn apply_affine_2d(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+#[derive(Debug, Clone)]
+struct PdfTextSpan {
+    x: f32,
+    y_from_top: f32,
+    text: String,
+    is_music_font: bool,
+}
+
+fn build_font_decoders(resources: &Resources<'_>) -> HashMap<Vec<u8>, PdfFontDecoder> {
+    let mut fonts: HashMap<Vec<u8>, PdfFontDecoder> = HashMap::new();
+
+    for key in resources.fonts.keys() {
+        let Some(font_dict) = resources.fonts.get::<Dict<'_>>(key.as_ref()) else {
+            continue;
+        };
+        let base_font = font_dict
+            .get::<Name<'_>>(b"BaseFont")
+            .map(|n| String::from_utf8_lossy(n.as_ref()).to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_music_font = [
+            "opus",
+            "maestro",
+            "bravura",
+            "leland",
+            "petaluma",
+            "sonata",
+            "fughetta",
+            "jazz",
+            "helsinki",
+            "engraver",
+            "metronome",
+            "music",
+        ]
+        .iter()
+        .any(|kw| base_font.contains(kw));
+
+        let (cmap, code_bytes) = font_dict
+            .get::<Stream<'_>>(b"ToUnicode")
+            .and_then(|s| s.decoded_data().ok())
+            .map(|d| parse_tounicode_cmap(&d))
+            .unwrap_or_default();
+
+        fonts.insert(
+            key.as_ref().to_vec(),
+            PdfFontDecoder {
+                cmap,
+                code_bytes,
+                is_music_font,
+            },
+        );
+    }
+
+    fonts
+}
+
+fn extract_stream_text_spans(
+    stream_bytes: &[u8],
+    resources: &Resources<'_>,
+    initial_ctm: [f32; 6],
+    page_h: f32,
+    depth: usize,
+    spans: &mut Vec<PdfTextSpan>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let fonts = build_font_decoders(resources);
+
+    let mut ctm = initial_ctm;
+    let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+    let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tlm = tm;
+    let mut leading: f32 = 0.0;
+    let mut cur_font: Vec<u8> = Vec::new();
+
+    let push_span = |spans: &mut Vec<PdfTextSpan>,
+                     ctm: [f32; 6],
+                     tm: [f32; 6],
+                     text: String,
+                     is_music_font: bool| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let (px, py) = apply_affine_2d(ctm, tm[4], tm[5]);
+        let y_from_top = (page_h - py).clamp(0.0, page_h * 1.2);
+        spans.push(PdfTextSpan {
+            x: px,
+            y_from_top,
+            text,
+            is_music_font,
+        });
+    };
+
+    let mut ops = TypedIter::new(stream_bytes);
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => ctm_stack.push(ctm),
+            TypedInstruction::RestoreState(_) => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
+            TypedInstruction::Transform(t) => {
+                let m = [
+                    t.0.as_f32(),
+                    t.1.as_f32(),
+                    t.2.as_f32(),
+                    t.3.as_f32(),
+                    t.4.as_f32(),
+                    t.5.as_f32(),
+                ];
+                ctm = mul_affine_2d(ctm, m);
+            }
+            TypedInstruction::XObject(xo) => {
+                if let Some(x_stream) = resources.x_objects.get::<Stream<'_>>(xo.0.as_ref()) {
+                    let is_form = x_stream
+                        .dict()
+                        .get::<Name<'_>>(b"Subtype")
+                        .map(|n| n.as_ref() == b"Form")
+                        .unwrap_or(false);
+                    if is_form {
+                        let form_matrix = x_stream
+                            .dict()
+                            .get::<Array<'_>>(b"Matrix")
+                            .map(|arr| {
+                                let vals: Vec<f32> = arr
+                                    .filter_iter::<Number>()
+                                    .map(|n| n.as_f32())
+                                    .collect();
+                                if vals.len() == 6 {
+                                    [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]
+                                } else {
+                                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                                }
+                            })
+                            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                        let child_ctm = mul_affine_2d(ctm, form_matrix);
+                        let child_res = x_stream
+                            .dict()
+                            .get::<Dict<'_>>(b"Resources")
+                            .map(Resources::new);
+                        let active_res = child_res.as_ref().unwrap_or(resources);
+                        if let Ok(decoded) = x_stream.decoded_data() {
+                            extract_stream_text_spans(
+                                &decoded,
+                                active_res,
+                                child_ctm,
+                                page_h,
+                                depth + 1,
+                                spans,
+                            );
+                        }
+                    }
+                }
+            }
+            TypedInstruction::BeginText(_) => {
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                tlm = tm;
+            }
+            TypedInstruction::TextLeading(tl) => {
+                leading = tl.0.as_f32();
+            }
+            TypedInstruction::TextFont(tf) => {
+                cur_font = tf.0.as_ref().to_vec();
+            }
+            TypedInstruction::SetTextMatrix(m) => {
+                tm = [
+                    m.0.as_f32(),
+                    m.1.as_f32(),
+                    m.2.as_f32(),
+                    m.3.as_f32(),
+                    m.4.as_f32(),
+                    m.5.as_f32(),
+                ];
+                tlm = tm;
+            }
+            TypedInstruction::NextLine(nl) => {
+                tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, nl.0.as_f32(), nl.1.as_f32()]);
+                tm = tlm;
+            }
+            TypedInstruction::NextLineAndSetLeading(nl) => {
+                leading = -nl.1.as_f32();
+                tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, nl.0.as_f32(), nl.1.as_f32()]);
+                tm = tlm;
+            }
+            TypedInstruction::NextLineUsingLeading(_) => {
+                tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                tm = tlm;
+            }
+            TypedInstruction::ShowText(st) => {
+                let (decoded, is_music) = fonts
+                    .get(&cur_font)
+                    .map(|f| (f.decode(st.0.as_bytes()), f.is_music_font))
+                    .unwrap_or_else(|| (String::from_utf8_lossy(st.0.as_bytes()).to_string(), false));
+                push_span(spans, ctm, tm, decoded, is_music);
+            }
+            TypedInstruction::NextLineAndShowText(st) => {
+                tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                tm = tlm;
+                let (decoded, is_music) = fonts
+                    .get(&cur_font)
+                    .map(|f| (f.decode(st.0.as_bytes()), f.is_music_font))
+                    .unwrap_or_else(|| (String::from_utf8_lossy(st.0.as_bytes()).to_string(), false));
+                push_span(spans, ctm, tm, decoded, is_music);
+            }
+            TypedInstruction::ShowTextWithParameters(st) => {
+                tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                tm = tlm;
+                let (decoded, is_music) = fonts
+                    .get(&cur_font)
+                    .map(|f| (f.decode(st.2.as_bytes()), f.is_music_font))
+                    .unwrap_or_else(|| (String::from_utf8_lossy(st.2.as_bytes()).to_string(), false));
+                push_span(spans, ctm, tm, decoded, is_music);
+            }
+            TypedInstruction::ShowTexts(arr) => {
+                let dec = fonts.get(&cur_font);
+                let is_music = dec.map(|f| f.is_music_font).unwrap_or(false);
+                let mut combined = String::new();
+                for obj in arr.0.filter_iter::<Object<'_>>() {
+                    match obj {
+                        Object::String(s) => {
+                            if let Some(f) = dec {
+                                combined.push_str(&f.decode(s.as_bytes()));
+                            } else {
+                                combined.push_str(&String::from_utf8_lossy(s.as_bytes()));
+                            }
+                        }
+                        Object::Number(n) => {
+                            if n.as_f32() < -220.0 && !combined.ends_with(' ') {
+                                combined.push(' ');
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                push_span(spans, ctm, tm, combined, is_music);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_page_text_lines(page: &hayro::hayro_syntax::page::Page<'_>) -> Vec<(f32, String)> {
+    let (_, page_h) = page.base_dimensions();
+    let mut spans: Vec<PdfTextSpan> = Vec::new();
+    if let Some(stream) = page.page_stream() {
+        extract_stream_text_spans(
+            stream,
+            page.resources(),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            page_h,
+            0,
+            &mut spans,
+        );
+    }
+
+    // Regroupe les spans sur la même ligne horizontale (`|dy| <= 10 pt`) et trie de gauche à droite.
+    spans.sort_by(|a, b| {
+        a.y_from_top
+            .partial_cmp(&b.y_from_top)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut lines: Vec<(f32, Vec<PdfTextSpan>)> = Vec::new();
+    for sp in spans {
+        if let Some((ly, grp)) = lines.last_mut() {
+            if (sp.y_from_top - *ly).abs() <= 10.0 {
+                grp.push(sp);
+                continue;
+            }
+        }
+        lines.push((sp.y_from_top, vec![sp]));
+    }
+
+    lines
+        .into_iter()
+        .map(|(y, mut grp)| {
+            grp.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            let mut s = String::new();
+            let mut prev_x: Option<f32> = None;
+            let mut prev_music = false;
+            for sp in grp {
+                if let Some(px) = prev_x {
+                    let dx = sp.x - px;
+                    if (dx > 8.5 || (prev_music != sp.is_music_font && dx > 2.5))
+                        && !s.ends_with(' ')
+                    {
+                        s.push(' ');
+                    }
+                }
+                s.push_str(&sp.text);
+                prev_x = Some(sp.x + (sp.text.chars().count() as f32 * 4.5));
+                prev_music = sp.is_music_font;
+            }
+            (y / page_h.max(1.0), s)
+        })
+        .collect()
+}
+
+fn parse_first_bpm_number(s: &str) -> Option<f32> {
+    let trimmed = s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, 'c' | 'C' | 'a' | 'A' | '.' | '~' | '≈' | '(')
+    });
+    let mut digits = String::new();
+    let mut rest = trimmed;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            rest = &trimmed[idx + ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    if digits.len() < 2 || digits.len() > 3 {
+        return None;
+    }
+    let first: f32 = digits.parse().ok()?;
+    if !(28.0..=260.0).contains(&first) {
+        return None;
+    }
+    // Gère les fourchettes ex. `= 116-124` ou `= 116–124` -> moyenne `120`.
+    let rest_trim = rest.trim_start();
+    if let Some(after_dash) = rest_trim
+        .strip_prefix('-')
+        .or_else(|| rest_trim.strip_prefix('–'))
+        .or_else(|| rest_trim.strip_prefix('—'))
+    {
+        let after_trim = after_dash.trim_start();
+        let d2: String = after_trim
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if (2..=3).contains(&d2.len()) {
+            if let Ok(second) = d2.parse::<f32>() {
+                if (28.0..=260.0).contains(&second) && (second - first).abs() <= 40.0 {
+                    return Some(((first + second) * 0.5).round());
+                }
+            }
+        }
+    }
+    Some(first)
+}
+
+fn beat_unit_multiplier_before_eq(prefix: &str) -> f32 {
+    let p = prefix.trim();
+    if p.is_empty() {
+        return 1.0;
+    }
+    let dotted = p.ends_with('.') || p.ends_with('·') || p.ends_with('\u{E1E7}');
+    let core = p.trim_end_matches(|c: char| matches!(c, '.' | '·' | '\u{E1E7}' | ' '));
+    let last_token = core.split_whitespace().last().unwrap_or("");
+    let last_char = last_token.chars().last();
+
+    let base = match last_char {
+        // Blanche : `h`, `𝅗𝅥`, SMuFL `U+E1D3`, `U+E1D4`
+        Some('h') | Some('\u{1D15E}') | Some('\u{E1D3}') | Some('\u{E1D4}') => 2.0,
+        // Croche : `e`, `♪`, `𝅘𝅥𝅮`, SMuFL `U+E1D7`, `U+E1D8`
+        Some('e')
+        | Some('\u{266A}')
+        | Some('\u{1D160}')
+        | Some('\u{E1D7}')
+        | Some('\u{E1D8}') => 0.5,
+        // Noire : `q`, `♩`, `𝅘𝅥`, SMuFL `U+E1D5`, `U+E1D6`
+        Some('q')
+        | Some('\u{2669}')
+        | Some('\u{1D15F}')
+        | Some('\u{E1D5}')
+        | Some('\u{E1D6}') => 1.0,
+        _ => {
+            // Vérifie si le dernier mot complet est `half`, `quarter`, `eighth`
+            let lower = last_token.to_ascii_lowercase();
+            if lower == "half" {
+                2.0
+            } else if lower == "eighth" {
+                0.5
+            } else {
+                1.0
+            }
+        }
+    };
+    if dotted {
+        base * 1.5
+    } else {
+        base
+    }
+}
+
+/// Analyse les lignes de texte extraites des premières pages d'un PDF pour en déduire le tempo
+/// initial en noires par minute (`30.0..=220.0`).
+fn parse_tempo_from_pdf_lines(lines: &[(f32, String)]) -> Option<f32> {
+    let is_boilerplate = |lower: &str| -> bool {
+        lower.contains("copyright")
+            || lower.contains("sheetmusic")
+            || lower.contains("sheet music")
+            || lower.contains("purchased by")
+            || lower.contains("order ")
+            || lower.contains("all rights")
+            || lower.contains("http")
+            || lower.contains(".com")
+    };
+
+    // Passe 1 : indications métronomiques explicites (`= 122`, `q = 122`, `♩. = 66`, `BPM 120`, etc.)
+    // Priorité aux lignes dans les 60 % supérieurs de la page.
+    let mut best_metronome: Option<(f32, f32)> = None; // (y_norm, bpm)
+    for (y_norm, raw_line) in lines {
+        let lower = raw_line.to_ascii_lowercase();
+        if is_boilerplate(&lower) {
+            continue;
+        }
+
+        // 1a. Signe `=` suivi d'un nombre
+        let mut search_pos = 0usize;
+        while let Some(rel) = raw_line[search_pos..].find('=') {
+            let eq_idx = search_pos + rel;
+            let prefix = &raw_line[..eq_idx];
+            let suffix = &raw_line[eq_idx + 1..];
+            if let Some(val) = parse_first_bpm_number(suffix) {
+                let mult = beat_unit_multiplier_before_eq(prefix);
+                let quarter_bpm = (val * mult).round();
+                if (30.0..=220.0).contains(&quarter_bpm) {
+                    let is_better = best_metronome
+                        .map(|(by, _)| *y_norm < by)
+                        .unwrap_or(true);
+                    if is_better {
+                        best_metronome = Some((*y_norm, quarter_bpm));
+                    }
+                }
+            }
+            search_pos = eq_idx + 1;
+        }
+
+        // 1b. Motifs `BPM 120`, `120 BPM`, `M.M. 120`, `Tempo 120`
+        for kw in ["bpm", "m.m.", "tempo"] {
+            if let Some(kp) = lower.find(kw) {
+                let after = &raw_line[kp + kw.len()..];
+                let cleaned = after.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '=' | '.')
+                });
+                if let Some(val) = parse_first_bpm_number(cleaned) {
+                    if (30.0..=220.0).contains(&val) {
+                        let is_better = best_metronome
+                            .map(|(by, _)| *y_norm < by)
+                            .unwrap_or(true);
+                        if is_better {
+                            best_metronome = Some((*y_norm, val));
+                        }
+                    }
+                }
+                if kp > 0 {
+                    let before = raw_line[..kp].trim_end();
+                    let tail_digits: String = before
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if (2..=3).contains(&tail_digits.len()) {
+                        if let Ok(val) = tail_digits.parse::<f32>() {
+                            if (30.0..=220.0).contains(&val) {
+                                let is_better = best_metronome
+                                    .map(|(by, _)| *y_norm < by)
+                                    .unwrap_or(true);
+                                if is_better {
+                                    best_metronome = Some((*y_norm, val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, bpm)) = best_metronome {
+        return Some(bpm);
+    }
+
+    // Passe 2 (repli) : indications expressives / italiennes classiques dans la moitié supérieure.
+    const TEMPO_WORDS: [(&str, f32); 16] = [
+        ("presto", 176.0),
+        ("vivace", 156.0),
+        ("allegretto", 116.0),
+        ("allegro", 132.0),
+        ("moderato", 106.0),
+        ("moderately", 104.0),
+        ("andantino", 84.0),
+        ("andante", 76.0),
+        ("adagio", 64.0),
+        ("lento", 56.0),
+        ("largo", 50.0),
+        ("grave", 44.0),
+        ("maestoso", 84.0),
+        ("brightly", 124.0),
+        ("upbeat", 124.0),
+        ("slowly", 68.0),
+    ];
+
+    for (y_norm, raw_line) in lines {
+        if *y_norm > 0.55 {
+            continue;
+        }
+        let lower = raw_line.to_ascii_lowercase();
+        if is_boilerplate(&lower) {
+            continue;
+        }
+        for &(word, bpm) in &TEMPO_WORDS {
+            if lower
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|tok| tok == word)
+            {
+                return Some(bpm);
+            }
+        }
+    }
+
+    None
+}
+
+/// Tente de lire le tempo initial (`30..=220 BPM` à la noire) directement depuis les premières pages
+/// d'un PDF de partition (via décodage `hayro_syntax` + tables `ToUnicode` CMap).
+pub fn detect_tempo_from_pdf_bytes(pdf_bytes: &[u8]) -> Option<f32> {
+    let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec())).ok()?;
+    for page in pdf.pages().iter().take(3) {
+        let lines = extract_page_text_lines(page);
+        if let Some(bpm) = parse_tempo_from_pdf_lines(&lines) {
+            return Some(bpm);
+        }
+    }
+    None
 }
 
 /// Construit la table de localisation normalisée `(part_id, measure_number) -> zone PDF`
@@ -8173,5 +8921,35 @@ mod tests {
         assert_eq!(bars.len(), 2, "4/4 ne doit pas être détecté comme barre interne: {bars:?}");
         assert!((bars[0] as i32 - 420).abs() <= 2);
         assert!((bars[1] as i32 - 660).abs() <= 2);
+    }
+
+    #[test]
+    fn parses_tempo_from_pdf_lines_and_handles_beat_units_and_ranges() {
+        // Cas September (`q = 122`) avec copyright ignoré
+        let lines = vec![
+            (0.05, "Copyright © 1978 EMI Music".to_string()),
+            (0.18, "q = 122".to_string()),
+        ];
+        assert_eq!(parse_tempo_from_pdf_lines(&lines), Some(122.0));
+
+        // Noire pointée `♩. = 66` -> 99 BPM à la noire
+        let dotted = vec![(0.16, "♩. = 66".to_string())];
+        assert_eq!(parse_tempo_from_pdf_lines(&dotted), Some(99.0));
+
+        // Blanche `h = 72` -> 144 BPM à la noire
+        let half = vec![(0.16, "h = 72".to_string())];
+        assert_eq!(parse_tempo_from_pdf_lines(&half), Some(144.0));
+
+        // Fourchette `= 116-124` -> moyenne 120
+        let range = vec![(0.20, "Allegro (q = 116-124)".to_string())];
+        assert_eq!(parse_tempo_from_pdf_lines(&range), Some(120.0));
+
+        // Repli sur terme italien
+        let italian = vec![(0.15, "Andante espressivo".to_string())];
+        assert_eq!(parse_tempo_from_pdf_lines(&italian), Some(76.0));
+
+        // Format compact sans espace `q=122 A` (tel qu'extrait d'un PDF Sibelius/SheetMusicPlus)
+        let compact = vec![(0.159, "q=122 A".to_string())];
+        assert_eq!(parse_tempo_from_pdf_lines(&compact), Some(122.0));
     }
 }

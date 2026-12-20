@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import type {
+  AppMenuAction,
   BookPayload,
   BookSummary,
   DriveFileItem,
@@ -507,6 +508,52 @@ export class WebAdapter implements PlatformAdapter {
     };
     localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
     await this.syncParts(meta.parts, meta.transposition_semitones);
+  }
+
+  async saveProjectAs(
+    _srcPath: string | null,
+    destPath: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<string> {
+    const lower = destPath.toLowerCase();
+    const xml = musicxml ?? "";
+    const slug = (meta.title || "partition")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)/g, "") || "partition";
+
+    if (lower.endsWith(".musicxml") || lower.endsWith(".xml")) {
+      const blob = new Blob([xml], { type: "application/xml" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = destPath || `${slug}.musicxml`;
+      a.click();
+      URL.revokeObjectURL(url);
+      return a.download;
+    }
+
+    const zip = new JSZip();
+    zip.file("meta.json", JSON.stringify(meta, null, 2));
+    zip.file("score.musicxml", xml);
+    const blob = await zip.generateAsync({ type: "blob" });
+    const fileName = destPath.endsWith(".choral") ? destPath : `${slug}.choral`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+
+    await this.saveProject(`scores/${fileName}`, meta, xml);
+    return `scores/${fileName}`;
+  }
+
+  async onMenuAction(
+    _listener: (action: AppMenuAction) => void,
+  ): Promise<() => void> {
+    return () => {};
   }
 
   async syncParts(

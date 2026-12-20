@@ -8,6 +8,7 @@ import {
   PanelLeftClose,
   Plus,
   Search,
+  Settings2,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -26,9 +27,11 @@ export interface BookSidebarProps {
   onSelectBook: (bookId: string) => void;
   onSelectItem: (item: BookItem) => void;
   onCreateBook: (title: string) => void;
+  onOpenBookProperties: () => void;
   onReorderItem: (bookId: string, index: number, direction: -1 | 1) => void;
   onRemoveItem: (bookId: string, scoreId: string) => void;
   onExportBook: (bookId: string) => void;
+  onImportBookNative?: () => void;
   onImportChoralbookFile?: (file: File) => void;
   onToggleKeepMyVoice: (enabled: boolean) => void;
 }
@@ -45,9 +48,11 @@ export function BookSidebar({
   onSelectBook,
   onSelectItem,
   onCreateBook,
+  onOpenBookProperties,
   onReorderItem,
   onRemoveItem,
   onExportBook,
+  onImportBookNative,
   onImportChoralbookFile,
   onToggleKeepMyVoice,
 }: BookSidebarProps) {
@@ -127,6 +132,16 @@ export function BookSidebar({
           <button
             type="button"
             className="icon-btn"
+            disabled={!activeBook}
+            onClick={onOpenBookProperties}
+            title="Propriétés du Book (nom, chorale, notes…)"
+            aria-label="Propriétés du Book"
+          >
+            <Settings2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             onClick={() => setIsCreating((prev) => !prev)}
             title="Nouveau Book"
             aria-label="Créer un nouveau Book"
@@ -134,6 +149,14 @@ export function BookSidebar({
             <Plus size={14} />
           </button>
         </div>
+
+        {activeBook && (activeBook.choir_name || activeBook.season) && (
+          <div className="sidebar-book-subtitle" title={activeBook.description ?? undefined}>
+            {[activeBook.choir_name, activeBook.season]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+        )}
 
         {isCreating && (
           <form className="sidebar-create-form" onSubmit={handleCreateSubmit}>
@@ -277,6 +300,17 @@ export function BookSidebar({
           >
             <Download size={12} />
             Exporter .choralbook
+          </button>
+        )}
+
+        {onImportBookNative && (
+          <button
+            type="button"
+            className="btn-secondary-sm"
+            onClick={onImportBookNative}
+          >
+            <Upload size={12} />
+            Importer .choralbook
           </button>
         )}
 

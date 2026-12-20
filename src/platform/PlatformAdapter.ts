@@ -1,4 +1,5 @@
 import type {
+  AppMenuAction,
   BookPayload,
   BookSummary,
   DriveFileItem,
@@ -70,6 +71,13 @@ export interface PlatformAdapter {
     meta: ProjectMeta,
     musicxml?: string | null,
   ): Promise<void>;
+  saveProjectAs(
+    srcPath: string | null,
+    destPath: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<string>;
+  onMenuAction(listener: (action: AppMenuAction) => void): Promise<() => void>;
 
   // Audio temps réel & mixage par pupitre
   syncParts(parts: PartConfig[], transpositionSemitones: number): Promise<void>;

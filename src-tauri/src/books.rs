@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::homr_musicxml::extract_tempo_from_musicxml;
 use crate::models::{
     BookPayload, BookSummary, MixMode, OmrMeasureMap, PartConfig, ProjectMeta, ProjectPayload,
     CURRENT_SCHEMA_VERSION,
@@ -35,10 +36,11 @@ pub fn load_project(path: &Path) -> Result<ProjectPayload, String> {
             .unwrap_or("Partition sans titre")
             .to_string();
 
+        let detected_bpm = extract_tempo_from_musicxml(&musicxml).unwrap_or(90.0);
         let meta = ProjectMeta {
             schema_version: CURRENT_SCHEMA_VERSION,
             title,
-            bpm: 90.0,
+            bpm: detected_bpm,
             transposition_semitones: 0,
             parts: default_satb_parts(),
         };
@@ -77,6 +79,51 @@ pub fn save_project(
     musicxml: Option<&str>,
 ) -> Result<(), String> {
     save_project_with_source_pdf(path, meta, musicxml, None)
+}
+
+/// Enregistre un projet sous un nouveau chemin (`Sauvegarder sous...`) :
+/// - Si la destination finit par `.musicxml` ou `.xml`, écrit le MusicXML brut ;
+/// - Sinon écrit une archive `.choral` complète en copiant `source.pdf` et `omr_map.json`
+///   depuis `src_path` s'ils existent.
+pub fn save_project_as(
+    src_path: Option<&Path>,
+    dest_path: &Path,
+    meta: &ProjectMeta,
+    musicxml: Option<&str>,
+) -> Result<(), String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "musicxml" || ext == "xml" {
+        let xml_body = if let Some(xml) = musicxml {
+            xml.to_string()
+        } else if let Some(src) = src_path {
+            load_project(src)?.musicxml
+        } else {
+            return Err("Aucun contenu MusicXML à enregistrer.".to_string());
+        };
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Impossible de créer le dossier cible : {err}"))?;
+            }
+        }
+        return fs::write(dest_path, xml_body.as_bytes())
+            .map_err(|err| format!("Impossible d'écrire {}: {err}", dest_path.display()));
+    }
+
+    let preserved_pdf = src_path.and_then(|s| read_project_source_pdf(s).ok().flatten());
+    let preserved_map = src_path.and_then(|s| read_project_omr_map(s).ok().flatten());
+    save_project_full(
+        dest_path,
+        meta,
+        musicxml,
+        preserved_pdf.as_deref(),
+        preserved_map.as_ref(),
+    )
 }
 
 /// Variante permettant d'embarquer explicitement un `source.pdf` original dans le `.choral`.

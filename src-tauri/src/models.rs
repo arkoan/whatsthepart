@@ -83,6 +83,12 @@ pub struct BookPayload {
     pub schema_version: u32,
     pub book_id: String,
     pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub choir_name: Option<String>,
+    #[serde(default)]
+    pub season: Option<String>,
     pub updated_at: String,
     #[serde(default)]
     pub items: Vec<BookItem>,

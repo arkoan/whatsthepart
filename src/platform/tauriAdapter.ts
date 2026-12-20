@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AppMenuAction,
   BookPayload,
   BookSummary,
   DriveFileItem,
@@ -135,6 +136,28 @@ export class TauriAdapter implements PlatformAdapter {
       path,
       meta,
       musicxml: musicxml ?? null,
+    });
+  }
+
+  async saveProjectAs(
+    srcPath: string | null,
+    destPath: string,
+    meta: ProjectMeta,
+    musicxml?: string | null,
+  ): Promise<string> {
+    return invoke<string>("save_project_as", {
+      srcPath,
+      destPath,
+      meta,
+      musicxml: musicxml ?? null,
+    });
+  }
+
+  async onMenuAction(
+    listener: (action: AppMenuAction) => void,
+  ): Promise<() => void> {
+    return listen<AppMenuAction>("menu-action", (evt) => {
+      listener(evt.payload);
     });
   }
 
