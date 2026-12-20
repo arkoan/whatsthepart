@@ -263,6 +263,7 @@ fn parse_voice_symbols(
     let mut note_count = 0usize;
     let mut current_time_sig: (u8, u8) = (4, 4);
     let mut pending_beat_type: Option<u8> = None;
+    let mut time_sig_sections: Vec<(usize, u8)> = Vec::new();
 
     for sym in symbols {
         let tok = sym.rhythm.as_str();
@@ -308,6 +309,7 @@ fn parse_voice_symbols(
                     _ => 4,
                 };
                 pending_beat_type = Some(valid_denom);
+                time_sig_sections.push((measures.len(), valid_denom));
                 let default_beats = if valid_denom == 8 { 6 } else { 4 };
                 current_time_sig = (default_beats, valid_denom);
                 current.time_sig = Some(current_time_sig);
@@ -472,6 +474,47 @@ fn parse_voice_symbols(
             }
         }
         measures.push(current);
+    }
+
+    // Affinage robuste du numérateur de signature rythmique sur les mesures complètes de la section
+    // (évite qu'une anacrouse / levée en mesure 1 — ex. 2 noires avant une pièce en 3/4 comme
+    // *In This Heart* — ne fasse inférer à tort du 2/4 pour tout le morceau).
+    for (sec_idx, &(start_m, denom)) in time_sig_sections.iter().enumerate() {
+        let end_m = time_sig_sections
+            .get(sec_idx + 1)
+            .map(|&(nm, _)| nm)
+            .unwrap_or(measures.len())
+            .min(measures.len());
+        if start_m >= end_m {
+            continue;
+        }
+        let sample_end = (start_m + 10).min(end_m);
+        let mut full_votes: HashMap<u8, usize> = HashMap::new();
+        for m_i in (start_m + 1)..sample_end {
+            if let Some(b) = infer_beats_from_measure(&measures[m_i], denom) {
+                // Ignore les mesures de silence entier pur (`is_measure_rest`) qui valent par défaut 4/4.
+                let is_pure_whole_rest = measures[m_i].events.len() == 1
+                    && matches!(
+                        measures[m_i].events[0],
+                        MeasureEvent::Rest {
+                            is_measure_rest: true,
+                            ..
+                        }
+                    );
+                if !is_pure_whole_rest {
+                    *full_votes.entry(b).or_insert(0) += 1;
+                }
+            }
+        }
+        if let Some((maj_beats, maj_cnt)) = full_votes
+            .into_iter()
+            .max_by(|(ba, wa), (bb, wb)| wa.cmp(wb).then_with(|| ba.cmp(bb)))
+        {
+            let first_beats = infer_beats_from_measure(&measures[start_m], denom);
+            if maj_cnt >= 2 && first_beats != Some(maj_beats) {
+                measures[start_m].time_sig = Some((maj_beats, denom));
+            }
+        }
     }
 
     (measures, note_count)
@@ -4161,5 +4204,71 @@ mod tests {
 
         let xml_half = r#"<score-partwise><part id="P1"><measure number="1"><direction><direction-type><metronome><beat-unit>half</beat-unit><per-minute>64</per-minute></metronome></direction-type></direction></measure></part></score-partwise>"#;
         assert_eq!(extract_tempo_from_musicxml(xml_half), Some(128.0));
+    }
+
+    #[test]
+    fn infers_three_four_despite_two_beat_anacrusis_and_preserves_pickup() {
+        let mk = |rhythm: &str, pitch: &str, lift: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: ".".to_string(),
+            articulation: ".".to_string(),
+            slur: ".".to_string(),
+            attention: None,
+        };
+        // Reproduit l'ouverture de *In This Heart* : 2# + 3/4 avec anacrouse de 2 noires (D4, E4),
+        // suivie de mesures complètes à 3 temps (F#4 blanche pointée, D4 blanche pointée).
+        let sop = vec![
+            mk("clef_G2", "_", "_"),
+            mk("keySignature_2", ".", "."),
+            mk("timeSignature/4", ".", "."),
+            mk("note_4", "D4", "_"),
+            mk("note_4", "E4", "_"),
+            mk("barline", ".", "."),
+            mk("note_2.", "F4", "#"),
+            mk("barline", ".", "."),
+            mk("note_2.", "D4", "_"),
+            mk("barline", ".", "."),
+        ];
+        // Voix tacet sur ces mesures (ne doit pas voter 4/4 ni écraser le 3/4 de Soprano).
+        let bass = vec![
+            mk("clef_F4", "_", "_"),
+            mk("keySignature_2", ".", "."),
+            mk("rest_1", ".", "."),
+            mk("barline", ".", "."),
+            mk("rest_1", ".", "."),
+            mk("barline", ".", "."),
+            mk("rest_1", ".", "."),
+            mk("barline", ".", "."),
+        ];
+        let parts = vec![
+            PartConfig {
+                part_id: "P1".to_string(),
+                label: "Soprano".to_string(),
+                midi_channel: 0,
+                gm_program: 0,
+                octave_offset: 0,
+                mix_mode: crate::models::MixMode::Normal,
+            },
+            PartConfig {
+                part_id: "P2".to_string(),
+                label: "Basse".to_string(),
+                midi_channel: 1,
+                gm_program: 0,
+                octave_offset: 0,
+                mix_mode: crate::models::MixMode::Normal,
+            },
+        ];
+
+        let (xml, _) = build_musicxml_from_homr_parts("In This Heart", &parts, &[sop, bass], 90);
+        assert!(
+            xml.contains("<beats>3</beats><beat-type>4</beat-type>"),
+            "La signature doit être 3/4 malgré l'anacrouse de 2 temps : {xml}"
+        );
+        assert!(
+            xml.contains("<duration>144</duration><voice>1</voice><type>half</type><dot/>"),
+            "Les blanches pointées (144 ticks) des mesures 2-3 doivent être préservées : {xml}"
+        );
     }
 }

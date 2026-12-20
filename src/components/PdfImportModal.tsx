@@ -103,6 +103,7 @@ export function PdfImportModal({
   const handleUpdateSettings = async (
     nextProfile: OmrModelProfile,
     nextHardwareMode: OmrHardwareMode,
+    nextCurvedScanMode = status?.settings.curved_scan_mode ?? false,
   ) => {
     setError(null);
     setIsUpdatingSettings(true);
@@ -110,6 +111,7 @@ export function PdfImportModal({
       const updated = await adapter.omrSetSettings(
         nextProfile,
         nextHardwareMode,
+        nextCurvedScanMode,
       );
       setStatus(updated);
     } catch (err) {
@@ -349,6 +351,49 @@ export function PdfImportModal({
                         );
                       })}
                     </div>
+                  </div>
+
+                  <div className="omr-section">
+                    <div className="omr-section-header">
+                      <strong>Prétraitement des scans difficiles</strong>
+                      <span className="omr-section-hint">
+                        Photos de livrets gondolés, ombres ou portées courbées
+                      </span>
+                    </div>
+                    <label
+                      className={`omr-toggle-card ${status.settings.curved_scan_mode ? "active" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={status.settings.curved_scan_mode}
+                        disabled={isBusy}
+                        onChange={(e) =>
+                          void handleUpdateSettings(
+                            status.settings.model_profile,
+                            status.settings.hardware_mode,
+                            e.target.checked,
+                          )
+                        }
+                      />
+                      <div className="omr-toggle-body">
+                        <div className="omr-toggle-head">
+                          <strong>
+                            Correction parabolique &amp; normalisation d&apos;éclairage
+                          </strong>
+                          <span className="meta-pill">
+                            {status.settings.curved_scan_mode
+                              ? "Activé"
+                              : "Désactivé"}
+                          </span>
+                        </div>
+                        <p>
+                          Redresse les portées arquées (courbe quadratique par
+                          tranches), homogénéise le fond papier gris/ombré et
+                          stabilise la lecture sur les photos de partitions.
+                          Laissez désactivé pour les PDF vectoriels propres.
+                        </p>
+                      </div>
+                    </label>
                   </div>
 
                   <div className="omr-status-box">

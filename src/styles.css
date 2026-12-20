@@ -1498,6 +1498,56 @@ select {
   font-size: 0.76rem;
 }
 
+.omr-toggle-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.omr-toggle-card:hover {
+  border-color: var(--accent);
+}
+
+.omr-toggle-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.omr-toggle-card input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.omr-toggle-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.omr-toggle-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+}
+
+.omr-toggle-body p {
+  margin: 3px 0 0;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 .omr-status-row {
   display: flex;
   flex-wrap: wrap;

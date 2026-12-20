@@ -44,10 +44,12 @@ export class TauriAdapter implements PlatformAdapter {
   async omrSetSettings(
     modelProfile: OmrModelProfile,
     hardwareMode: OmrHardwareMode,
+    curvedScanMode?: boolean,
   ): Promise<OmrStatus> {
     return invoke<OmrStatus>("omr_set_settings", {
       modelProfile,
       hardwareMode,
+      curvedScanMode: curvedScanMode ?? null,
     });
   }
 

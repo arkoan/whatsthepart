@@ -372,6 +372,7 @@ export class WebAdapter implements PlatformAdapter {
       settings: {
         model_profile: "balanced",
         hardware_mode: "auto",
+        curved_scan_mode: false,
       },
       hardware: {
         cpu_cores: cores,
@@ -388,6 +389,7 @@ export class WebAdapter implements PlatformAdapter {
   async omrSetSettings(
     _modelProfile: OmrModelProfile,
     _hardwareMode: OmrHardwareMode,
+    _curvedScanMode?: boolean,
   ): Promise<OmrStatus> {
     return this.omrGetStatus();
   }

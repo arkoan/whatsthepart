@@ -36,6 +36,7 @@ export interface PlatformAdapter {
   omrSetSettings(
     modelProfile: OmrModelProfile,
     hardwareMode: OmrHardwareMode,
+    curvedScanMode?: boolean,
   ): Promise<OmrStatus>;
   omrDownloadModels(): Promise<OmrStatus>;
   onOmrModelDownload(

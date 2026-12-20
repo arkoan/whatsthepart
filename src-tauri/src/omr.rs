@@ -406,23 +406,24 @@ impl OmrBackend for LocalOnnxOmrBackend {
             }
         }
 
-        // Consensus inter-voix (armure par système, autorisant les modulations) et
-        // inter-systèmes (clef par pupitre) avant la correction pixel des hauteurs.
-        {
+        // Consensus inter-voix (affectation des portées aux pupitres en cas d'entrées progressives,
+        // armure par système autorisant les modulations, et clef par pupitre) AVANT l'alignement pixel.
+        let reconciliation = {
             let mut decoded_refs: Vec<&mut Vec<Vec<DecodedSymbol>>> =
                 all_systems.iter_mut().map(|s| &mut s.decoded).collect();
-            reconcile_score_clefs_and_keys(&mut decoded_refs, voice_count);
-        }
+            reconcile_score_clefs_and_keys(&mut decoded_refs, voice_count)
+        };
 
         // Suivi chronologique de la durée de mesure attendue (par système, sans jamais
         // écraser rétroactivement un système 4/4 par un changement 3/4 plus loin dans la pièce).
         let mut current_expected_ticks: u32 = 192;
+        let mut current_time_sig: (u8, u8) = (4, 4);
         let mut map_measure_cursor = vec![0usize; voice_count];
         let mut map_locations: Vec<OmrMeasureLocation> = Vec::new();
         let mut page_sys_counters: std::collections::HashMap<usize, usize> =
             std::collections::HashMap::new();
 
-        for mut sys in all_systems {
+        for (sys_global_idx, mut sys) in all_systems.into_iter().enumerate() {
             let page = &pages[sys.page_idx];
             let sys_idx_on_page = {
                 let entry = page_sys_counters.entry(sys.page_idx).or_insert(0);
@@ -439,9 +440,21 @@ impl OmrBackend for LocalOnnxOmrBackend {
             // plus longues du début du système).
             let mut tick_votes: std::collections::HashMap<u32, usize> =
                 std::collections::HashMap::new();
+            let mut denom_votes: std::collections::HashMap<u8, usize> =
+                std::collections::HashMap::new();
             for st_dec in &sys.decoded {
                 if let Some(t) = infer_staff_expected_measure_ticks(st_dec) {
                     *tick_votes.entry(t).or_insert(0) += 1;
+                }
+                if let Some(ts) = extract_leading_header(st_dec).time_tok {
+                    if let Some(d) = ts
+                        .strip_prefix("timeSignature/")
+                        .and_then(|s| s.parse::<u8>().ok())
+                    {
+                        if matches!(d, 1 | 2 | 4 | 8 | 16) {
+                            *denom_votes.entry(d).or_insert(0) += 1;
+                        }
+                    }
                 }
             }
             let next_expected_ticks = tick_votes
@@ -449,6 +462,18 @@ impl OmrBackend for LocalOnnxOmrBackend {
                 .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.cmp(tb)))
                 .map(|(t, _)| t)
                 .unwrap_or(current_expected_ticks);
+            let voted_denom = denom_votes
+                .into_iter()
+                .max_by_key(|&(_, w)| w)
+                .map(|(d, _)| d)
+                .unwrap_or(current_time_sig.1);
+            let beat_ticks = (192u32 / (voted_denom.max(1) as u32)).max(1);
+            if next_expected_ticks % beat_ticks == 0 {
+                let beats = (next_expected_ticks / beat_ticks) as u8;
+                if (1..=12).contains(&beats) {
+                    current_time_sig = (beats, voted_denom);
+                }
+            }
             let sys_has_mid_time_change = sys.decoded.iter().any(|st_dec| {
                 let mut saw_note = false;
                 for s in st_dec {
@@ -472,6 +497,17 @@ impl OmrBackend for LocalOnnxOmrBackend {
             // tout le reste du morceau.
             let (consensus_m, consensus_bars) =
                 compute_system_consensus_barlines(&sys.decoded, &sys.pix_bars);
+
+            let slot_to_voice = reconciliation
+                .system_voice_assignments
+                .get(sys_global_idx)
+                .cloned()
+                .unwrap_or_else(|| {
+                    (0..sys.staff_indices.len())
+                        .map(|s| s.min(voice_count - 1))
+                        .collect()
+                });
+            let mut present_voices = vec![false; voice_count];
 
             for (slot_in_system, &staff_idx) in sys.staff_indices.iter().enumerate() {
                 let staff = &page.staves[staff_idx];
@@ -502,7 +538,12 @@ impl OmrBackend for LocalOnnxOmrBackend {
                     },
                 );
 
-                let voice_idx = slot_in_system.min(voice_count - 1);
+                let voice_idx = slot_to_voice
+                    .get(slot_in_system)
+                    .copied()
+                    .unwrap_or_else(|| slot_in_system.min(voice_count - 1))
+                    .min(voice_count - 1);
+                present_voices[voice_idx] = true;
                 let part_id = parts
                     .get(voice_idx)
                     .map(|p| p.part_id.clone())
@@ -543,8 +584,8 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         y_bottom_norm: (staff.y_bottom as f32 / ph).clamp(0.0, 1.0),
                         clef: map_clef.clone(),
                         key_fifths: map_key,
-                        time_beats: 4,
-                        time_beat_type: 4,
+                        time_beats: current_time_sig.0,
+                        time_beat_type: current_time_sig.1,
                     });
                 }
 
@@ -554,19 +595,49 @@ impl OmrBackend for LocalOnnxOmrBackend {
                         .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
                         .unwrap_or(false);
                     if !ends_with_barline {
-                        part_symbols[voice_idx].push(DecodedSymbol {
-                            rhythm: "barline".to_string(),
-                            pitch: ".".to_string(),
-                            lift: ".".to_string(),
-                            position: ".".to_string(),
-                            articulation: ".".to_string(),
-                            slur: ".".to_string(),
-                            attention: None,
-                        });
+                        part_symbols[voice_idx].push(make_barline_symbol());
                     }
                     part_symbols[voice_idx].push(make_header_symbol("systemBreak".to_string()));
                 }
                 part_symbols[voice_idx].append(decoded);
+            }
+
+            // Pour toute voix absente de ce système (entrées progressives / tacet : ex. S seul
+            // sur mes. 1-12, S+T sur mes. 13-25, S+A+T sur mes. 26-39), insère exactement
+            // `consensus_m` mesures de silence entier et avance le curseur `omr_map` afin que
+            // toutes les voix restent parfaitement synchronisées dans le temps.
+            let sys_key = reconciliation
+                .system_keys
+                .get(sys_global_idx)
+                .copied()
+                .flatten();
+            for (v_idx, &is_present) in present_voices.iter().enumerate() {
+                if is_present {
+                    continue;
+                }
+                if !part_symbols[v_idx].is_empty() {
+                    let ends_with_barline = part_symbols[v_idx]
+                        .last()
+                        .map(|s| s.rhythm.contains("barline") || s.rhythm.contains("repeat"))
+                        .unwrap_or(false);
+                    if !ends_with_barline {
+                        part_symbols[v_idx].push(make_barline_symbol());
+                    }
+                    part_symbols[v_idx].push(make_header_symbol("systemBreak".to_string()));
+                } else {
+                    if let Some(ref clef) = reconciliation.voice_consensus_clef[v_idx] {
+                        part_symbols[v_idx].push(make_header_symbol(clef.clone()));
+                    }
+                    if let Some(k) = sys_key {
+                        part_symbols[v_idx]
+                            .push(make_header_symbol(format!("keySignature_{k}")));
+                    }
+                }
+                for _ in 0..consensus_m {
+                    part_symbols[v_idx].push(make_whole_rest_symbol());
+                    part_symbols[v_idx].push(make_barline_symbol());
+                }
+                map_measure_cursor[v_idx] += consensus_m;
             }
         }
 
@@ -942,8 +1013,14 @@ pub fn get_omr_status(data_dir: &Path) -> OmrStatus {
 
     OmrStatus {
         rasterizer: format!(
-            "hayro 0.10 (100 % Rust pur, {} DPI, {} workers)",
-            target_dpi, hardware.planned_workers
+            "hayro 0.10 (100 % Rust pur, {} DPI, {} workers{})",
+            target_dpi,
+            hardware.planned_workers,
+            if settings.curved_scan_mode {
+                ", parabolique"
+            } else {
+                ""
+            }
         ),
         active_backend: OmrBackendKind::LocalOnnx,
         models_dir: active_models_dir.to_string_lossy().to_string(),
@@ -1006,10 +1083,11 @@ where
             .clamp(hardware.planned_workers, 8),
     };
 
-    let rasterized_pages = rasterize_and_analyze_pdf_bytes_configured(
+    let rasterized_pages = rasterize_and_analyze_pdf_bytes_with_options(
         &pdf_bytes,
         target_dpi,
         raster_workers,
+        settings.curved_scan_mode,
         &mut on_progress,
     )?;
     let page_count = rasterized_pages.len();
@@ -1891,8 +1969,10 @@ pub fn build_omr_measure_map_from_pages(
             let (consensus_m, consensus_bars) =
                 compute_system_consensus_barlines(&empty_decoded, &sys_pix_bars);
 
+            let mut present_voices = vec![false; voice_count];
             for (slot, &staff_idx) in sys.iter().enumerate() {
                 let voice_idx = slot.min(voice_count - 1);
+                present_voices[voice_idx] = true;
                 let part_id = parts
                     .get(voice_idx)
                     .map(|p| p.part_id.clone())
@@ -1933,6 +2013,11 @@ pub fn build_omr_measure_map_from_pages(
                     });
                 }
             }
+            for (v_idx, &present) in present_voices.iter().enumerate() {
+                if !present {
+                    voice_measure_cursor[v_idx] += consensus_m;
+                }
+            }
         }
     }
 
@@ -1943,6 +2028,7 @@ fn rasterize_single_page_number_from_pdf(
     pdf_bytes: &[u8],
     page_number: usize,
     target_dpi: u32,
+    curved_scan_mode: bool,
 ) -> Result<RasterizedPage, String> {
     let pdf = Pdf::new(Arc::new(pdf_bytes.to_vec()))
         .map_err(|err| format!("Impossible d'ouvrir source.pdf : {err:?}"))?;
@@ -1960,6 +2046,7 @@ fn rasterize_single_page_number_from_pdf(
         &pages[page_number - 1],
         page_number,
         target_dpi,
+        curved_scan_mode,
         &cache,
         &interpreter_settings,
         &render_settings,
@@ -2413,8 +2500,13 @@ pub fn reanalyze_measure_in_project(
     let omr_map = match read_project_omr_map(project_path)? {
         Some(m) if !m.locations.is_empty() => m,
         _ => {
-            let quick_pages =
-                rasterize_and_analyze_pdf_bytes_configured(&pdf_bytes, 220, 4, &mut |_| {})?;
+            let quick_pages = rasterize_and_analyze_pdf_bytes_with_options(
+                &pdf_bytes,
+                220,
+                4,
+                settings.curved_scan_mode,
+                &mut |_| {},
+            )?;
             build_omr_measure_map_from_pages(&quick_pages, &payload.meta.parts)
         }
     };
@@ -2431,7 +2523,12 @@ pub fn reanalyze_measure_in_project(
         })?;
 
     // 2. Super-résolution ciblée : rastérise UNIQUEMENT cette page à 500 DPI (+ deskew/dewarp).
-    let page500 = rasterize_single_page_number_from_pdf(&pdf_bytes, loc.page_number, 500)?;
+    let page500 = rasterize_single_page_number_from_pdf(
+        &pdf_bytes,
+        loc.page_number,
+        500,
+        settings.curved_scan_mode,
+    )?;
     if page500.staves.is_empty() {
         return Err(format!(
             "Aucune portée détectée sur la page {} à 500 DPI.",
@@ -2881,6 +2978,7 @@ fn rasterize_single_pdf_page<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
     page_num: usize,
     target_dpi: u32,
+    curved_scan_mode: bool,
     cache: &RenderCache<'a>,
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
@@ -2918,10 +3016,33 @@ fn rasterize_single_pdf_page<'a>(
         gray.push(luma);
     }
 
+    if curved_scan_mode {
+        normalize_scan_illumination(&mut gray, width as usize, height as usize);
+    }
+
     let mut threshold = compute_otsu_threshold(&gray);
+    if curved_scan_mode {
+        // Après normalisation locale du fond papier vers ~255, un plancher à 185 préserve
+        // les lignes de portée fines/pâles sur les photos de livrets.
+        threshold = threshold.max(185);
+    }
     if deskew_gray_page_if_needed(&mut gray, width as usize, height as usize, threshold) {
         threshold = compute_otsu_threshold(&gray);
+        if curved_scan_mode {
+            threshold = threshold.max(185);
+        }
     }
+    if curved_scan_mode {
+        // Jusqu'à 2 passes paraboliques : la 1re aplatit les fortes courbures (20–50 px),
+        // la 2e affine tout résidu asymétrique (> 1.5 px) sur les pages très gondolées.
+        for _ in 0..2 {
+            if !unwarp_parabolic_scan_page(&mut gray, width as usize, height as usize, threshold) {
+                break;
+            }
+            threshold = compute_otsu_threshold(&gray).max(185);
+        }
+    }
+
     let mut staves = detect_five_line_staves(&gray, width as usize, height as usize, threshold);
     let systems =
         group_staves_into_systems(&gray, width as usize, height as usize, &staves, threshold);
@@ -2933,6 +3054,7 @@ fn rasterize_single_pdf_page<'a>(
         &mut staves,
         &systems,
         threshold,
+        curved_scan_mode,
     ) {
         align_system_staff_horizontal_bounds(&mut staves, &systems, width);
     }
@@ -2964,6 +3086,27 @@ pub fn rasterize_and_analyze_pdf_bytes_configured<F>(
 where
     F: FnMut(OmrProgressEvent),
 {
+    rasterize_and_analyze_pdf_bytes_with_options(
+        pdf_bytes,
+        target_dpi,
+        worker_count,
+        false,
+        on_progress,
+    )
+}
+
+/// Variante complète de rastérisation PDF avec option `curved_scan_mode` (normalisation locale
+/// d'éclairage + redressement parabolique `y(x) = a·x² + b·x + c` pour scans/photos gondolés).
+pub fn rasterize_and_analyze_pdf_bytes_with_options<F>(
+    pdf_bytes: &[u8],
+    target_dpi: u32,
+    worker_count: usize,
+    curved_scan_mode: bool,
+    on_progress: &mut F,
+) -> Result<Vec<RasterizedPage>, String>
+where
+    F: FnMut(OmrProgressEvent),
+{
     let shared_bytes = Arc::new(pdf_bytes.to_vec());
     let probe_pdf = Pdf::new(Arc::clone(&shared_bytes))
         .map_err(|err| format!("Impossible d'analyser la structure PDF : {err:?}"))?;
@@ -2972,6 +3115,11 @@ where
         return Err("Le fichier PDF ne contient aucune page.".to_string());
     }
 
+    let mode_tag = if curved_scan_mode {
+        " · parabolique"
+    } else {
+        ""
+    };
     let effective_workers = worker_count.max(1).min(total_pages);
     if effective_workers <= 1 {
         let pages = probe_pdf.pages();
@@ -2989,7 +3137,7 @@ where
                 total_pages,
                 percent: base_percent.max(4),
                 message: format!(
-                    "Page {page_num}/{total_pages} — Rastérisation {target_dpi} DPI (hayro)…"
+                    "Page {page_num}/{total_pages} — Rastérisation {target_dpi} DPI{mode_tag} (hayro)…"
                 ),
             });
 
@@ -2997,6 +3145,7 @@ where
                 page,
                 page_num,
                 target_dpi,
+                curved_scan_mode,
                 &cache,
                 &interpreter_settings,
                 &render_settings,
@@ -3027,7 +3176,7 @@ where
         total_pages,
         percent: 4,
         message: format!(
-            "Rastérisation {target_dpi} DPI parallèle ({effective_workers} workers) de {total_pages} page(s)…"
+            "Rastérisation {target_dpi} DPI{mode_tag} parallèle ({effective_workers} workers) de {total_pages} page(s)…"
         ),
     });
 
@@ -3079,6 +3228,7 @@ where
                         &pages[idx],
                         page_num,
                         target_dpi,
+                        curved_scan_mode,
                         &cache,
                         &interpreter_settings,
                         &render_settings,
@@ -3096,7 +3246,7 @@ where
                                 total_pages,
                                 percent: pct,
                                 message: format!(
-                                    "Rastérisation parallèle ({effective_workers} workers) — {done}/{total_pages} page(s), {staves_count} portée(s)"
+                                    "Rastérisation parallèle ({effective_workers} workers{mode_tag}) — {done}/{total_pages} page(s), {staves_count} portée(s)"
                                 ),
                             });
                         }
@@ -3333,6 +3483,648 @@ fn deskew_gray_page_if_needed(
     true
 }
 
+/// Normalise localement l'éclairage d'une photo ou d'un scan gondolé (vignettage, ombres de reliure,
+/// papier gris hétérogène) en divisant chaque pixel par une enveloppe lumineuse locale lissée.
+///
+/// Effet : le fond papier redevient uniformément blanc (`~255`) tandis que les lignes de portée et
+/// têtes de notes conservent un contraste noir net, sans affecter les zones sombres de marge.
+fn normalize_scan_illumination(gray: &mut [u8], width: usize, height: usize) {
+    if width < 64 || height < 64 || gray.len() != width * height {
+        return;
+    }
+
+    // 1. Sous-échantillonnage ×4 par maximum local (ignore naturellement les traits fins & têtes).
+    const DS: usize = 4;
+    let sw = (width + DS - 1) / DS;
+    let sh = (height + DS - 1) / DS;
+    let mut small = vec![0u8; sw * sh];
+
+    for sy in 0..sh {
+        let y0 = sy * DS;
+        let y1 = (y0 + DS).min(height);
+        for sx in 0..sw {
+            let x0 = sx * DS;
+            let x1 = (x0 + DS).min(width);
+            let mut max_v = 0u8;
+            for y in y0..y1 {
+                let row = y * width;
+                for x in x0..x1 {
+                    let v = gray[row + x];
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+            }
+            small[sy * sw + sx] = max_v;
+        }
+    }
+
+    // 2. Dilatation séparable (maximum local) sur rayon ~48–72 px pleine résolution pour estimer
+    //    le fond papier même sous des accords denses, clefs ou annotations au crayon.
+    let rad = (sw / 36).clamp(6, 16);
+    let mut tmp = vec![0u8; sw * sh];
+    for sy in 0..sh {
+        let row = sy * sw;
+        for sx in 0..sw {
+            let lo = sx.saturating_sub(rad);
+            let hi = (sx + rad).min(sw - 1);
+            let mut m = 0u8;
+            for x in lo..=hi {
+                let v = small[row + x];
+                if v > m {
+                    m = v;
+                }
+            }
+            tmp[row + sx] = m;
+        }
+    }
+    let mut bg = vec![0u8; sw * sh];
+    for sx in 0..sw {
+        for sy in 0..sh {
+            let lo = sy.saturating_sub(rad);
+            let hi = (sy + rad).min(sh - 1);
+            let mut m = 0u8;
+            for y in lo..=hi {
+                let v = tmp[y * sw + sx];
+                if v > m {
+                    m = v;
+                }
+            }
+            bg[sy * sw + sx] = m;
+        }
+    }
+
+    // 3. Lissage séparable (box blur ×2) pour éviter toute marche d'escalier sur l'enveloppe.
+    let blur_r = (rad / 2).max(2);
+    for _ in 0..2 {
+        for sy in 0..sh {
+            let row = sy * sw;
+            let mut acc: u32 = 0;
+            let mut cnt: u32 = 0;
+            for x in 0..=blur_r.min(sw - 1) {
+                acc += bg[row + x] as u32;
+                cnt += 1;
+            }
+            for sx in 0..sw {
+                tmp[row + sx] = (acc / cnt.max(1)) as u8;
+                if sx + blur_r + 1 < sw {
+                    acc += bg[row + sx + blur_r + 1] as u32;
+                    cnt += 1;
+                }
+                if sx >= blur_r {
+                    acc = acc.saturating_sub(bg[row + sx - blur_r] as u32);
+                    cnt = cnt.saturating_sub(1);
+                }
+            }
+        }
+        for sx in 0..sw {
+            let mut acc: u32 = 0;
+            let mut cnt: u32 = 0;
+            for y in 0..=blur_r.min(sh - 1) {
+                acc += tmp[y * sw + sx] as u32;
+                cnt += 1;
+            }
+            for sy in 0..sh {
+                bg[sy * sw + sx] = (acc / cnt.max(1)) as u8;
+                if sy + blur_r + 1 < sh {
+                    acc += tmp[(sy + blur_r + 1) * sw + sx] as u32;
+                    cnt += 1;
+                }
+                if sy >= blur_r {
+                    acc = acc.saturating_sub(tmp[(sy - blur_r) * sw + sx] as u32);
+                    cnt = cnt.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    // 4. Nettoyage préventif des fines bandes sombres de table/bord de scan collées au cadre (<= 2.2 %).
+    let border_x = (width * 22 / 1000).clamp(4, 56);
+    let border_y = (height * 22 / 1000).clamp(4, 56);
+
+    // 5. Division locale + étirement propre du blanc papier (`ratio >= 0.88` -> 255).
+    let sw_max = (sw - 1) as f32;
+    let sh_max = (sh - 1) as f32;
+    for y in 0..height {
+        let fy_g = ((y as f32) / (DS as f32)).min(sh_max);
+        let y0 = fy_g as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy_g - y0 as f32;
+        let row = y * width;
+        let bg_r0 = y0 * sw;
+        let bg_r1 = y1 * sw;
+        let near_tb = y < border_y || y + border_y >= height;
+
+        for x in 0..width {
+            let fx_g = ((x as f32) / (DS as f32)).min(sw_max);
+            let x0 = fx_g as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx_g - x0 as f32;
+
+            let b00 = bg[bg_r0 + x0] as f32;
+            let b10 = bg[bg_r0 + x1] as f32;
+            let b01 = bg[bg_r1 + x0] as f32;
+            let b11 = bg[bg_r1 + x1] as f32;
+            let top = b00 + (b10 - b00) * wx;
+            let bot = b01 + (b11 - b01) * wx;
+            let local_bg = (top + (bot - top) * wy).max(40.0);
+
+            let raw = gray[row + x];
+            let near_lr = x < border_x || x + border_x >= width;
+            if (near_tb || near_lr) && raw < 120 && local_bg < 155.0 {
+                gray[row + x] = 255;
+                continue;
+            }
+
+            let ratio = (raw as f32) / local_bg;
+            let linear = ((ratio - 0.12) / (0.91 - 0.12)).clamp(0.0, 1.0);
+            // Gamma léger (> 1) pour renforcer les traits fins/pâles de portées photographiées
+            // tout en gardant le fond papier (`ratio >= 0.91`) strictement blanc (255).
+            let boosted = (linear.powf(1.45) * 255.0).clamp(0.0, 255.0);
+            gray[row + x] = boosted.round() as u8;
+        }
+    }
+}
+
+fn solve_3x3_linear(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for r in (col + 1)..3 {
+            let v = a[r][col].abs();
+            if v > max_abs {
+                max_abs = v;
+                pivot = r;
+            }
+        }
+        if max_abs < 1e-10 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..3 {
+            let factor = a[r][col] / diag;
+            for c in col..3 {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for r in (0..3).rev() {
+        let mut rhs = b[r];
+        for c in (r + 1)..3 {
+            rhs -= a[r][c] * x[c];
+        }
+        x[r] = rhs / a[r][r];
+    }
+    Some(x)
+}
+
+/// Ajuste une parabole quadratique `y(u) = a·u² + b·u + c` par moindres carrés repondérés (IRLS / Huber)
+/// robuste aux tranches bruitées par des paroles, accords denses ou annotations manuscrites.
+fn fit_parabola_irls(points: &[(f32, f32)], huber_scale: f32) -> Option<(f32, f32, f32, usize)> {
+    if points.len() < 4 {
+        return None;
+    }
+    let mut weights = vec![1.0_f64; points.len()];
+    let mut coeffs = [0.0_f64; 3];
+    let scale = (huber_scale as f64).max(2.0);
+
+    for _iter in 0..4 {
+        let mut ata = [[0.0_f64; 3]; 3];
+        let mut atb = [0.0_f64; 3];
+        for (&(u_f, y_f), &w) in points.iter().zip(weights.iter()) {
+            let u = u_f as f64;
+            let y = y_f as f64;
+            let basis = [u * u, u, 1.0];
+            for r in 0..3 {
+                for c in 0..3 {
+                    ata[r][c] += w * basis[r] * basis[c];
+                }
+                atb[r] += w * basis[r] * y;
+            }
+        }
+        // Légère régularisation de Tikhonov sur le terme quadratique pour éviter tout sur-ajustement
+        // sur des portées courtes/indentées.
+        ata[0][0] += 1e-4;
+        ata[1][1] += 1e-5;
+        coeffs = solve_3x3_linear(ata, atb)?;
+
+        for (&(u_f, y_f), w_slot) in points.iter().zip(weights.iter_mut()) {
+            let u = u_f as f64;
+            let pred = coeffs[0] * u * u + coeffs[1] * u + coeffs[2];
+            let err = (y_f as f64 - pred).abs();
+            *w_slot = if err <= scale {
+                1.0
+            } else {
+                (scale / err).powi(2)
+            };
+        }
+    }
+
+    let inliers = points
+        .iter()
+        .filter(|&&(u_f, y_f)| {
+            let u = u_f as f64;
+            let pred = coeffs[0] * u * u + coeffs[1] * u + coeffs[2];
+            (y_f as f64 - pred).abs() <= scale * 1.4
+        })
+        .count();
+
+    Some((coeffs[0] as f32, coeffs[1] as f32, coeffs[2] as f32, inliers))
+}
+
+/// Détecte les peignes de 5 lignes de portée à l'intérieur d'une bande verticale étroite `[sx0..sx1)`
+/// (assez étroite pour qu'une portée fortement courbée y paraisse localement quasi horizontale).
+/// Retourne `(y_center, unit_size)` pour chaque portée détectée dans cette tranche.
+fn detect_local_staves_in_strip(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    sx0: usize,
+    sx1: usize,
+    threshold: u8,
+) -> Vec<(f32, f32)> {
+    let sw = sx1.saturating_sub(sx0);
+    if sw < 24 || height < 64 {
+        return Vec::new();
+    }
+
+    let mut row_ink = vec![0usize; height];
+    for y in 0..height {
+        let row = &gray[y * width + sx0..y * width + sx1];
+        row_ink[y] = row.iter().filter(|&&px| px < threshold).count();
+    }
+
+    let min_pixels = ((sw as f32) * 0.42).round().max(12.0) as usize;
+    let max_gap = (height as f32 / 55.0).clamp(24.0, 65.0);
+    let max_thickness = (height / 90).clamp(4, 14);
+
+    let mut candidates: Vec<f32> = Vec::new();
+    let mut y = 0usize;
+    while y < height {
+        if row_ink[y] >= min_pixels {
+            let start = y;
+            let mut w_sum = 0usize;
+            let mut w_tot = 0usize;
+            while y < height && row_ink[y] >= min_pixels {
+                w_sum += y * row_ink[y];
+                w_tot += row_ink[y];
+                y += 1;
+            }
+            if y - start <= max_thickness && w_tot > 0 {
+                candidates.push(w_sum as f32 / w_tot as f32);
+            }
+        } else {
+            y += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut used = vec![false; candidates.len()];
+    for i in 0..candidates.len() {
+        if used[i] {
+            continue;
+        }
+        let y0 = candidates[i];
+        let mut matched: Option<[usize; 5]> = None;
+
+        for j in (i + 1)..(i + 4).min(candidates.len()) {
+            if used[j] {
+                continue;
+            }
+            let gap = candidates[j] - y0;
+            if gap < 4.0 {
+                continue;
+            }
+            if gap > max_gap {
+                break;
+            }
+            let mut idxs = [i, j, 0, 0, 0];
+            let mut ok = true;
+            let mut search_from = j + 1;
+            let mut prev_y = candidates[j];
+            let mut est_gap = gap;
+
+            for k in 2..5 {
+                let tol = est_gap * 0.30 + 2.2;
+                let target = prev_y + est_gap;
+                let mut best_idx: Option<usize> = None;
+                let mut best_err = f32::INFINITY;
+                for m in search_from..(search_from + 3).min(candidates.len()) {
+                    if used[m] {
+                        continue;
+                    }
+                    let diff = candidates[m] - target;
+                    if diff > tol {
+                        break;
+                    }
+                    let err = diff.abs();
+                    if err <= tol && err < best_err {
+                        best_err = err;
+                        best_idx = Some(m);
+                    }
+                }
+                if let Some(found) = best_idx {
+                    idxs[k] = found;
+                    search_from = found + 1;
+                    prev_y = candidates[found];
+                    est_gap = (prev_y - y0) / (k as f32);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if ok {
+                let ys = [
+                    candidates[idxs[0]],
+                    candidates[idxs[1]],
+                    candidates[idxs[2]],
+                    candidates[idxs[3]],
+                    candidates[idxs[4]],
+                ];
+                let gaps = [ys[1] - ys[0], ys[2] - ys[1], ys[3] - ys[2], ys[4] - ys[3]];
+                let avg_gap = (gaps[0] + gaps[1] + gaps[2] + gaps[3]) * 0.25;
+                if gaps
+                    .iter()
+                    .all(|&g| (g - avg_gap).abs() <= avg_gap * 0.28 + 1.8)
+                {
+                    matched = Some(idxs);
+                    break;
+                }
+            }
+        }
+
+        if let Some(idxs) = matched {
+            for &idx in &idxs {
+                used[idx] = true;
+            }
+            let y_top = candidates[idxs[0]];
+            let y_bot = candidates[idxs[4]];
+            out.push(((y_top + y_bot) * 0.5, (y_bot - y_top) * 0.25));
+        }
+    }
+
+    out
+}
+
+/// Redressement parabolique global d'une page scannée/photographiée courbée (`y(u) = a·u² + b·u + c`) :
+/// 1. Découpe la page en 14 tranches verticales chevauchantes et détecte les peignes de 5 lignes
+///    localement dans chaque tranche.
+/// 2. Suit chaque portée courbée de gauche à droite et ajuste une parabole quadratique robuste (IRLS).
+/// 3. Construit un champ continu de déformation verticale `Δy(x, y) = a(y)·u² + b(y)·u` interpolé
+///    doucement du haut en bas de la page (gère à la fois la courbure de reliure et la perspective).
+/// 4. Ré-échantillonne bilinéairement l'image afin que toutes les portées deviennent rectilignes
+///    avant la détection globale des portées et l'inférence ONNX.
+fn unwarp_parabolic_scan_page(
+    gray: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    threshold: u8,
+) -> bool {
+    if width < 300 || height < 300 || gray.len() != width * height {
+        return false;
+    }
+
+    const NUM_STRIPS: usize = 14;
+    let x_start = (width * 7) / 100;
+    let x_end = (width * 93) / 100;
+    let span = x_end.saturating_sub(x_start);
+    if span < 200 {
+        return false;
+    }
+    let strip_w = (span / 9).clamp(48, 320);
+    let step_x = (span.saturating_sub(strip_w)) as f32 / ((NUM_STRIPS - 1) as f32);
+
+    let mut strip_cx = [0.0_f32; NUM_STRIPS];
+    let mut strip_dets: Vec<Vec<(f32, f32)>> = Vec::with_capacity(NUM_STRIPS);
+    let mut all_units: Vec<f32> = Vec::new();
+
+    for k in 0..NUM_STRIPS {
+        let sx0 = x_start + ((k as f32) * step_x).round() as usize;
+        let sx1 = (sx0 + strip_w).min(width);
+        strip_cx[k] = ((sx0 + sx1) as f32) * 0.5;
+        let dets = detect_local_staves_in_strip(gray, width, height, sx0, sx1, threshold);
+        for &(_, u) in &dets {
+            all_units.push(u);
+        }
+        strip_dets.push(dets);
+    }
+
+    if all_units.len() < 8 {
+        return false;
+    }
+    all_units.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_unit = all_units[all_units.len() / 2].max(5.0);
+
+    // Filtre les détections hors échelle de portée.
+    for dets in &mut strip_dets {
+        dets.retain(|&(_, u)| u >= median_unit * 0.65 && u <= median_unit * 1.45);
+    }
+
+    // Suivi gauche -> droite des portées courbées à travers les tranches verticales.
+    struct Track {
+        pts: Vec<(usize, f32, f32)>, // (strip_k, x_cx, y_center)
+    }
+
+    let mut tracks: Vec<Track> = Vec::new();
+    let max_link_dy = (median_unit * 1.85).max(14.0);
+
+    for k in 0..NUM_STRIPS {
+        let dets = &strip_dets[k];
+        if dets.is_empty() {
+            continue;
+        }
+        let mut used_track = vec![false; tracks.len()];
+        let mut used_det = vec![false; dets.len()];
+
+        // Construit toutes les paires plausibles (track, det) et associe par distance croissante.
+        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+        for (ti, tr) in tracks.iter().enumerate() {
+            let &(last_k, last_x, last_y) = tr.pts.last().unwrap();
+            let dk = k.saturating_sub(last_k);
+            if dk == 0 || dk > 2 {
+                continue;
+            }
+            let pred_y = if tr.pts.len() >= 2 {
+                let (_, prev_x, prev_y) = tr.pts[tr.pts.len() - 2];
+                let slope = ((last_y - prev_y) / (last_x - prev_x).max(1.0)).clamp(-0.18, 0.18);
+                last_y + slope * (strip_cx[k] - last_x)
+            } else {
+                last_y
+            };
+            let allowed = max_link_dy * (if dk == 2 { 1.45 } else { 1.0 });
+            for (di, &(det_y, _)) in dets.iter().enumerate() {
+                let err = (det_y - pred_y).abs();
+                if err <= allowed {
+                    pairs.push((err, ti, di));
+                }
+            }
+        }
+
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, ti, di) in pairs {
+            if used_track[ti] || used_det[di] {
+                continue;
+            }
+            used_track[ti] = true;
+            used_det[di] = true;
+            tracks[ti].pts.push((k, strip_cx[k], dets[di].0));
+        }
+
+        for (di, &(det_y, _)) in dets.iter().enumerate() {
+            if !used_det[di] {
+                tracks.push(Track {
+                    pts: vec![(k, strip_cx[k], det_y)],
+                });
+            }
+        }
+    }
+
+    // Ajuste une parabole quadratique robuste `y(u) = a·u² + b·u + c` sur chaque portée suivie.
+    #[derive(Clone, Copy)]
+    struct FittedCurve {
+        y_ref: f32,
+        a: f32,
+        b: f32,
+    }
+
+    let half_w = (width as f32) * 0.5;
+    let max_coeff = (height as f32) * 0.09;
+    let min_x_span = (width as f32) * 0.34;
+    let mut curves: Vec<FittedCurve> = Vec::new();
+
+    for tr in tracks {
+        if tr.pts.len() < 5 {
+            continue;
+        }
+        let x_first = tr.pts.first().unwrap().1;
+        let x_last = tr.pts.last().unwrap().1;
+        if x_last - x_first < min_x_span {
+            continue;
+        }
+        let norm_pts: Vec<(f32, f32)> = tr
+            .pts
+            .iter()
+            .map(|&(_, x, y)| ((x - half_w) / half_w, y))
+            .collect();
+        if let Some((a, b, c, inliers)) = fit_parabola_irls(&norm_pts, median_unit * 0.38) {
+            if inliers >= 5
+                && a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && a.abs() <= max_coeff
+                && b.abs() <= max_coeff
+                && c >= 0.0
+                && c < height as f32
+            {
+                curves.push(FittedCurve { y_ref: c, a, b });
+            }
+        }
+    }
+
+    if curves.is_empty() {
+        return false;
+    }
+
+    curves.sort_by(|p, q| {
+        p.y_ref
+            .partial_cmp(&q.y_ref)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Lisse uniquement une courbe isolée qui divergerait brutalement de ses deux voisines verticales
+    // (tout en préservant librement le gradient de pente `b(y)` dû à la perspective/keystone entre
+    // le haut et le bas d'une page photographiée).
+    if curves.len() >= 3 {
+        let orig = curves.clone();
+        let max_local_jump_a = (median_unit * 1.4).max(16.0);
+        let max_local_jump_b = (median_unit * 1.8).max(20.0);
+        for i in 1..(curves.len() - 1) {
+            let avg_a = (orig[i - 1].a + orig[i + 1].a) * 0.5;
+            let avg_b = (orig[i - 1].b + orig[i + 1].b) * 0.5;
+            if (orig[i].a - avg_a).abs() > max_local_jump_a {
+                curves[i].a = avg_a;
+            }
+            if (orig[i].b - avg_b).abs() > max_local_jump_b {
+                curves[i].b = avg_b;
+            }
+        }
+    }
+
+    // Vérifie si la déformation réelle mérite un ré-échantillonnage (>= 1.5 px d'amplitude).
+    let mut max_deflection = 0.0_f32;
+    for c in &curves {
+        for &u in &[-0.85_f32, -0.45, 0.0, 0.45, 0.85] {
+            let d = (c.a * u * u + c.b * u).abs();
+            if d > max_deflection {
+                max_deflection = d;
+            }
+        }
+    }
+    if max_deflection < 1.5 {
+        return false;
+    }
+
+    // Pré-calcule `(u, u²)` pour chaque colonne `x` et `(a(y), b(y))` interpolés pour chaque ligne `y`.
+    let mut u_lut = Vec::with_capacity(width);
+    let mut u2_lut = Vec::with_capacity(width);
+    for x in 0..width {
+        let u = (x as f32 - half_w) / half_w;
+        u_lut.push(u);
+        u2_lut.push(u * u);
+    }
+
+    let mut row_ab = Vec::with_capacity(height);
+    for y in 0..height {
+        let yf = y as f32;
+        let (a, b) = if curves.len() == 1 || yf <= curves[0].y_ref {
+            (curves[0].a, curves[0].b)
+        } else if yf >= curves[curves.len() - 1].y_ref {
+            let last = curves[curves.len() - 1];
+            (last.a, last.b)
+        } else {
+            let mut seg = 0usize;
+            while seg + 1 < curves.len() && curves[seg + 1].y_ref < yf {
+                seg += 1;
+            }
+            let c0 = curves[seg];
+            let c1 = curves[seg + 1];
+            let t = ((yf - c0.y_ref) / (c1.y_ref - c0.y_ref).max(1.0)).clamp(0.0, 1.0);
+            (c0.a + (c1.a - c0.a) * t, c0.b + (c1.b - c0.b) * t)
+        };
+        row_ab.push((a, b));
+    }
+
+    let mut unwarped = vec![255u8; width * height];
+    let h_max = (height - 1) as f32;
+
+    for y in 0..height {
+        let (a, b) = row_ab[y];
+        let yf = y as f32;
+        let dst_row = y * width;
+        for x in 0..width {
+            let sy = yf + a * u2_lut[x] + b * u_lut[x];
+            if sy < 0.0 || sy >= h_max {
+                continue;
+            }
+            let y0 = sy as usize;
+            let fy = sy - y0 as f32;
+            let v0 = gray[y0 * width + x] as f32;
+            let v1 = gray[(y0 + 1) * width + x] as f32;
+            unwarped[dst_row + x] = (v0 + (v1 - v0) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    *gray = unwarped;
+    true
+}
+
 /// Redresse individuellement chaque système (« ligne » regroupant toutes ses voix) pour corriger :
 /// 1. une inclinaison différentielle entre le haut et le bas d'une page scannée,
 /// 2. une courbure ou ondulation locale (reliure de livre ouvert, page gondolée) via un
@@ -3347,6 +4139,7 @@ fn straighten_systems_in_page(
     staves: &mut [DetectedStaff],
     systems: &[Vec<usize>],
     threshold: u8,
+    curved_scan_mode: bool,
 ) -> bool {
     if width < 200 || height < 100 || staves.is_empty() || systems.is_empty() {
         return false;
@@ -3441,6 +4234,7 @@ fn straighten_systems_in_page(
             staves,
             sys,
             threshold,
+            curved_scan_mode,
         ) {
             band_changed = true;
             refine_system_staff_lines(gray, width, height, staves, sys, sys_x_min, sys_x_max, threshold);
@@ -3605,6 +4399,7 @@ fn dewarp_system_band_vertical_if_needed(
     staves: &[DetectedStaff],
     sys: &[usize],
     threshold: u8,
+    curved_scan_mode: bool,
 ) -> bool {
     let ref_ys: Vec<usize> = sys
         .iter()
@@ -3620,7 +4415,7 @@ fn dewarp_system_band_vertical_if_needed(
         return false;
     }
 
-    let max_shift: i32 = 12;
+    let max_shift: i32 = if curved_scan_mode { 20 } else { 12 };
     let num_d = (2 * max_shift + 1) as usize;
     let mut slice_cx = [0.0_f32; NUM_SLICES];
     let mut raw_dy: [Option<f32>; NUM_SLICES] = [None; NUM_SLICES];
@@ -3716,11 +4511,30 @@ fn dewarp_system_band_vertical_if_needed(
         *v -= median_dy;
     }
 
+    // En mode scan courbé, ajuste une parabole quadratique lisse sur les décalages de tranches
+    // pour éliminer tout résidu de courbure sans marches d'escalier.
+    if curved_scan_mode {
+        let mid_x = ((x_min + x_max) as f32) * 0.5;
+        let half_span = ((span_x as f32) * 0.5).max(1.0);
+        let fit_pts: Vec<(f32, f32)> = (0..NUM_SLICES)
+            .filter_map(|k| raw_dy[k].map(|v| ((slice_cx[k] - mid_x) / half_span, v - median_dy)))
+            .collect();
+        if let Some((a, b, c, inliers)) = fit_parabola_irls(&fit_pts, 3.0) {
+            if inliers >= 5 {
+                for k in 0..NUM_SLICES {
+                    let u = (slice_cx[k] - mid_x) / half_span;
+                    dy[k] = (a * u * u + b * u + c).clamp(-(max_shift as f32), max_shift as f32);
+                }
+            }
+        }
+    }
+
     // Garantit la continuité physique (pas de saut brutal > 4 px entre deux tranches adjacentes).
+    let max_step = if curved_scan_mode { 6.0 } else { 4.0 };
     for k in 1..NUM_SLICES {
         let diff = dy[k] - dy[k - 1];
-        if diff.abs() > 4.0 {
-            dy[k] = dy[k - 1] + diff.clamp(-4.0, 4.0);
+        if diff.abs() > max_step {
+            dy[k] = dy[k - 1] + diff.clamp(-max_step, max_step);
         }
     }
 
@@ -4139,6 +4953,7 @@ fn group_staves_into_systems(
                 ((median_intra as f32) * 1.45).round() as u32
             };
             let max_merge_gap = (((median_intra as f32) * 1.45).round() as u32).min(inter_mid);
+            let max_partial_bar_gap = (((median_intra as f32) * 1.65).round() as u32).min(inter_mid);
 
             let mut merged: Vec<Vec<usize>> = Vec::with_capacity(systems.len());
             for sys in systems {
@@ -4165,7 +4980,22 @@ fn group_staves_into_systems(
                                 .max(1);
                         let x_overlaps = overlap_hi > overlap_lo
                             && (overlap_hi - overlap_lo) * 100 >= min_w * 35;
-                        gap <= max_merge_gap && x_overlaps
+                        if !x_overlaps {
+                            false
+                        } else if gap <= max_merge_gap {
+                            true
+                        } else if gap <= max_partial_bar_gap {
+                            left_connecting_barline_coverage(
+                                gray,
+                                width,
+                                height,
+                                &staves[prev_last],
+                                &staves[cur_first],
+                                threshold,
+                            ) >= 0.42
+                        } else {
+                            false
+                        }
                     }
                 } else {
                     false
@@ -4208,6 +5038,60 @@ fn group_staves_into_systems(
     systems
 }
 
+/// Mesure la couverture maximale (`0.0..=1.0`) d'une barre verticale gauche reliant
+/// le bas de `upper` au haut de `lower` (avec tolérance d'inclinaison perspective).
+fn left_connecting_barline_coverage(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    upper: &DetectedStaff,
+    lower: &DetectedStaff,
+    threshold: u8,
+) -> f32 {
+    let y_start = (upper.y_bottom as usize).min(height.saturating_sub(1));
+    let y_end = (lower.y_top as usize).min(height.saturating_sub(1));
+    if y_end <= y_start + 4 {
+        return 1.0;
+    }
+
+    let x_center = upper.x_min.min(lower.x_min) as usize;
+    let x_lo = x_center.saturating_sub(24);
+    let x_hi = (x_center + 24).min(width.saturating_sub(1));
+    let span_y = y_end - y_start;
+    let mut best_cov = 0.0_f32;
+
+    for x in x_lo..=x_hi {
+        // Tolère une légère inclinaison perspective (jusqu'à ±6 px entre les deux portées).
+        for dx_end in [-6i32, -3, 0, 3, 6] {
+            let mut dark_rows = 0usize;
+            for y in y_start..y_end {
+                let frac = (y - y_start) as f32 / (span_y.max(1) as f32);
+                let cx = ((x as f32) + (dx_end as f32) * frac)
+                    .round()
+                    .clamp(0.0, (width - 1) as f32) as usize;
+                let mut min_px = 255u8;
+                let x_l = cx.saturating_sub(2);
+                let x_r = (cx + 2).min(width.saturating_sub(1));
+                let row = y * width;
+                for xx in x_l..=x_r {
+                    min_px = min_px.min(gray[row + xx]);
+                }
+                if min_px < threshold {
+                    dark_rows += 1;
+                }
+            }
+            let cov = (dark_rows as f32) / (span_y as f32);
+            if cov > best_cov {
+                best_cov = cov;
+                if best_cov >= 0.72 {
+                    return best_cov;
+                }
+            }
+        }
+    }
+    best_cov
+}
+
 /// Vérifie la présence d'une barre verticale continue à l'extrémité gauche (`x_min`)
 /// entre le bas d'une portée et le haut de la suivante.
 fn has_left_connecting_barline(
@@ -4218,37 +5102,7 @@ fn has_left_connecting_barline(
     lower: &DetectedStaff,
     threshold: u8,
 ) -> bool {
-    let y_start = (upper.y_bottom as usize).min(height.saturating_sub(1));
-    let y_end = (lower.y_top as usize).min(height.saturating_sub(1));
-    if y_end <= y_start + 4 {
-        return true;
-    }
-
-    let x_center = upper.x_min.min(lower.x_min) as usize;
-    let x_lo = x_center.saturating_sub(18);
-    let x_hi = (x_center + 18).min(width.saturating_sub(1));
-    let span_y = y_end - y_start;
-
-    for x in x_lo..=x_hi {
-        let mut dark_rows = 0usize;
-        for y in y_start..y_end {
-            // Tolérance de ±2 px en x pour une très légère courbure ou grain du scan.
-            let mut min_px = 255u8;
-            let x_l = x.saturating_sub(2);
-            let x_r = (x + 2).min(width.saturating_sub(1));
-            let row = y * width;
-            for xx in x_l..=x_r {
-                min_px = min_px.min(gray[row + xx]);
-            }
-            if min_px < threshold {
-                dark_rows += 1;
-            }
-        }
-        if (dark_rows as f32) / (span_y as f32) >= 0.72 {
-            return true;
-        }
-    }
-    false
+    left_connecting_barline_coverage(gray, width, height, upper, lower, threshold) >= 0.72
 }
 
 /// Aligne les bornes horizontales `(x_min, x_max)` de toutes les portées d'un même système
@@ -5264,12 +6118,15 @@ fn ticks_to_filled_rhythm(ticks: u32) -> Option<&'static str> {
 }
 
 /// Déduit la durée cible d'une mesure (en ticks de 48/noire) lorsqu'une signature rythmique
-/// apparaît explicitement sur la portée.
+/// apparaît explicitement sur la portée (vote sur l'ensemble des mesures complètes afin qu'une
+/// anacrouse en mesure 1 — ex. 2 noires avant du 3/4 — ne fasse pas inférer du 2/4).
 fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> {
     let mut denom: Option<u32> = None;
     let mut cur_ticks = 0u32;
+    let mut cur_is_whole_rest_only = true;
     let mut saw_timed = false;
     let mut in_chord = false;
+    let mut measure_ticks: Vec<(u32, bool)> = Vec::new();
 
     for sym in symbols {
         let tok = sym.rhythm.as_str();
@@ -5281,22 +6138,21 @@ fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> 
             if let Ok(d) = d_str.parse::<u32>() {
                 if matches!(d, 1 | 2 | 4 | 8 | 16) {
                     denom = Some(d);
+                    measure_ticks.clear();
+                    cur_ticks = 0;
+                    cur_is_whole_rest_only = true;
+                    saw_timed = false;
                 }
             }
             continue;
         }
         if tok.contains("barline") || tok.contains("repeat") {
             if saw_timed {
-                if let Some(d) = denom {
-                    let beat_ticks = 192 / d;
-                    if beat_ticks > 0 && cur_ticks >= beat_ticks {
-                        let beats = ((cur_ticks as f32) / (beat_ticks as f32)).round() as u32;
-                        if (1..=12).contains(&beats) {
-                            return Some(beats * beat_ticks);
-                        }
-                    }
+                if denom.is_some() {
+                    measure_ticks.push((cur_ticks, cur_is_whole_rest_only));
                 }
                 cur_ticks = 0;
+                cur_is_whole_rest_only = true;
                 saw_timed = false;
                 in_chord = false;
             }
@@ -5304,14 +6160,57 @@ fn infer_staff_expected_measure_ticks(symbols: &[DecodedSymbol]) -> Option<u32> 
         }
         if tok.starts_with("note_") || tok.starts_with("rest_") {
             saw_timed = true;
+            if tok != "rest_1" && tok != "rest_0" {
+                cur_is_whole_rest_only = false;
+            }
             if !in_chord {
                 cur_ticks += symbol_duration_ticks(tok, 192);
             }
             in_chord = false;
         }
     }
+    if saw_timed && denom.is_some() {
+        measure_ticks.push((cur_ticks, cur_is_whole_rest_only));
+    }
 
-    denom.map(|d| if d == 8 { 144 } else { 192 })
+    let d = denom?;
+    let beat_ticks = 192 / d;
+    if beat_ticks == 0 {
+        return Some(if d == 8 { 144 } else { 192 });
+    }
+
+    let vote_slice = if measure_ticks.len() >= 2 {
+        // Privilégie les mesures après la 1re (évite les anacrouses) tout en gardant la 1re
+        // si toutes les suivantes sont des silences entiers.
+        let after_first: Vec<u32> = measure_ticks[1..]
+            .iter()
+            .filter(|&&(_, whole_rest)| !whole_rest)
+            .map(|&(t, _)| t)
+            .collect();
+        if !after_first.is_empty() {
+            after_first
+        } else {
+            measure_ticks.iter().map(|&(t, _)| t).collect()
+        }
+    } else {
+        measure_ticks.iter().map(|&(t, _)| t).collect()
+    };
+
+    let mut votes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for t in vote_slice {
+        if t >= beat_ticks {
+            let beats = ((t as f32) / (beat_ticks as f32)).round() as u32;
+            if (1..=12).contains(&beats) {
+                *votes.entry(beats * beat_ticks).or_insert(0) += 1;
+            }
+        }
+    }
+
+    votes
+        .into_iter()
+        .max_by(|(ta, wa), (tb, wb)| wa.cmp(wb).then_with(|| ta.cmp(tb)))
+        .map(|(t, _)| t)
+        .or_else(|| Some(if d == 8 { 144 } else { 192 }))
 }
 
 /// Détecte un point de prolongation (`.`) imprimé immédiatement à droite d'une tête de note `(note_cx, note_cy)`.
@@ -5477,15 +6376,121 @@ fn make_header_symbol(rhythm: String) -> DecodedSymbol {
     }
 }
 
-/// Harmonise les clefs (par pupitre à travers la partition) et les armures (par système entre
-/// toutes les voix, tout en préservant les vraies modulations en cours de morceau) AVANT la passe
-/// de correction pixel des hauteurs.
+#[derive(Debug, Clone)]
+struct ScoreReconciliationPlan {
+    system_voice_assignments: Vec<Vec<usize>>,
+    voice_consensus_clef: Vec<Option<String>>,
+    system_keys: Vec<Option<i8>>,
+}
+
+fn clef_family_code(tok: &str) -> char {
+    if tok.starts_with("clef_G") {
+        'G'
+    } else if tok.starts_with("clef_F") {
+        'F'
+    } else if tok.starts_with("clef_C") {
+        'C'
+    } else {
+        '?'
+    }
+}
+
+fn enumerate_increasing_voice_combos(
+    start: usize,
+    remaining: usize,
+    voice_count: usize,
+    cur: &mut Vec<usize>,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if remaining == 0 {
+        out.push(cur.clone());
+        return;
+    }
+    if start + remaining > voice_count {
+        return;
+    }
+    for v in start..=(voice_count - remaining) {
+        cur.push(v);
+        enumerate_increasing_voice_combos(v + 1, remaining - 1, voice_count, cur, out);
+        cur.pop();
+    }
+}
+
+/// Associe les `k` portées d'un système (éventuellement partiel lors d'entrées progressives de
+/// voix, ex. `[S]`, `[S, T]`, `[S, A, T]` dans un chœur SATB) à une sous-suite strictement
+/// croissante de pupitres canoniques `0 <= v_0 < ... < v_{k-1} < voice_count`.
+///
+/// Critères par ordre de priorité :
+/// 1. Correspondance exacte de clef (`G2`, `G2_8vb`, `F4`) avec la clef canonique du pupitre
+///    (permet par ex. d'identifier `[S, T]` sur un système à 2 portées `[G2, G2_8vb]` au lieu de `[S, A]`).
+/// 2. Continuité d'entrée progressive avec le système précédent (une voix entrée reste active).
+/// 3. Préférence naturelle des voix supérieures en cas d'égalité stricte (ex. Soprano avant Alto).
+fn assign_system_staves_to_voices(
+    staff_clefs: &[Option<String>],
+    canonical_clefs: &[Option<String>],
+    prev_active_voices: Option<&[bool]>,
+    voice_count: usize,
+) -> Vec<usize> {
+    let k = staff_clefs.len();
+    if k == 0 || voice_count == 0 {
+        return Vec::new();
+    }
+    if k >= voice_count || voice_count > 12 {
+        return (0..k).map(|s| s.min(voice_count - 1)).collect();
+    }
+
+    let mut combos: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::with_capacity(k);
+    enumerate_increasing_voice_combos(0, k, voice_count, &mut cur, &mut combos);
+
+    let mut best_combo: Option<Vec<usize>> = None;
+    let mut best_score = i32::MIN;
+
+    for combo in combos {
+        let mut score = 0i32;
+        for (slot, &v) in combo.iter().enumerate() {
+            if let (Some(sc), Some(cc)) = (
+                staff_clefs[slot].as_deref(),
+                canonical_clefs.get(v).and_then(|c| c.as_deref()),
+            ) {
+                if sc == cc {
+                    score += 100;
+                } else if clef_family_code(sc) == clef_family_code(cc) {
+                    score += 15;
+                } else {
+                    score -= 80;
+                }
+            }
+            if prev_active_voices
+                .and_then(|prev| prev.get(v).copied())
+                .unwrap_or(false)
+            {
+                score += 20;
+            }
+            score += ((voice_count - v) as i32) * 3;
+        }
+        if score > best_score {
+            best_score = score;
+            best_combo = Some(combo);
+        }
+    }
+
+    best_combo.unwrap_or_else(|| (0..k).collect())
+}
+
+/// Harmonise les affectations voix/système (en cas d'entrées progressives), les clefs (par pupitre
+/// à travers la partition) et les armures (par système entre toutes les voix, tout en préservant
+/// les vraies modulations en cours de morceau) AVANT la passe de correction pixel des hauteurs.
 fn reconcile_score_clefs_and_keys(
     all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
     voice_count: usize,
-) {
+) -> ScoreReconciliationPlan {
     if all_systems.is_empty() || voice_count == 0 {
-        return;
+        return ScoreReconciliationPlan {
+            system_voice_assignments: Vec::new(),
+            voice_consensus_clef: vec![None; voice_count],
+            system_keys: Vec::new(),
+        };
     }
 
     // 1. Consensus de clef par pupitre (voix `0..voice_count`) sur l'ensemble des systèmes complets.
@@ -5513,12 +6518,41 @@ fn reconcile_score_clefs_and_keys(
                 .into_iter()
                 .max_by(|(ca, wa), (cb, wb)| wa.cmp(wb).then_with(|| ca.cmp(cb)));
             match best {
-                // Exige une majorité claire (>= 55 %) sur au moins 2 systèmes.
-                Some((clef, count)) if total >= 2 && count * 100 >= total * 55 => Some(clef),
+                // Exige une majorité claire (>= 55 %) sur au moins 2 systèmes (ou 1 seul système complet).
+                Some((clef, count))
+                    if (total >= 2 && count * 100 >= total * 55)
+                        || (total == 1 && all_systems.iter().filter(|s| s.len() == voice_count).count() == 1) =>
+                {
+                    Some(clef)
+                }
                 _ => None,
             }
         })
         .collect();
+
+    // 1b. Affecte les portées de chaque système aux pupitres canoniques AVANT toute réécriture de clef.
+    let mut system_voice_assignments: Vec<Vec<usize>> = Vec::with_capacity(all_systems.len());
+    let mut prev_active: Option<Vec<bool>> = None;
+    for sys in all_systems.iter() {
+        let staff_clefs: Vec<Option<String>> = sys
+            .iter()
+            .map(|st| extract_leading_header(st).clef_tok)
+            .collect();
+        let assignment = assign_system_staves_to_voices(
+            &staff_clefs,
+            &voice_consensus_clef,
+            prev_active.as_deref(),
+            voice_count,
+        );
+        let mut active_now = vec![false; voice_count];
+        for &v in &assignment {
+            if v < voice_count {
+                active_now[v] = true;
+            }
+        }
+        prev_active = Some(active_now);
+        system_voice_assignments.push(assignment);
+    }
 
     // 2. Consensus d'armure par système (toutes les voix d'un même système partagent la même armure).
     //    On suit aussi l'armure de FIN de système (`system_trailing_keys`) lorsqu'une modulation
@@ -5640,11 +6674,16 @@ fn reconcile_score_clefs_and_keys(
     // 4. Applique les clefs, armures et chiffre de mesure consensuels à chaque portée.
     for (sys_idx, sys) in all_systems.iter_mut().enumerate() {
         let target_key = system_keys[sys_idx];
+        let assignment = &system_voice_assignments[sys_idx];
         for (slot, staff_syms) in sys.iter_mut().enumerate() {
             if staff_syms.is_empty() {
                 continue;
             }
-            let voice_idx = slot.min(voice_count - 1);
+            let voice_idx = assignment
+                .get(slot)
+                .copied()
+                .unwrap_or_else(|| slot.min(voice_count - 1))
+                .min(voice_count - 1);
             let hdr = extract_leading_header(staff_syms);
             let old_clef_tok = hdr.clef_tok.clone();
             let old_key = hdr.key_fifths.unwrap_or(0);
@@ -5752,6 +6791,12 @@ fn reconcile_score_clefs_and_keys(
                 }
             }
         }
+    }
+
+    ScoreReconciliationPlan {
+        system_voice_assignments,
+        voice_consensus_clef,
+        system_keys,
     }
 }
 
@@ -8368,11 +9413,13 @@ mod tests {
         let chosen = OmrSettings {
             model_profile: OmrModelProfile::HighPrecision,
             hardware_mode: OmrHardwareMode::Performance,
+            curved_scan_mode: true,
         };
         save_omr_settings(&tmp, &chosen).expect("save settings");
         let loaded = load_omr_settings(&tmp);
         assert_eq!(loaded.model_profile, OmrModelProfile::HighPrecision);
         assert_eq!(loaded.hardware_mode, OmrHardwareMode::Performance);
+        assert!(loaded.curved_scan_mode);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -8644,7 +9691,8 @@ mod tests {
         let systems = vec![vec![0, 1]];
         let thr = compute_otsu_threshold(&gray);
 
-        let changed = straighten_systems_in_page(&mut gray, w, h, &mut staves, &systems, thr);
+        let changed =
+            straighten_systems_in_page(&mut gray, w, h, &mut staves, &systems, thr, false);
         assert!(changed, "Expected per-system dewarping to flatten curved scan");
 
         // Vérifie que la ligne 0 de la portée 1 est maintenant à la même ordonnée à gauche, au centre et à droite.
@@ -8951,5 +9999,154 @@ mod tests {
         // Format compact sans espace `q=122 A` (tel qu'extrait d'un PDF Sibelius/SheetMusicPlus)
         let compact = vec![(0.159, "q=122 A".to_string())];
         assert_eq!(parse_tempo_from_pdf_lines(&compact), Some(122.0));
+    }
+
+    #[test]
+    fn parabolic_unwarp_and_illumination_flatten_curved_shaded_scan() {
+        let w = 1200usize;
+        let h = 680usize;
+        let mut gray = vec![200u8; w * h];
+
+        // Simule un fond photo gris hétérogène (vignettage sombre sur les bords, clair au centre).
+        let half_w = (w as f32) * 0.5;
+        let half_h = (h as f32) * 0.5;
+        for y in 0..h {
+            let ny = (y as f32 - half_h) / half_h;
+            for x in 0..w {
+                let nx = (x as f32 - half_w) / half_w;
+                let bg = (218.0 - 52.0 * nx * nx - 28.0 * ny * ny).clamp(135.0, 225.0);
+                gray[y * w + x] = bg.round() as u8;
+            }
+        }
+
+        // Dessine 2 portées de 5 lignes (espacement 14 px) fortement arquées par une parabole
+        // `Δy(u) = 24·u² - 10·u` (~28 px de flèche verticale) -> indétectables en projection droite.
+        let staff_centers = [190.0_f32, 430.0_f32];
+        let unit = 14.0_f32;
+        for &yc in &staff_centers {
+            for line_i in -2i32..=2 {
+                let base_y = yc + (line_i as f32) * unit;
+                for x in 110..1090 {
+                    let u = (x as f32 - half_w) / half_w;
+                    let yf = base_y + 24.0 * u * u - 10.0 * u;
+                    let yi = yf.round() as isize;
+                    for dy in 0..=1 {
+                        let yy = yi + dy;
+                        if yy >= 0 && (yy as usize) < h {
+                            gray[(yy as usize) * w + x] = 48;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Avant correction parabolique : la projection droite tronque fortement la portée arquée
+        // (ou la rate complètement) car la courbe dévie de ~28 px entre le centre et les bords.
+        let raw_th = compute_otsu_threshold(&gray);
+        let raw_staves = detect_five_line_staves(&gray, w, h, raw_th);
+        let raw_max_span = raw_staves
+            .iter()
+            .map(|s| s.x_max.saturating_sub(s.x_min))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            raw_staves.len() < 2 || raw_max_span < 700,
+            "les portées arquées ne devraient pas couvrir toute la largeur avant unwarp (span={raw_max_span})"
+        );
+
+        // Après normalisation d'éclairage + redressement parabolique : les 2 portées 5 lignes
+        // doivent être parfaitement aplaties sur toute leur largeur (~980 px).
+        normalize_scan_illumination(&mut gray, w, h);
+        let th1 = compute_otsu_threshold(&gray).max(185);
+        let unwarped = unwarp_parabolic_scan_page(&mut gray, w, h, th1);
+        assert!(unwarped, "unwarp_parabolic_scan_page doit redresser la page arquée");
+
+        let th2 = compute_otsu_threshold(&gray).max(185);
+        let flat_staves = detect_five_line_staves(&gray, w, h, th2);
+        assert_eq!(
+            flat_staves.len(),
+            2,
+            "les 2 portées doivent être détectées après redressement parabolique: {flat_staves:?}"
+        );
+        for st in &flat_staves {
+            assert_eq!(st.line_ys.len(), 5);
+            assert!(
+                st.x_max.saturating_sub(st.x_min) >= 900,
+                "la portée aplatie doit couvrir toute la largeur, obtenu {}..{}",
+                st.x_min,
+                st.x_max
+            );
+            assert!(
+                (st.unit_size() - unit).abs() <= 2.0,
+                "espacement attendu ~{unit}, obtenu {}",
+                st.unit_size()
+            );
+        }
+    }
+
+    #[test]
+    fn progressive_voice_entries_map_staves_by_clef_and_keep_tenor_out_of_alto() {
+        let mk = |clef: &str| {
+            vec![
+                make_header_symbol(clef.to_string()),
+                make_header_symbol("keySignature_2".to_string()),
+                DecodedSymbol {
+                    rhythm: "note_4".to_string(),
+                    pitch: "F4".to_string(),
+                    lift: "sharp".to_string(),
+                    position: "upper".to_string(),
+                    articulation: ".".to_string(),
+                    slur: ".".to_string(),
+                    attention: None,
+                },
+                make_barline_symbol(),
+            ]
+        };
+
+        // Reproduit la structure d'entrées progressives de *In This Heart* :
+        // Sys 0-1 : S seul (G2)
+        // Sys 2-3 : S + T (G2, G2_8vb) -> Alto est encore tacet !
+        // Sys 4   : S + A + T (G2, G2, G2_8vb)
+        // Sys 5-6 : S + A + T + B (G2, G2, G2_8vb, F4)
+        let mut sys0 = vec![mk("clef_G2")];
+        let mut sys1 = vec![mk("clef_G2")];
+        let mut sys2 = vec![mk("clef_G2"), mk("clef_G2_8vb")];
+        let mut sys3 = vec![mk("clef_G2"), mk("clef_G2_8vb")];
+        let mut sys4 = vec![mk("clef_G2"), mk("clef_G2"), mk("clef_G2_8vb")];
+        let mut sys5 = vec![
+            mk("clef_G2"),
+            mk("clef_G2"),
+            mk("clef_G2_8vb"),
+            mk("clef_F4"),
+        ];
+        let mut sys6 = vec![
+            mk("clef_G2"),
+            mk("clef_G2"),
+            mk("clef_G2_8vb"),
+            mk("clef_F4"),
+        ];
+
+        let mut all = vec![
+            &mut sys0, &mut sys1, &mut sys2, &mut sys3, &mut sys4, &mut sys5, &mut sys6,
+        ];
+        let plan = reconcile_score_clefs_and_keys(&mut all, 4);
+
+        assert_eq!(plan.system_voice_assignments[0], vec![0]);
+        assert_eq!(plan.system_voice_assignments[1], vec![0]);
+        assert_eq!(plan.system_voice_assignments[2], vec![0, 2]);
+        assert_eq!(plan.system_voice_assignments[3], vec![0, 2]);
+        assert_eq!(plan.system_voice_assignments[4], vec![0, 1, 2]);
+        assert_eq!(plan.system_voice_assignments[5], vec![0, 1, 2, 3]);
+        assert_eq!(plan.system_voice_assignments[6], vec![0, 1, 2, 3]);
+
+        // La clef du Ténor dans les systèmes à 2 portées doit rester `clef_G2_8vb` (pas écrasée par Alto `clef_G2`).
+        assert_eq!(
+            extract_leading_header(&sys2[1]).clef_tok.as_deref(),
+            Some("clef_G2_8vb")
+        );
+        assert_eq!(
+            extract_leading_header(&sys3[1]).clef_tok.as_deref(),
+            Some("clef_G2_8vb")
+        );
     }
 }

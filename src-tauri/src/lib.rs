@@ -86,11 +86,14 @@ fn omr_set_settings(
     app: AppHandle,
     model_profile: OmrModelProfile,
     hardware_mode: OmrHardwareMode,
+    curved_scan_mode: Option<bool>,
 ) -> Result<OmrStatus, String> {
     let data_dir = app_data_dir(&app)?;
+    let prev = omr::load_omr_settings(&data_dir);
     let settings = OmrSettings {
         model_profile,
         hardware_mode,
+        curved_scan_mode: curved_scan_mode.unwrap_or(prev.curved_scan_mode),
     };
     omr::save_omr_settings(&data_dir, &settings)?;
     Ok(omr::get_omr_status(&data_dir))

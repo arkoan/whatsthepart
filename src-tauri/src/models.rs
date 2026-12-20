@@ -200,6 +200,10 @@ pub struct OmrSettings {
     pub model_profile: OmrModelProfile,
     #[serde(default)]
     pub hardware_mode: OmrHardwareMode,
+    /// Mode scan déformé / photo de livret : normalisation locale d'éclairage + redressement
+    /// parabolique `y(x) = a·x² + b·x + c` avant détection des portées.
+    #[serde(default)]
+    pub curved_scan_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

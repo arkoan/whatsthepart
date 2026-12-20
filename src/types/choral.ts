@@ -143,6 +143,7 @@ export type OmrHardwareMode = "auto" | "eco" | "performance";
 export interface OmrSettings {
   model_profile: OmrModelProfile;
   hardware_mode: OmrHardwareMode;
+  curved_scan_mode: boolean;
 }
 
 export interface OmrHardwareInfo {
