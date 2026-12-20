@@ -65,6 +65,7 @@ select {
 .wtp-logo-mark {
   display: block;
   flex-shrink: 0;
+  object-fit: contain;
 }
 
 .wtp-wordmark {

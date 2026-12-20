@@ -12,21 +12,27 @@ export default defineConfig(({ mode }) => {
         ? [
             VitePWA({
               registerType: "autoUpdate",
-              includeAssets: ["icon.svg"],
+              includeAssets: ["icon.png", "icon-192.png", "favicon.png"],
               manifest: {
-                name: "ChoralReader",
-                short_name: "ChoralReader",
+                name: "What's The Part!",
+                short_name: "What's The Part!",
                 description:
                   "Lecteur de partitions chorales hors ligne (système ouvert, mixage par pupitre et suivi de tempo)",
-                theme_color: "#0f172a",
-                background_color: "#0f172a",
+                theme_color: "#10b981",
+                background_color: "#f4f7f5",
                 display: "standalone",
                 lang: "fr",
                 icons: [
                   {
-                    src: "icon.svg",
-                    sizes: "any",
-                    type: "image/svg+xml",
+                    src: "icon-192.png",
+                    sizes: "192x192",
+                    type: "image/png",
+                    purpose: "any maskable",
+                  },
+                  {
+                    src: "icon.png",
+                    sizes: "512x512",
+                    type: "image/png",
                     purpose: "any maskable",
                   },
                 ],
