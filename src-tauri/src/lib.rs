@@ -676,6 +676,24 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
 // Point d'entrée commun Desktop (macOS / Windows) + Mobile (Android)
 // ============================================================================
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(ICON_PNG);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                app.setApplicationIconImage(Some(&image));
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -683,8 +701,17 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::new())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            set_macos_dock_icon();
+
             #[cfg(desktop)]
             {
+                if let (Some(win), Some(icon)) = (
+                    app.get_webview_window("main"),
+                    app.default_window_icon(),
+                ) {
+                    let _ = win.set_icon(icon.clone());
+                }
                 if let Ok(menu) = build_desktop_menu(app) {
                     let _ = app.set_menu(menu);
                 }
