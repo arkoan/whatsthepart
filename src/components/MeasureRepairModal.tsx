@@ -480,14 +480,23 @@ export function MeasureRepairModal({
       cur.tie_start = enable;
       if (idx + 1 < next.length && !next[idx + 1].is_rest) {
         const nxt = next[idx + 1];
-        if (
-          nxt.step === cur.step &&
-          nxt.alter === cur.alter &&
-          nxt.octave === cur.octave
-        ) {
+        if (nxt.step === cur.step && nxt.octave === cur.octave) {
           nxt.tie_stop = enable;
+          if (enable) {
+            nxt.alter = cur.alter;
+          }
         }
       }
+      return next;
+    });
+  };
+
+  const toggleTieStop = (idx: number) => {
+    setDraftEvents((prev) => {
+      const next = cloneEvents(prev);
+      const cur = next[idx];
+      if (!cur || cur.is_rest) return prev;
+      cur.tie_stop = !cur.tie_stop;
       return next;
     });
   };
@@ -1282,12 +1291,27 @@ export function MeasureRepairModal({
                         ³
                       </button>
 
+                      {!ev.is_rest && idx === 0 && measureNumber > 1 && (
+                        <button
+                          type="button"
+                          className={`repair-mini-btn ${ev.tie_stop ? "active" : ""}`}
+                          onClick={() => toggleTieStop(idx)}
+                          title="Lier depuis la dernière note de la mesure précédente"
+                        >
+                          ←⌒
+                        </button>
+                      )}
+
                       {!ev.is_rest && (
                         <button
                           type="button"
                           className={`repair-mini-btn ${ev.tie_start ? "active" : ""}`}
                           onClick={() => toggleTieStart(idx)}
-                          title="Lier vers la note suivante"
+                          title={
+                            idx === draftEvents.length - 1
+                              ? "Lier vers la 1re note de la mesure suivante (synchronise la liaison et l'altération)"
+                              : "Lier vers la note suivante"
+                          }
                         >
                           ⌒
                         </button>

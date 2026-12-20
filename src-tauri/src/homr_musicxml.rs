@@ -38,6 +38,7 @@ enum MeasureEvent {
         is_grace: bool,
         tuplet: Option<(u32, u32)>,
         accidental_display: Option<&'static str>,
+        accidental_cautionary: bool,
         beam: Option<&'static str>,
         slur_start: bool,
         slur_stop: bool,
@@ -58,6 +59,7 @@ struct ParsedMeasure {
     clef_change: Option<ClefInfo>,
     key_fifths: Option<i8>,
     time_sig: Option<(u8, u8)>,
+    new_system: bool,
     events: Vec<MeasureEvent>,
     right_barline: Option<&'static str>,
 }
@@ -100,6 +102,21 @@ pub fn build_musicxml_from_homr_parts(
         .max()
         .unwrap_or(1)
         .max(1);
+
+    // Synchronise les sauts de système PDF (`new_system`) entre toutes les voix pour que
+    // les sauts de ligne Verovio correspondent à la partition originale.
+    for m_idx in 1..max_measures {
+        let any_break = parsed_parts
+            .iter()
+            .any(|v| v.get(m_idx).map(|m| m.new_system).unwrap_or(false));
+        if any_break {
+            for voice in parsed_parts.iter_mut() {
+                if let Some(m) = voice.get_mut(m_idx) {
+                    m.new_system = true;
+                }
+            }
+        }
+    }
 
     // Synchronise les changements d'armure et de signature rythmique entre toutes les voix
     // (toutes les voix d'une même mesure partagent toujours la même armure et le même chiffrage).
@@ -151,6 +168,9 @@ pub fn build_musicxml_from_homr_parts(
             xml.push_str(&format!("    <measure number=\"{measure_num}\">\n"));
 
             let measure = measures.get(m_idx);
+            if m_idx > 0 && measure.map(|m| m.new_system).unwrap_or(false) {
+                xml.push_str("      <print new-system=\"yes\"/>\n");
+            }
             let need_attributes = m_idx == 0
                 || measure
                     .map(|m| m.clef_change.is_some() || m.key_fifths.is_some() || m.time_sig.is_some())
@@ -247,6 +267,11 @@ fn parse_voice_symbols(
     for sym in symbols {
         let tok = sym.rhythm.as_str();
         if tok == "PAD" || tok == "BOS" || tok == "EOS" || tok == "." || tok == "_" {
+            continue;
+        }
+
+        if tok == "systemBreak" {
+            current.new_system = true;
             continue;
         }
 
@@ -389,6 +414,7 @@ fn parse_voice_symbols(
                 is_grace: dur.is_grace,
                 tuplet: dur.tuplet,
                 accidental_display,
+                accidental_cautionary: false,
                 beam,
                 slur_start,
                 slur_stop,
@@ -510,12 +536,14 @@ fn enforce_time_signature_integrity(
         }
     }
 
-    // Ré-exécute la normalisation des liaisons/ligatures sur chaque voix après les réparations rythmiques.
+    // Ré-exécute la normalisation des liaisons/ligatures et recalcule rigoureusement les
+    // altérations accidentelles (y compris bécares reportés sur liaison / saut de ligne).
     for voice in parsed_parts.iter_mut() {
         convert_same_pitch_slurs_to_ties(voice);
         sanitize_ties(voice);
         sanitize_slurs(voice);
         sanitize_beams(voice);
+        recompute_accidentals_for_voice(voice);
     }
 }
 
@@ -1329,15 +1357,86 @@ fn repair_measure_duration(measure: &mut ParsedMeasure, target_ticks: u32, time_
     }
 }
 
-/// Supprime toute liaison `<tie>` devenue orpheline (ex. si une note a été corrigée ou retirée).
+fn alter_to_accidental_name(alter: i8) -> Option<&'static str> {
+    match alter {
+        2 => Some("double-sharp"),
+        1 => Some("sharp"),
+        0 => Some("natural"),
+        -1 => Some("flat"),
+        -2 => Some("flat-flat"),
+        _ => None,
+    }
+}
+
+/// Recalcule rigoureusement `<accidental>` pour chaque mesure d'une voix :
+/// - Une note liée depuis la mesure précédente (`tie_stop`) conserve son `<alter>` sonnant sans
+///   réafficher d'altération sur la même ligne, MAIS affiche un bécarre/altération de précaution
+///   (`cautionary="yes"`) s'il y a un saut de ligne (`new_system`) et que l'altération diffère de l'armure.
+/// - Une altération portée uniquement par une liaison de mesure précédente n'annule PAS l'affichage
+///   de l'altération sur une note ultérieure NON liée de la même mesure (règle de gravure standard).
+fn recompute_accidentals_for_voice(measures: &mut [ParsedMeasure]) {
+    let mut cur_key: i8 = 0;
+
+    for m in measures.iter_mut() {
+        if let Some(k) = m.key_fifths {
+            cur_key = k;
+        }
+        let mut m_acc: HashMap<(char, i8), i8> = HashMap::new();
+        let groups = event_group_ranges(&m.events);
+
+        for (g_idx, range) in groups.into_iter().enumerate() {
+            for e_idx in range.0..range.1 {
+                if let MeasureEvent::Note {
+                    step,
+                    alter,
+                    octave,
+                    tie_stop,
+                    accidental_display,
+                    accidental_cautionary,
+                    ..
+                } = &mut m.events[e_idx]
+                {
+                    let key_alt = key_signature_alter(cur_key, *step);
+                    if *tie_stop {
+                        if g_idx == 0 && m.new_system && *alter != key_alt {
+                            *accidental_display = alter_to_accidental_name(*alter);
+                            *accidental_cautionary = true;
+                        } else {
+                            *accidental_display = None;
+                            *accidental_cautionary = false;
+                        }
+                        continue;
+                    }
+
+                    let expected = m_acc
+                        .get(&(*step, *octave))
+                        .copied()
+                        .unwrap_or(key_alt);
+                    if *alter != expected {
+                        m_acc.insert((*step, *octave), *alter);
+                        *accidental_display = alter_to_accidental_name(*alter);
+                        *accidental_cautionary = false;
+                    } else {
+                        *accidental_display = None;
+                        *accidental_cautionary = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Supprime toute liaison `<tie>` devenue orpheline (ex. si une note a été corrigée ou retirée)
+/// et propage l'altération (`alter`) le long des liaisons traversant une barre de mesure ou un
+/// saut de ligne lorsque la note cible n'a pas d'altération explicite contradictoire.
 fn sanitize_ties(measures: &mut [ParsedMeasure]) {
-    let mut prev_starts: Vec<(usize, usize, (char, i8, i8))> = Vec::new();
+    let mut prev_starts: Vec<(usize, usize, (char, i8, i8), bool)> = Vec::new();
 
     for m_idx in 0..measures.len() {
         let groups = event_group_ranges(&measures[m_idx].events);
         for range in groups {
             if matches!(measures[m_idx].events[range.0], MeasureEvent::Rest { .. }) {
-                for (pm, pe, _) in prev_starts.drain(..) {
+                for (pm, pe, _, _) in prev_starts.drain(..) {
                     if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
                         *tie_start = false;
                     }
@@ -1346,7 +1445,7 @@ fn sanitize_ties(measures: &mut [ParsedMeasure]) {
             }
 
             let mut matched_prev = vec![false; prev_starts.len()];
-            let mut next_starts: Vec<(usize, usize, (char, i8, i8))> = Vec::new();
+            let mut next_starts: Vec<(usize, usize, (char, i8, i8), bool)> = Vec::new();
 
             for e_idx in range.0..range.1 {
                 if let MeasureEvent::Note {
@@ -1358,25 +1457,42 @@ fn sanitize_ties(measures: &mut [ParsedMeasure]) {
                     ..
                 } = &mut measures[m_idx].events[e_idx]
                 {
-                    let pitch = (*step, *alter, *octave);
+                    let mut pitch = (*step, *alter, *octave);
+                    let mut carried = false;
                     if *tie_stop {
                         if let Some(pos) = prev_starts
                             .iter()
                             .enumerate()
-                            .position(|(k, (_, _, p))| !matched_prev[k] && *p == pitch)
+                            .position(|(k, (_, _, p, _))| !matched_prev[k] && *p == pitch)
                         {
+                            carried = prev_starts[pos].3;
+                            matched_prev[pos] = true;
+                        } else if let Some(pos) = prev_starts.iter().enumerate().position(
+                            |(k, (pm, _, (ps, _, po), prev_carried))| {
+                                !matched_prev[k]
+                                    && (*pm < m_idx || *prev_carried)
+                                    && *ps == *step
+                                    && *po == *octave
+                            },
+                        ) {
+                            // Liaison par-dessus barre / saut de ligne ou prolongation d'une chaîne
+                            // liée : la note cible hérite obligatoirement de l'altération d'origine !
+                            let carried_alter = prev_starts[pos].2 .1;
+                            *alter = carried_alter;
+                            pitch = (*step, carried_alter, *octave);
+                            carried = true;
                             matched_prev[pos] = true;
                         } else {
                             *tie_stop = false;
                         }
                     }
                     if *tie_start {
-                        next_starts.push((m_idx, e_idx, pitch));
+                        next_starts.push((m_idx, e_idx, pitch, carried));
                     }
                 }
             }
 
-            for (k, (pm, pe, _)) in prev_starts.into_iter().enumerate() {
+            for (k, (pm, pe, _, _)) in prev_starts.into_iter().enumerate() {
                 if !matched_prev[k] {
                     if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
                         *tie_start = false;
@@ -1387,7 +1503,7 @@ fn sanitize_ties(measures: &mut [ParsedMeasure]) {
         }
     }
 
-    for (pm, pe, _) in prev_starts {
+    for (pm, pe, _, _) in prev_starts {
         if let MeasureEvent::Note { tie_start, .. } = &mut measures[pm].events[pe] {
             *tie_start = false;
         }
@@ -1427,9 +1543,24 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
         m_idx: usize,
         e_idx: usize,
         pitch: (char, i8, i8),
+        has_explicit_accidental: bool,
+        carried_accidental: bool,
         slur_start: bool,
         slur_stop: bool,
     }
+
+    let same_tie_pitch = |p: &ChordNoteRef, c: &ChordNoteRef| -> bool {
+        if p.pitch == c.pitch {
+            return true;
+        }
+        // Par-dessus une barre de mesure, un saut de ligne ou le long d'une chaîne de liaisons
+        // prolongeant une altération reportée (`p.carried_accidental`), une note liée sans
+        // altération explicite imprimée conserve la hauteur `(step, octave)` et hérite de `alter`.
+        (c.m_idx > p.m_idx || p.carried_accidental)
+            && p.pitch.0 == c.pitch.0
+            && p.pitch.2 == c.pitch.2
+            && !c.has_explicit_accidental
+    };
 
     let mut groups: Vec<Option<Vec<ChordNoteRef>>> = Vec::new();
     for (m_idx, measure) in measures.iter().enumerate() {
@@ -1443,6 +1574,7 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
                     alter,
                     octave,
                     is_chord,
+                    accidental_display,
                     slur_start,
                     slur_stop,
                     ..
@@ -1451,6 +1583,8 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
                         m_idx,
                         e_idx,
                         pitch: (*step, *alter, *octave),
+                        has_explicit_accidental: accidental_display.is_some(),
+                        carried_accidental: false,
                         slur_start: *slur_start,
                         slur_stop: *slur_stop,
                     };
@@ -1469,8 +1603,8 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
     let mut open_phrase_slur = false;
     let mut prev_group: Option<Vec<ChordNoteRef>> = None;
 
-    for group_opt in groups {
-        let Some(cur_group) = group_opt else {
+    for g_pos in 0..groups.len() {
+        let Some(mut cur_group) = groups[g_pos].clone() else {
             // Un silence (même un demi-soupir) interrompt toute liaison de phrasé ouverte :
             // permet ainsi à un `slurStop` syncopé après le silence d'être reconnu comme `<tie>`.
             prev_group = None;
@@ -1481,14 +1615,14 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
         let mut tied_any = false;
 
         if let Some(prev) = &prev_group {
-            // 1. Cas nominal : `prev.slur_start` + `cur.slur_stop` sur la même hauteur.
+            // 1. Cas nominal : `prev.slur_start` + `cur.slur_stop` sur la même hauteur (y compris altération reportée).
             for p_note in prev {
                 if !p_note.slur_start {
                     continue;
                 }
                 if let Some(c_note) = cur_group
-                    .iter()
-                    .find(|c| c.slur_stop && c.pitch == p_note.pitch)
+                    .iter_mut()
+                    .find(|c| c.slur_stop && same_tie_pitch(p_note, c))
                 {
                     if let MeasureEvent::Note {
                         slur_start,
@@ -1500,42 +1634,105 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
                         *tie_start = true;
                     }
                     if let MeasureEvent::Note {
+                        alter,
                         slur_stop,
                         tie_stop,
                         ..
                     } = &mut measures[c_note.m_idx].events[c_note.e_idx]
                     {
+                        *alter = p_note.pitch.1;
                         *slur_stop = false;
                         *tie_stop = true;
                     }
+                    if c_note.pitch.1 != p_note.pitch.1 || p_note.carried_accidental {
+                        c_note.carried_accidental = true;
+                    }
+                    c_note.pitch.1 = p_note.pitch.1;
                     tied_any = true;
-                    // Cette liaison de départ venait d'être consommée comme `<tie>` et non comme phrasé.
                     open_phrase_slur = false;
                 }
             }
 
-            // 2. Cas syncope : `slurStop` orphelin (sans phrasé ouvert) sur exactement la même hauteur.
+            // 2. Cas syncope : `slurStop` orphelin (sans phrasé ouvert) sur la même hauteur.
             if !tied_any && !open_phrase_slur {
-                for c_note in &cur_group {
+                for c_note in &mut cur_group {
                     if !c_note.slur_stop {
                         continue;
                     }
-                    if let Some(p_note) = prev.iter().find(|p| p.pitch == c_note.pitch) {
+                    if let Some(p_note) = prev.iter().find(|p| same_tie_pitch(p, c_note)) {
                         if let MeasureEvent::Note { tie_start, .. } =
                             &mut measures[p_note.m_idx].events[p_note.e_idx]
                         {
                             *tie_start = true;
                         }
                         if let MeasureEvent::Note {
+                            alter,
                             slur_stop,
                             tie_stop,
                             ..
                         } = &mut measures[c_note.m_idx].events[c_note.e_idx]
                         {
+                            *alter = p_note.pitch.1;
                             *slur_stop = false;
                             *tie_stop = true;
                         }
+                        if c_note.pitch.1 != p_note.pitch.1 || p_note.carried_accidental {
+                            c_note.carried_accidental = true;
+                        }
+                        c_note.pitch.1 = p_note.pitch.1;
                         tied_any = true;
+                    }
+                }
+            }
+
+            // 2B. Cas saut de ligne / barre de mesure : amorce `slurStart` coupée en fin de portée
+            //     suivie immédiatement par la même note au début de la mesure suivante sans `slurStop`
+            //     de phrasé immédiatement après.
+            if !tied_any {
+                let cur_opens_slur = cur_group.iter().any(|n| n.slur_start);
+                let next_closes_phrase = !cur_opens_slur
+                    && groups
+                        .get(g_pos + 1)
+                        .and_then(|opt| opt.as_ref())
+                        .map(|ng| {
+                            ng.iter()
+                                .any(|n| n.slur_stop && !prev.iter().any(|p| same_tie_pitch(p, n)))
+                        })
+                        .unwrap_or(false);
+                if !next_closes_phrase {
+                    for p_note in prev {
+                        if !p_note.slur_start {
+                            continue;
+                        }
+                        if let Some(c_note) = cur_group
+                            .iter_mut()
+                            .find(|c| c.m_idx > p_note.m_idx && same_tie_pitch(p_note, c))
+                        {
+                            if let MeasureEvent::Note {
+                                slur_start,
+                                tie_start,
+                                ..
+                            } = &mut measures[p_note.m_idx].events[p_note.e_idx]
+                            {
+                                *slur_start = false;
+                                *tie_start = true;
+                            }
+                            if let MeasureEvent::Note {
+                                alter,
+                                tie_stop,
+                                ..
+                            } = &mut measures[c_note.m_idx].events[c_note.e_idx]
+                            {
+                                *alter = p_note.pitch.1;
+                                *tie_stop = true;
+                            }
+                            if c_note.pitch.1 != p_note.pitch.1 || p_note.carried_accidental {
+                                c_note.carried_accidental = true;
+                            }
+                            c_note.pitch.1 = p_note.pitch.1;
+                            tied_any = true;
+                            open_phrase_slur = false;
+                        }
                     }
                 }
             }
@@ -1543,17 +1740,25 @@ fn convert_same_pitch_slurs_to_ties(measures: &mut [ParsedMeasure]) {
             // 3. Accords liés (divisi) : propage le `<tie>` à toutes les notes communes tenues.
             if tied_any && prev.len() > 1 && cur_group.len() > 1 {
                 for p_note in prev {
-                    if let Some(c_note) = cur_group.iter().find(|c| c.pitch == p_note.pitch) {
+                    if let Some(c_note) = cur_group.iter_mut().find(|c| same_tie_pitch(p_note, c)) {
                         if let MeasureEvent::Note { tie_start, .. } =
                             &mut measures[p_note.m_idx].events[p_note.e_idx]
                         {
                             *tie_start = true;
                         }
-                        if let MeasureEvent::Note { tie_stop, .. } =
-                            &mut measures[c_note.m_idx].events[c_note.e_idx]
+                        if let MeasureEvent::Note {
+                            alter,
+                            tie_stop,
+                            ..
+                        } = &mut measures[c_note.m_idx].events[c_note.e_idx]
                         {
+                            *alter = p_note.pitch.1;
                             *tie_stop = true;
                         }
+                        if c_note.pitch.1 != p_note.pitch.1 || p_note.carried_accidental {
+                            c_note.carried_accidental = true;
+                        }
+                        c_note.pitch.1 = p_note.pitch.1;
                     }
                 }
             }
@@ -2023,6 +2228,7 @@ fn write_event_xml(
             is_grace,
             tuplet,
             accidental_display,
+            accidental_cautionary,
             beam,
             slur_start,
             slur_stop,
@@ -2058,7 +2264,11 @@ fn write_event_xml(
                 xml.push_str("<dot/>");
             }
             if let Some(acc) = accidental_display {
-                xml.push_str(&format!("<accidental>{acc}</accidental>"));
+                if *accidental_cautionary {
+                    xml.push_str(&format!("<accidental cautionary=\"yes\">{acc}</accidental>"));
+                } else {
+                    xml.push_str(&format!("<accidental>{acc}</accidental>"));
+                }
             }
             if let Some((actual, normal)) = tuplet {
                 xml.push_str(&format!(
@@ -2174,6 +2384,34 @@ fn find_xml_tag_range(haystack: &str, tag: &str, start_from: usize) -> Option<(u
         }
         let end_rel = haystack[after..].find(&close_tag)?;
         let end = after + end_rel + close_tag.len();
+        return Some((start, end));
+    }
+    None
+}
+
+/// Comme `find_xml_tag_range`, mais gère aussi les balises auto-fermantes (`<print .../>`).
+fn find_xml_element_range(haystack: &str, tag: &str, start_from: usize) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut pos = start_from;
+    while let Some(rel) = haystack[pos..].find(&open_prefix) {
+        let start = pos + rel;
+        let after = start + open_prefix.len();
+        let next = haystack.as_bytes().get(after).copied();
+        if !matches!(
+            next,
+            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\n') | Some(b'\t')
+        ) {
+            pos = after;
+            continue;
+        }
+        let gt_rel = haystack[after..].find('>')?;
+        let gt_pos = after + gt_rel;
+        if haystack.as_bytes().get(gt_pos.saturating_sub(1)) == Some(&b'/') {
+            return Some((start, gt_pos + 1));
+        }
+        let end_rel = haystack[gt_pos + 1..].find(&close_tag)?;
+        let end = gt_pos + 1 + end_rel + close_tag.len();
         return Some((start, end));
     }
     None
@@ -2405,6 +2643,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
         if tok.starts_with("clef_")
             || tok.starts_with("keySignature_")
             || tok.starts_with("timeSignature/")
+            || tok == "systemBreak"
             || tok.contains("barline")
             || tok.contains("repeat")
         {
@@ -2747,6 +2986,33 @@ pub fn replace_measure_in_musicxml_with_attributes(
     new_events: &[EditableMeasureEvent],
     attr_override: Option<&MeasureAttributeOverride>,
 ) -> Result<String, String> {
+    replace_measure_in_musicxml_inner(xml, part_id, measure_number, new_events, attr_override, true)
+}
+
+fn editable_onset_groups(events: &[EditableMeasureEvent]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    while i < events.len() {
+        let start = i;
+        i += 1;
+        if !events[start].is_rest {
+            while i < events.len() && !events[i].is_rest && events[i].is_chord {
+                i += 1;
+            }
+        }
+        groups.push((start, i));
+    }
+    groups
+}
+
+fn replace_measure_in_musicxml_inner(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+    new_events: &[EditableMeasureEvent],
+    attr_override: Option<&MeasureAttributeOverride>,
+    sync_adjacent_ties: bool,
+) -> Result<String, String> {
     let ctx = extract_editable_measure_from_musicxml(xml, part_id, measure_number)?;
     let prev_ctx = if measure_number > 1 {
         extract_editable_measure_from_musicxml(xml, part_id, measure_number - 1).ok()
@@ -2837,12 +3103,22 @@ pub fn replace_measure_in_musicxml_with_attributes(
         .ok_or_else(|| format!("Mesure {measure_number} introuvable dans '{part_id}'."))?;
     let m_xml = &xml[abs_ms..abs_me];
 
-    // Préserve la balise ouvrante `<measure ...>`, le bloc `<attributes>` et d'éventuelles `<barline>`.
+    // Préserve la balise ouvrante `<measure ...>`, `<print .../>`, `<attributes>` et `<barline>`.
     let open_end = m_xml
         .find('>')
         .ok_or_else(|| "Balise <measure> malformée.".to_string())?
         + 1;
     let open_tag = &m_xml[..open_end];
+
+    let mut preserved_prints = Vec::new();
+    let mut p_pos = open_end;
+    while let Some((s, e)) = find_xml_element_range(m_xml, "print", p_pos) {
+        preserved_prints.push(m_xml[s..e].to_string());
+        p_pos = e;
+    }
+    let measure_has_new_system = preserved_prints
+        .iter()
+        .any(|p| p.contains("new-system=\"yes\"") || p.contains("new-page=\"yes\""));
 
     let mut preserved_attributes = Vec::new();
     let mut a_pos = open_end;
@@ -2861,6 +3137,11 @@ pub fn replace_measure_in_musicxml_with_attributes(
     let mut rebuilt = String::new();
     rebuilt.push_str(open_tag);
     rebuilt.push('\n');
+    for pr in &preserved_prints {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(pr.trim());
+        rebuilt.push('\n');
+    }
 
     let has_tuplet = new_events.iter().any(|ev| {
         matches!(
@@ -2908,7 +3189,15 @@ pub fn replace_measure_in_musicxml_with_attributes(
         ));
     } else {
         let mut measure_events: Vec<MeasureEvent> = Vec::with_capacity(new_events.len());
+        let mut onset_group_idx: usize = 0;
+        let mut seen_any_onset = false;
         for ev in new_events {
+            if !ev.is_chord || ev.is_rest {
+                if seen_any_onset {
+                    onset_group_idx += 1;
+                }
+                seen_any_onset = true;
+            }
             let tuplet = match (ev.tuplet_actual, ev.tuplet_normal) {
                 (Some(a), Some(n)) if a > 0 && n > 0 && a != n => Some((a as u32, n as u32)),
                 _ => None,
@@ -2945,22 +3234,24 @@ pub fn replace_measure_in_musicxml_with_attributes(
             let alter = ev.alter.clamp(-2, 2);
             let octave = ev.octave.clamp(0, 8);
 
-            let expected_alter = measure_accidentals
-                .get(&(step_char, octave))
-                .copied()
-                .unwrap_or_else(|| key_signature_alter(eff_key_fifths, step_char));
-            let accidental_display = if alter != expected_alter {
-                measure_accidentals.insert((step_char, octave), alter);
-                Some(match alter {
-                    2 => "double-sharp",
-                    1 => "sharp",
-                    0 => "natural",
-                    -1 => "flat",
-                    -2 => "flat-flat",
-                    _ => "natural",
-                })
+            let key_alt = key_signature_alter(eff_key_fifths, step_char);
+            let (accidental_display, accidental_cautionary) = if ev.tie_stop {
+                if onset_group_idx == 0 && measure_has_new_system && alter != key_alt {
+                    (alter_to_accidental_name(alter), true)
+                } else {
+                    (None, false)
+                }
             } else {
-                None
+                let expected_alter = measure_accidentals
+                    .get(&(step_char, octave))
+                    .copied()
+                    .unwrap_or(key_alt);
+                if alter != expected_alter {
+                    measure_accidentals.insert((step_char, octave), alter);
+                    (alter_to_accidental_name(alter), false)
+                } else {
+                    (None, false)
+                }
             };
 
             measure_events.push(MeasureEvent::Note {
@@ -2974,6 +3265,7 @@ pub fn replace_measure_in_musicxml_with_attributes(
                 is_grace: false,
                 tuplet,
                 accidental_display,
+                accidental_cautionary,
                 beam: None,
                 slur_start: false,
                 slur_stop: false,
@@ -3098,6 +3390,135 @@ pub fn replace_measure_in_musicxml_with_attributes(
                     k_ov,
                     t_ov,
                 )?;
+            }
+        }
+    }
+
+    if sync_adjacent_ties {
+        let cur_groups = editable_onset_groups(new_events);
+
+        // 1. Synchronisation avant (`M` -> `M+1`) :
+        //    - Si la dernière note de `M` porte `tie_start`, active `tie_stop` sur la 1re note
+        //      de `M+1` de même `(step, octave)` ET propage son `alter` le long de toute la
+        //      chaîne de notes liées dans `M+1` (ex. bécarre porté de M88 vers M89).
+        //    - Sinon, supprime un éventuel `tie_stop` orphelin au début de `M+1`.
+        if let Ok(mut next_ctx) =
+            extract_editable_measure_from_musicxml(&out, part_id, measure_number + 1)
+        {
+            let next_groups = editable_onset_groups(&next_ctx.events);
+            if let Some(&(n0_s, n0_e)) = next_groups.first() {
+                let last_cur_slice: &[EditableMeasureEvent] = cur_groups
+                    .last()
+                    .map(|&(s, e)| &new_events[s..e])
+                    .unwrap_or(&[]);
+                let mut changed = false;
+
+                for idx in n0_s..n0_e {
+                    if next_ctx.events[idx].is_rest {
+                        continue;
+                    }
+                    let step = next_ctx.events[idx].step.clone();
+                    let octave = next_ctx.events[idx].octave;
+
+                    if let Some(src) = last_cur_slice.iter().find(|e| {
+                        !e.is_rest
+                            && e.tie_start
+                            && e.step.eq_ignore_ascii_case(&step)
+                            && e.octave == octave
+                    }) {
+                        let carried_alter = src.alter.clamp(-2, 2);
+                        if !next_ctx.events[idx].tie_stop || next_ctx.events[idx].alter != carried_alter {
+                            next_ctx.events[idx].tie_stop = true;
+                            next_ctx.events[idx].alter = carried_alter;
+                            changed = true;
+                        }
+                        // Propage l'altération le long de la chaîne de liaisons intra-mesure dans `M+1`.
+                        let mut chain_active = next_ctx.events[idx].tie_start;
+                        for &(gs, ge) in next_groups.iter().skip(1) {
+                            if !chain_active {
+                                break;
+                            }
+                            if next_ctx.events[gs].is_rest {
+                                break;
+                            }
+                            if let Some(k) = (gs..ge).find(|&k| {
+                                !next_ctx.events[k].is_rest
+                                    && next_ctx.events[k].step.eq_ignore_ascii_case(&step)
+                                    && next_ctx.events[k].octave == octave
+                                    && next_ctx.events[k].tie_stop
+                            }) {
+                                if next_ctx.events[k].alter != carried_alter {
+                                    next_ctx.events[k].alter = carried_alter;
+                                    changed = true;
+                                }
+                                chain_active = next_ctx.events[k].tie_start;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if next_ctx.events[idx].tie_stop {
+                        next_ctx.events[idx].tie_stop = false;
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    out = replace_measure_in_musicxml_inner(
+                        &out,
+                        part_id,
+                        measure_number + 1,
+                        &next_ctx.events,
+                        None,
+                        false,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Synchronisation arrière (`M` -> `M-1`) :
+        //    - Active ou retire `tie_start` sur la dernière note de `M-1` de même `(step, octave)`
+        //      sans modifier la hauteur d'origine de `M-1`.
+        if measure_number > 1 {
+            if let Ok(mut prev_ctx) =
+                extract_editable_measure_from_musicxml(&out, part_id, measure_number - 1)
+            {
+                let prev_groups = editable_onset_groups(&prev_ctx.events);
+                if let Some(&(p_last_s, p_last_e)) = prev_groups.last() {
+                    let first_cur_slice: &[EditableMeasureEvent] = cur_groups
+                        .first()
+                        .map(|&(s, e)| &new_events[s..e])
+                        .unwrap_or(&[]);
+                    let mut changed = false;
+
+                    for idx in p_last_s..p_last_e {
+                        if prev_ctx.events[idx].is_rest {
+                            continue;
+                        }
+                        let step = prev_ctx.events[idx].step.clone();
+                        let octave = prev_ctx.events[idx].octave;
+                        let incoming = first_cur_slice.iter().any(|e| {
+                            !e.is_rest
+                                && e.tie_stop
+                                && e.step.eq_ignore_ascii_case(&step)
+                                && e.octave == octave
+                        });
+                        if prev_ctx.events[idx].tie_start != incoming {
+                            prev_ctx.events[idx].tie_start = incoming;
+                            changed = true;
+                        }
+                    }
+
+                    if changed {
+                        out = replace_measure_in_musicxml_inner(
+                            &out,
+                            part_id,
+                            measure_number - 1,
+                            &prev_ctx.events,
+                            None,
+                            false,
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -3563,5 +3984,113 @@ mod tests {
                 .expect("strip spurious key change on all parts");
         assert!(!updated.contains("<fifths>4</fifths>"), "l'armure 4# parasite doit être supprimée sur toutes les voix: {updated}");
         assert_eq!(updated.matches("<fifths>1</fifths>").count(), 2);
+    }
+
+    #[test]
+    fn carries_natural_accidental_across_barline_and_system_break_ties() {
+        let parts = vec![PartConfig {
+            part_id: "P1".to_string(),
+            label: "Alto".to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+        }];
+        let mk = |rhythm: &str, pitch: &str, lift: &str, slur: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: lift.to_string(),
+            position: "upper".to_string(),
+            articulation: "_".to_string(),
+            slur: slur.to_string(),
+            attention: None,
+        };
+        // Reproduit September Alto M88 -> M89 en La majeur (3# : F#, C#, G#),
+        // séparées par un saut de ligne (`systemBreak`) :
+        // M88 : G♮4 (2.) liée à G4 (8) + G4 (8) avec slurStart vers M89.
+        // M89 : G4 (2, sans bécarre imprimé -> homr prédit `#` d'armure!) liée à G4 (8),
+        //       puis G♮4 (8) non liée + G4 (8) + G4 (8).
+        let tokens = vec![
+            mk("clef_G2", ".", ".", "."),
+            mk("keySignature_3", ".", ".", "."),
+            mk("timeSignature/4", ".", ".", "."),
+            mk("note_2.", "G4", "N", "slurStart"),
+            mk("note_8", "G4", "_", "slurStop"),
+            mk("note_8", "G4", "_", "slurStart"),
+            mk("barline", ".", ".", "."),
+            mk("systemBreak", ".", ".", "."),
+            mk("note_2", "G4", "#", "slurStart_slurStop"),
+            mk("note_8", "G4", "#", "slurStop"),
+            mk("note_8", "G4", "N", "_"),
+            mk("note_8", "G4", "_", "_"),
+            mk("note_8", "G4", "_", "_"),
+            mk("barline", ".", ".", "."),
+        ];
+
+        let (xml, _) = build_musicxml_from_homr_parts("SeptemberTieTest", &parts, &[tokens], 120);
+        // Saut de ligne conservé dans le MusicXML
+        assert!(xml.contains("<print new-system=\"yes\"/>"), "xml={xml}");
+        // AUCUN Sol dièse ne doit subsister : M89 notes 1 & 2 héritent du Sol bécarre de M88 !
+        assert!(
+            !xml.contains("<step>G</step><alter>1</alter>"),
+            "Le bécarre doit se prolonger par-dessus la barre et le saut de ligne : {xml}"
+        );
+        // La 1re note de M89 porte un bécarre de précaution sur le saut de ligne
+        assert!(
+            xml.contains("<accidental cautionary=\"yes\">natural</accidental>"),
+            "Un bécarre de précaution doit apparaître après saut de ligne : {xml}"
+        );
+        // Et la 3e note de M89 (non liée) doit conserver son `<accidental>natural</accidental>` standard !
+        assert_eq!(
+            xml.matches("<accidental>natural</accidental>").count(),
+            2,
+            "M88 note 1 et M89 note 3 (non liée) doivent porter <accidental>natural</accidental> : {xml}"
+        );
+    }
+
+    #[test]
+    fn replace_measure_syncs_cross_barline_tie_and_propagates_natural_into_next_measure() {
+        // Reproduit l'édition de M88 Alto (ajout de `tie_start` sur la dernière note G♮4)
+        // alors que M89 commençait par G#4 lié à G#4 puis G♮4 non liée.
+        let xml = r#"<score-partwise version="3.1">
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>48</divisions><key><fifths>3</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>144</duration><tie type="start"/><voice>1</voice><type>half</type><dot/><accidental>natural</accidental><notations><tied type="start"/></notations></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>24</duration><tie type="stop"/><voice>1</voice><type>eighth</type><notations><tied type="stop"/></notations></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>24</duration><voice>1</voice><type>eighth</type></note>
+    </measure>
+    <measure number="2">
+      <print new-system="yes"/>
+      <note><pitch><step>G</step><alter>1</alter><octave>4</octave></pitch><duration>96</duration><tie type="start"/><voice>1</voice><type>half</type><notations><tied type="start"/></notations></note>
+      <note><pitch><step>G</step><alter>1</alter><octave>4</octave></pitch><duration>24</duration><tie type="stop"/><voice>1</voice><type>eighth</type><notations><tied type="stop"/></notations></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>24</duration><voice>1</voice><type>eighth</type><accidental>natural</accidental></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>24</duration><voice>1</voice><type>eighth</type></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>24</duration><voice>1</voice><type>eighth</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+        let mut m1 = extract_editable_measure_from_musicxml(xml, "P2", 1).expect("extract M1");
+        // L'utilisateur coche `⌒` (tie_start) sur la dernière note de M1 (G♮4).
+        m1.events[2].tie_start = true;
+
+        let updated = replace_measure_in_musicxml(xml, "P2", 1, &m1.events).expect("replace M1");
+        let m2 = extract_editable_measure_from_musicxml(&updated, "P2", 2).expect("extract M2");
+
+        // M2 doit préserver `<print new-system="yes"/>`, synchroniser `tie_stop` sur sa 1re note
+        // ET propager `alter = 0` (G♮4) sur ses deux notes liées !
+        assert!(updated.contains("<print new-system=\"yes\"/>"), "updated={updated}");
+        assert!(m2.events[0].tie_stop, "M2 note 1 doit recevoir tie_stop");
+        assert_eq!(m2.events[0].alter, 0, "M2 note 1 doit hériter de G♮4");
+        assert_eq!(m2.events[1].alter, 0, "M2 note 2 liée doit aussi hériter de G♮4");
+        assert!(
+            updated.contains("<accidental cautionary=\"yes\">natural</accidental>"),
+            "M2 sur saut de ligne doit recevoir le bécarre de précaution : {updated}"
+        );
+        assert!(
+            !updated.contains("<alter>1</alter>"),
+            "Plus aucun G#4 ne doit rester dans M2 : {updated}"
+        );
     }
 }

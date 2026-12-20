@@ -1155,5 +1155,128 @@ function replaceWebMeasureInXml(
     }
   }
 
+  // Synchronise les liaisons inter-mesures (`M` -> `M+1` et `M` -> `M-1`) en mode Web PWA.
+  const ensureTieTag = (
+    noteEl: Element,
+    type: "start" | "stop",
+    enable: boolean,
+  ) => {
+    const existingTie = Array.from(noteEl.children).find(
+      (c) => c.tagName === "tie" && c.getAttribute("type") === type,
+    );
+    if (enable && !existingTie) {
+      const t = doc.createElement("tie");
+      t.setAttribute("type", type);
+      const voiceEl = noteEl.querySelector(":scope > voice");
+      if (voiceEl) noteEl.insertBefore(t, voiceEl);
+      else noteEl.appendChild(t);
+    } else if (!enable && existingTie) {
+      existingTie.remove();
+    }
+
+    let notations = noteEl.querySelector(":scope > notations");
+    const existingTied = notations
+      ? Array.from(notations.children).find(
+          (c) => c.tagName === "tied" && c.getAttribute("type") === type,
+        )
+      : null;
+    if (enable && !existingTied) {
+      if (!notations) {
+        notations = doc.createElement("notations");
+        noteEl.appendChild(notations);
+      }
+      const td = doc.createElement("tied");
+      td.setAttribute("type", type);
+      notations.appendChild(td);
+    } else if (!enable && existingTied) {
+      existingTied.remove();
+      if (notations && notations.children.length === 0) {
+        notations.remove();
+      }
+    }
+  };
+
+  const setNoteAlter = (noteEl: Element, alter: number) => {
+    const pitchEl = noteEl.querySelector(":scope > pitch");
+    if (!pitchEl) return;
+    let alterEl = pitchEl.querySelector(":scope > alter");
+    if (alter === 0) {
+      alterEl?.remove();
+    } else {
+      if (!alterEl) {
+        alterEl = doc.createElement("alter");
+        const octEl = pitchEl.querySelector(":scope > octave");
+        if (octEl) pitchEl.insertBefore(alterEl, octEl);
+        else pitchEl.appendChild(alterEl);
+      }
+      alterEl.textContent = String(alter);
+    }
+  };
+
+  // Avant : dernière note de M -> première note (et chaîne liée) de M+1
+  const nextMeasure = measures[targetIdx + 1];
+  if (nextMeasure) {
+    const nextNotes = Array.from(nextMeasure.querySelectorAll(":scope > note"));
+    const firstNext = nextNotes[0];
+    const lastCur = events[events.length - 1];
+    if (firstNext && !firstNext.querySelector(":scope > rest")) {
+      const nStep = firstNext.querySelector(":scope > pitch > step")?.textContent?.trim();
+      const nOct = Number(firstNext.querySelector(":scope > pitch > octave")?.textContent ?? "4");
+      if (
+        lastCur &&
+        !lastCur.is_rest &&
+        lastCur.tie_start &&
+        nStep === lastCur.step &&
+        nOct === lastCur.octave
+      ) {
+        ensureTieTag(firstNext, "stop", true);
+        setNoteAlter(firstNext, lastCur.alter);
+        // Propage l'altération sur les notes liées suivantes dans M+1
+        let k = 0;
+        while (
+          k + 1 < nextNotes.length &&
+          Array.from(nextNotes[k].children).some(
+            (c) => c.tagName === "tie" && c.getAttribute("type") === "start",
+          )
+        ) {
+          const cand = nextNotes[k + 1];
+          const cStep = cand.querySelector(":scope > pitch > step")?.textContent?.trim();
+          const cOct = Number(cand.querySelector(":scope > pitch > octave")?.textContent ?? "4");
+          const hasStop = Array.from(cand.children).some(
+            (c) => c.tagName === "tie" && c.getAttribute("type") === "stop",
+          );
+          if (cStep === lastCur.step && cOct === lastCur.octave && hasStop) {
+            setNoteAlter(cand, lastCur.alter);
+            k += 1;
+          } else {
+            break;
+          }
+        }
+      } else {
+        ensureTieTag(firstNext, "stop", false);
+      }
+    }
+  }
+
+  // Arrière : première note de M -> dernière note de M-1
+  const prevMeasure = targetIdx > 0 ? measures[targetIdx - 1] : null;
+  if (prevMeasure) {
+    const prevNotes = Array.from(prevMeasure.querySelectorAll(":scope > note"));
+    const lastPrev = prevNotes[prevNotes.length - 1];
+    const firstCur = events[0];
+    if (lastPrev && !lastPrev.querySelector(":scope > rest")) {
+      const pStep = lastPrev.querySelector(":scope > pitch > step")?.textContent?.trim();
+      const pOct = Number(lastPrev.querySelector(":scope > pitch > octave")?.textContent ?? "4");
+      const shouldTie = Boolean(
+        firstCur &&
+          !firstCur.is_rest &&
+          firstCur.tie_stop &&
+          pStep === firstCur.step &&
+          pOct === firstCur.octave,
+      );
+      ensureTieTag(lastPrev, "start", shouldTie);
+    }
+  }
+
   return new XMLSerializer().serializeToString(doc);
 }

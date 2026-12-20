@@ -59,12 +59,15 @@ export async function renderMusicXmlWithVerovio(
 
   const info = parseMusicXmlInfo(musicxml);
 
+  const hasEncodedSystemBreaks =
+    musicxml.includes('new-system="yes"') || musicxml.includes("new-system='yes'");
+
   toolkit.setOptions({
     pageWidth,
     pageHeight: continuous ? 60000 : pageHeight,
     scale,
     adjustPageHeight: true,
-    breaks: continuous ? "auto" : "auto",
+    breaks: hasEncodedSystemBreaks ? "line" : "auto",
     footer: "none",
     header: "none",
     svgViewBox: true,

@@ -551,6 +551,7 @@ impl OmrBackend for LocalOnnxOmrBackend {
                             attention: None,
                         });
                     }
+                    part_symbols[voice_idx].push(make_header_symbol("systemBreak".to_string()));
                 }
                 part_symbols[voice_idx].append(decoded);
             }
