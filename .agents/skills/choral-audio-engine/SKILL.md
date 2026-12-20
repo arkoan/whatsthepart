@@ -1,0 +1,47 @@
+---
+name: choral-audio-engine
+description: >-
+  Use this skill when modifying real-time audio synthesis, MIDI mixing, click-free
+  note transitions, per-voice volume sliders, octave shifts, GM timbres, starting
+  chords, or tempo tracking in src-tauri/src/audio.rs, src/platform/webAdapter.ts,
+  or src/hooks/useTempoTap.ts.
+---
+
+# Moteur audio choral & suivi de tempo (`What's The Part!`)
+
+L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `rustysynth 1.3.8`**) et navigateur (**Web Audio API** dans `src/platform/webAdapter.ts`).
+
+## Architecture audio native (`src-tauri/src/audio.rs`)
+
+1. **Thread audio dédié sans blocage**
+   - Le callback `cpal` ne prend **jamais de `Mutex`** : il possède directement le `Synthesizer` (ou le synthétiseur de secours polyphonique si aucun SoundFont `.sf2` n'est présent) et draine un canal `mpsc` non bloquant (`try_recv`).
+   - Les fins de notes (`note_off`) sont planifiées en **nombre d'échantillons restants** dans le callback afin de conserver l'enveloppe *release* naturelle.
+
+2. **Transitions sans clic (anti-pop)**
+   - Sur le synthétiseur de secours (et les changements de hauteur répétés), chaque voix applique une rampe douce d'attaque et de relâchement (fade-in / fade-out linéaire sur plusieurs millisecondes) et un voleur de voix progressif — jamais de coupure brusque d'amplitude à zéro.
+   - Vérifié par le test unitaire `fallback_synth_repeated_note_transitions_are_click_free`.
+
+3. **Mixage par pupitre (`set_mix`)**
+   - 1 pupitre = 1 canal MIDI dédié (`0..15`, en sautant le canal `9` réservé aux percussions).
+   - **Modes d'écoute (`MixMode`)** :
+     - `solo` (**S**) : voix active à `127`, autres à `0`.
+     - `focus` (**A** — *En avant*) : voix active à `127`, autres atténuées (~`36`, ~28 %).
+     - `normal` (**E** — *Égal*) : toutes à `100`.
+     - `mute` (**M** — *Muet*) : `0`.
+   - **Curseur de volume individuel (`volume: 0.0..=1.0`)** : multiplie dynamiquement le `CC 7` (et la vélocité de l'accord de départ) de chaque pupitre, côté Rust **et** côté `webAdapter.ts`.
+   - **Octaveur (`octave_offset: -1 | 0 | +1`) & transposition globale** : appliqués à la volée sur la hauteur MIDI sans altérer le `MusicXML`.
+   - **Timbres GM (`gm_program`)** : appliqués via `ProgramChange` MIDI (et profils d'harmoniques acoustiquement distincts sur le synthé de secours et Web Audio).
+
+4. **Accord de départ (`play_starting_chord`)**
+   - Joue simultanément la première note de chaque pupitre actif sur la mesure courante, en respectant `Solo` / `Focus` / `Mute`, `volume`, `octave_offset` et transposition.
+
+5. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
+   - 1er tap (ou retour en arrière, ou `Δt > 12 s`, ou BPM hors `[30, 220]`) : recalage de position seul.
+   - 2e tap valide : calcul du BPM brut puis lissage `0.65 * bpm_raw + 0.35 * bpm_current`.
+
+## Validation
+
+```bash
+cd src-tauri
+cargo test --lib audio::tests
+```

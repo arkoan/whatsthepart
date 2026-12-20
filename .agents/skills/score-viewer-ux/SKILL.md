@@ -1,0 +1,55 @@
+---
+name: score-viewer-ux
+description: >-
+  Use this skill when modifying the React UI, score rendering, playback cursor,
+  side-by-side PDF sync, pinch-to-zoom, interactive SVG measure editor, compact
+  PDF import modal, voice mixer, or app preferences in src/components/ or src/styles.css.
+---
+
+# Interface musicien & rendu de partition (`What's The Part!`)
+
+## Principes ergonomiques non négociables
+
+1. **Vocabulaire 100 % musicien**
+   - Aucun jargon interne visible (*Verovio*, *WASM*, *OMR*, *ONNX*, *hayro*, *Raster*, *.choralbook*, *DPI*).
+   - Utiliser *Partition*, *Original*, *Pupitres*, *En avant (`A`)*, *Solo (`S`)*, *Égal (`E`)*, *Muet (`M`)*, *Book*, *Modifier la mesure*, *Qualité de lecture*, *Relecture approfondie automatique*.
+
+2. **Style visuel**
+   - *Flat design* clair, compact (faible hauteur de barres d'outils, espace maximal pour la partition), palette vert émeraude (`--accent: #10b981`, `--accent-strong: #059669`, `--bg-app: #f2f7f4`).
+
+3. **Rendu de partition & curseur de lecture (`src/components/ScoreViewer.tsx`)**
+   - Rendu SVG via `src/services/verovioEngine.ts` (modes *Continu* et *Paginé*).
+   - **Curseur vertical rouge invariant au zoom** : positionné en pourcentages exacts dans `.verovio-svg-host` pour ne jamais se décaler ni chevaucher deux systèmes lorsqu'on zoome.
+   - **Interactions précises** :
+     - **Simple clic** sur une note (mode *Oreille*) : joue uniquement la note.
+     - **Double-clic** sur la partition : déplace le curseur à cet endroit.
+     - **Glisser la poignée rouge** (cercle en haut du curseur uniquement, `pointer-events: none` sur la ligne verticale) : déplace librement la barre de lecture sans bloquer les clics sur les notes.
+     - **Clic droit** (ou clic à 2 doigts sur trackpad Mac) sur une mesure : ouvre l'éditeur de mesure directement sur cette voix et cette mesure.
+   - **Vue côte à côte (Partition + Original)** :
+     - Barres de zoom indépendantes + support *pinch-to-zoom* trackpad (`src/hooks/usePinchZoom.ts`) sur chaque volet.
+     - Défilement synchronisé par interpolation des index de mesures (`omr_map.json`).
+     - Clé `sourcePdfKey` réinitialisée immédiatement au changement de morceau pour éviter tout décalage entre partition et PDF original.
+
+4. **Éditeur de mesure visuel instantané (`src/components/MeasureRepairModal.tsx`)**
+   - **Jamais d'analyse IA automatique à l'ouverture** : appelle `omrReanalyzeMeasure` avec `skip_ai: true` pour obtenir instantanément les événements éditables + l'extrait PDF rapide.
+   - **Portée SVG interactive** :
+     - Glisser-déposer vertical des têtes de notes pour changer la hauteur (avec retour audio immédiat).
+     - Zone **`+`** interactive à droite de la portée pour insérer une note directement à la hauteur cliquée.
+     - Barre compacte de sélection (note/silence, altérations `♮/♯/♭`, durées, point, triolet, liaisons inter-mesures, suppression, raccourcis `↑/↓/←/→/Suppr`).
+   - Section **Relecture approfondie automatique (optionnel)** repliée par défaut, déclenchée uniquement sur demande explicite.
+
+5. **Mixeur latéral & popovers (`src/components/MixerPanel.tsx`)**
+   - Empilé au-dessus de la liste des morceaux dans le panneau gauche : nom éditable, boutons `S · A · E · M`, octaveur `-1 / 0 / +1`, icône instrument, et curseur de volume individuel `0–100 %`.
+   - **Menu déroulant des instruments rendu via `createPortal(..., document.body)`** (`position: fixed; z-index: 9999;`) avec bascule automatique haut/bas afin de ne jamais être tronqué ou masqué par la liste des morceaux.
+
+6. **Popup d'import PDF compacte (`src/components/PdfImportModal.tsx`)**
+   - Largeur compacte (`470px`), explications regroupées dans des info-bulles (`HelpCircle`), zéro texte technique envahissant.
+
+7. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
+   - Le pupitre par défaut (`Aucun`, `Soprano`, `Alto`, `Ténor`, `Basse` ou personnalisé) et son mode (`En avant (A)` / `Solo (S)`) sont stockés au niveau de l'application (`localStorage`, clé `whatsthepart_app_prefs_v1`), indépendants des Books, et accessibles depuis la sidebar ou `⌘,`.
+
+## Validation
+
+```bash
+npm run build && npm run build:web
+```

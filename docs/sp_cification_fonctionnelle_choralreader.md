@@ -1,92 +1,90 @@
-# Spécification Fonctionnelle — ChoralReader (`SPEC_FONCTIONNELLE.md`)
+# Spécification Fonctionnelle — What's The Part! (`v1.1.0`)
 
 ## 1. Vision produit
-Offrir aux choristes et chefs de chœur une application simple, rapide, autonome et **sans abonnement** (**macOS, Windows, Android** et **Web PWA**) pour importer une partition PDF, répéter sa propre voix en l'isolant ou en mettant les autres en retrait, vérifier une note à l'oreille au simple toucher, suivre le rythme réel d'une répétition grâce à un pointeur recalable en direct, organiser ses programmes en **Books** et les partager via **Google Drive**.
+Offrir aux choristes et chefs de chœur une application **simple, légère, autonome et sans abonnement** (**macOS, Windows, Android** et **Web PWA**) au vocabulaire **100 % musicien** (sans jargon technique) pour importer une partition PDF, répéter sa propre voix avec un mixage fin, vérifier une note à l'oreille au simple clic, suivre le rythme réel d'une répétition, corriger rapidement une mesure sur portée interactive et organiser ses programmes en **Books**.
 
 ---
 
 ## 2. Utilisateurs cibles et cas d'usage
-* **Choriste en apprentissage** : importe la partition (ou ouvre un `.choralbook` partagé), active son pupitre en mode *En avant* (les autres voix restent discrètes pour l'oreille harmonique), ralentit le tempo et boucle un passage difficile.
-* **Choriste en autonomie (révision)** : passe sa voix en mode *Muet* pour chanter seul sur l'accompagnement des autres pupitres.
-* **Choriste ou chef en répétition** : active le mode *Suivi / Recalage*, tape sur une note pour recaler le pointeur si le chœur ralentit ou accélère, puis tape sur une seconde note pour caler automatiquement la vitesse de défilement.
-* **Chef de chœur / responsable de pupitre** : prépare les partitions PDF sur Mac/PC, les regroupe dans un **Book**, puis le partage sur **Google Drive** pour que tout le chœur l'ouvre sur Android ou dans le navigateur (Web PWA).
+* **Choriste en apprentissage** : choisit une fois son pupitre par défaut dans les préférences de l'application, ouvre une partition ou un Book, règle la balance fine voix par voix, ajuste le tempo par clic-glissé et écoute l'accord de départ.
+* **Choriste en autonomie (révision)** : passe sa voix en mode *Muet (`M`)* pour chanter seul sur l'accompagnement des autres pupitres, ou en *En avant (`A`)* pour entendre sa ligne ressortir au-dessus du chœur.
+* **Choriste ou chef en répétition** : active le mode *Suivi*, clique sur une note pour recaler le pointeur si le chœur ralentit ou accélère, puis clique sur une seconde note pour caler automatiquement le tempo.
+* **Chef de chœur / responsable de pupitre** : importe les PDF en local sur Mac/PC (y compris des scans photo de livrets ou des mesures asymétriques comme le `7/4`), retouche si besoin quelques notes à la souris par clic droit, regroupe le programme dans un **Book** et l'exporte pour tout le chœur.
 
 ---
 
-## 3. Fonctionnalités détaillées
+## 3. Fonctionnalités implémentées (`v1.1.0`)
 
-### F1 — Bibliothèque et import de PDF
-* **Import PDF local** (macOS, Windows, Android) : barre de progression page par page pendant la conversion OMR.
-* **Ouverture de projet `.choral` ou `.choralbook`** : disponible sur toutes les plateformes, y compris la Web PWA.
-* **Liste des partitions** : titre, nombre de voix, tempo mémorisé et accès rapide à la dernière ouverture.
+### F1 — Import PDF hors ligne & ouverture de partitions
+* **Popup d'import PDF compacte** avec info-bulles explicatives (`?`) :
+  * **Qualité de lecture** : *Rapide*, *Standard* (recommandé selon le matériel), *Haute précision*.
+  * **Vitesse** : *Éco*, *Auto*, *Rapide* (exploitation multi-cœurs adaptative).
+  * **Scan photo / page gondolée** : active la normalisation d'éclairage et le redressement parabolique des portées courbées (sans jamais dégrader les PDF numériques propres).
+  * Téléchargement unique du module de lecture hors ligne (~100 Mo) et barre de progression page par page.
+* **Extraction intelligente du PDF** :
+  * Détection automatique du **tempo initial** (`♩ = 86`, `q = 60`, etc.).
+  * Détection automatique des **noms de pupitres** dans la marge gauche (`Soli`, `Soprano`, `Alto 1`, `Alto 2`, `Ténor`, `Basse`, etc.).
+  * Détection des **chiffrages complexes et asymétriques** (`7/4`, `5/4`, `5/8`, `7/8`, `6/8`, `9/8`, `12/8`, `2/2`, `3/2`, `3/4`, `4/4`…), des entrées progressives de voix et des portées masquées.
+* **Ouverture directe** de partitions (`.choral`, `.musicxml`, `.xml`) et de Books (`.choralbook`), y compris sur la Web PWA.
 
-### F2 — Visualisation de la partition
-* Deux modes d'affichage : **Page par page** (tablette / desktop) et **Défilement continu** (smartphone).
-* Zoom fluide et centrage automatique sur la mesure en cours.
-* Mode sombre / contraste élevé optionnel pour la lecture sur pupitre peu éclairé.
+### F2 — Visualisation de la partition & comparaison avec l'original
+* Modes d'affichage **Continu** et **Paginé**, mode sombre / pupitre optionnel.
+* Mode **Côte à côte** (*Partition* + *Original*) avec **défilement synchronisé** par interpolation des mesures et barres de zoom indépendantes compatibles **pinch-to-zoom** au trackpad.
+* Mode **Superposition** avec réglage de transparence et d'échelle, plus bascule d'affichage des repères sur l'original.
+* **Curseur vertical rouge invariant au zoom** :
+  * Déplacement par glisser-déposer **uniquement via la poignée ronde rouge** en haut de la barre (pour ne pas gêner le clic sur les notes).
+  * **Double-clic** sur la partition pour replacer le curseur à la position voulue.
 
-### F3 — Mixeur chorale par pupitre
-Un bandeau compact et repliable affiche une ligne par portée détectée (ex. Soprano, Alto, Ténor, Basse) :
-* **Sélecteur d'écoute à 4 états** :
-  * **Solo** : seule cette voix est entendue.
-  * **En avant** : cette voix à 100 %, toutes les autres atténuées (25–35 %) pour garder les repères harmoniques.
-  * **Égal** : toutes les voix au même volume.
-  * **Muet** : voix coupée pour chanter seul.
-* **Correcteur d'octave (`-1` / `0` / `+1`)** : correction en un clic des ténors si l'OMR a ignoré une clé de sol octaviée (`8vb`).
-* **Choix du timbre** : assigner un son distinct à sa voix (piano, orgue doux, chœur *aah*) pour mieux la repérer.
-* **Renommage du pupitre** : personnaliser librement les libellés (Soprano, S1, S2, Alto, etc.).
+### F3 — Mixeur compact par pupitre (panneau latéral)
+Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pour maximiser la surface de partition :
+* **Nom de voix éditable** directement en ligne.
+* **Boutons `S · A · E · M`** :
+  * **S** (*Solo*) : seule cette voix est entendue.
+  * **A** (*En avant*) : cette voix ressort au-dessus du reste du chœur (~28 % sur les autres voix).
+  * **E** (*Égal*) : toutes les voix au même niveau.
+  * **M** (*Muet*) : voix coupée.
+* **Curseur de volume individuel (`0–100 %`)** par pupitre.
+* **Octaveur (`-1` / `0` / `+1`)** et **menu d'instruments** (Piano, Orgue, Chœur *Aah* / *Ooh*, Cordes, Flûte…) affiché au-dessus de toute l'interface.
 
-### F4 — Deux modes au toucher (clairement distingués)
-Un sélecteur visible en permanence dans la barre supérieure évite toute confusion :
+### F4 — Modes au toucher & contrôles de lecture
+1. **Mode « Oreille » (par défaut à l'arrêt)** :
+   * Simple clic sur une note → écoute immédiate (avec timbre, volume, octave et transposition du pupitre).
+   * Bouton **Accord de départ** → joue simultanément la première note de chaque voix active sur la mesure courante.
+2. **Mode « Suivi » (actif pendant la lecture)** :
+   * 1er tap sur une note → recalage immédiat du curseur.
+   * 2e tap sur une note suivante → calcul et lissage automatique du BPM (plage 30–220 BPM, timeout 12 s).
+3. **Barre de transport compacte** :
+   * Navigation morceau précédent / suivant du Book, distincte des boutons de lecture (**Début**, **−1 mesure**, **Lecture/Pause**, **+1 mesure**).
+   * **Tempo éditable au clic-glissé** horizontal/vertical (ou saisie / `-` `+`) avec **persistance automatique par morceau**.
+   * **Transposition globale** en demi-tons (`-12` à `+12`).
+   * Raccourcis clavier (`Espace`, `←`, `→`, `Début`).
 
-1. **Mode « Oreille » (actif à l'arrêt par défaut)**
-   * Toucher une note la joue **instantanément** avec le timbre et l'octave corrigée de sa portée, tout en la surlignant brièvement.
-   * Bouton **« Accord de départ »** : joue simultanément la première note de chaque voix active sur la mesure sélectionnée (ou la première mesure visible).
-2. **Mode « Suivi / Recalage » (actif dès que le pointeur de tempo tourne)**
-   * Toucher une note **ne coupe pas la répétition** : le pointeur se recale immédiatement dessus.
-   * Un **second tap** sur une note suivante calcule automatiquement le nouveau tempo d'après le temps réel écoulé et la distance musicale entre les deux notes.
-   * Confirmation visuelle discrète : léger flash sur la note et badge temporaire (ex. `♩ = 84`).
+### F5 — Éditeur visuel de mesure (clic droit / 2 doigts)
+* Un **clic droit** (ou clic à deux doigts sur trackpad Mac) sur une mesure ouvre **instantanément** l'éditeur manuel (aucune analyse IA automatique au lancement).
+* **Portée musicale SVG interactive** :
+  * Glisser-déposer vertical des têtes de notes pour ajuster la hauteur avec retour sonore immédiat.
+  * Zone **`+`** à droite de la portée pour ajouter une note directement à la hauteur cliquée.
+  * Réglage rapide de la note sélectionnée : note ↔ silence, altérations (`♮ / ♯ / ♭`), durées, point, triolet, liaisons (y compris inter-mesures), suppression, raccourcis clavier (`↑/↓/←/→/Suppr`).
+  * Édition de l'armure, du chiffrage (`4/4`, `3/4`, `5/4`, `7/4`, `6/8`, `7/8`, etc.) et de la clef (avec option *Toutes les voix*).
+  * Aperçu compact de l'extrait PDF original et bouton **Écouter** au tempo du morceau.
+* **Relecture approfondie automatique (optionnel)** : section secondaire dépliable permettant, à la demande, de relancer une analyse haute précision (500 DPI) avec options (*Masquer paroles*, *Scan pâle*, *Encre épaisse*, *Voix simple*, *Armure & clef*).
 
-### F5 — Contrôles de répétition
-* **Lecture / Pause / Stop** et retour rapide au début ou à la mesure précédente.
-* **Réglage manuel du tempo** (`- / +` et saisie directe en BPM).
-* **Boucle A–B** : sélection d'une mesure de début et d'une mesure de fin.
-* **Transposition globale** en demi-tons.
-* **Métronome optionnel** avec décompte d'une mesure avant le départ.
-
-### F6 — Correction rapide après import PDF
-* Mode **Édition** permettant de toucher une note pour la monter/descendre d'un demi-ton ou d'un degré, changer sa durée, la supprimer ou la transformer en silence.
-* Les corrections sont enregistrées définitivement dans le fichier `.choral`.
-
-### F7 — Création et gestion des Books
-* **Créer un Book** : nommer un programme (ex. *Répétition mardi*, *Concert de Noël*) et y ajouter des partitions déjà importées.
-* **Organisation** : réordonner par glisser-déposer (ou flèches sur mobile), retirer une partition du Book sans la supprimer de la bibliothèque.
-* **Mémo par morceau** : courte note visible dans le panneau (ex. *« Attention à la reprise mesure 16 »*).
-* **Duplication et export `.choralbook`** pour partager tout un programme en un seul fichier.
-
-### F8 — Panneau d'accès rapide en répétition
-* **Panneau latéral rétractable** (desktop / tablette) ou **volet coulissant** (smartphone) accessible sans quitter la partition.
-* Liste numérotée du Book avec titre, tempo mémorisé, transposition, mémo et surbrillance du morceau actif.
-* Boutons **« Précédent / Suivant »** dans la barre de transport (compatible pédale Bluetooth).
-* Filtre rapide par titre.
-* Option **« Garder mon pupitre »** : conserve automatiquement le mode d'écoute (*Solo* ou *En avant*) sur son propre pupitre lors du passage au morceau suivant.
-
-### F9 — Intégration Google Drive (import & partage)
-* **Connexion facultative** : l'application reste 100 % utilisable hors ligne sans compte Google.
-* **Récupérer des partitions** : parcourir ses dossiers Drive (y compris un dossier partagé de chorale) et importer un PDF, `.choral` ou `.choralbook`. Tout fichier importé est mis en cache localement.
-* **Partager un Book** : bouton **« Partager via Drive »** qui empaquette le programme en `.choralbook`, l'envoie dans `Mon Drive/ChoralReader/` et génère un lien partageable (lecture seule ou modification).
-* **Synchronisation simple** : préparer sur Mac/PC → pousser vers Drive → ouvrir sur Android ou Web PWA.
+### F6 — Books & préférences de l'application
+* **Gestion complète des Books** : création, fenêtre *Propriétés du Book* (nom, chorale, saison, notes), filtre par titre, réordonnancement, suppression, import/export `.choralbook`.
+* **Menu natif complet** (macOS/bureau) : *Préférences…* (`⌘,`), *Fichier* (*Ouvrir*, *Importer un PDF*, *Sauvegarder*, *Sauvegarder sous…*), *Book*, *Lecture*.
+* **Préférences de l'application (`⌘,`)** : choix du **pupitre par défaut** (*Aucun*, *Soprano*, *Alto*, *Ténor*, *Basse* ou personnalisé) et de son mode (*En avant (A)* / *Solo (S)*), indépendant des Books et appliqué automatiquement à chaque ouverture de morceau si *Mon pupitre* est coché.
 
 ---
 
 ## 4. Règles de gestion
-* Les taps trop rapprochés sur la même note, les retours en arrière, les pauses de plus de **12 secondes** entre deux taps ou les tempos calculés hors plage (**30–220 BPM**) déclenchent uniquement un **recalage de position** sans modifier le tempo courant.
-* Le changement d'octave par portée n'altère pas l'affichage visuel de la partition, uniquement le son produit.
+* Les taps trop rapprochés, les retours en arrière, les pauses de plus de **12 secondes** ou les tempos calculés hors plage (**30–220 BPM**) déclenchent uniquement un recalage de position sans modifier le tempo.
+* Les notes liées (`<tie>`) sont jouées en une seule tenue continue (sans ré-attaque).
+* Le changement d'octave par portée et la transposition globale n'altèrent pas la gravure de la partition, uniquement le son produit.
 * Aucun compte ni connexion Internet n'est requis pour l'usage local hors ligne.
 
 ---
 
-## 5. Feuille de route
-* **Version 1 (MVP bureau — macOS / Windows)** : import PDF (OMR local), affichage Verovio, mixeur par portée avec `-1/+1 octave`, moteur audio `cpal` + `rustysynth`, mode *Oreille* + accord de départ, mode *Suivi / Recalage*, sauvegarde `.choral`, Books (`book.json`) et panneau latéral.
-* **Version 2 (Portage Android, Web PWA & Drive)** : `PlatformAdapter` + build `dist-web`, import/export `.choralbook`, volet coulissant tactile, boucle A–B, métronome, mode sombre et connexion Google Drive.
-* **Version 3 (Autonomie mobile & Édition)** : OMR directement sur Android, palette de correction rapide des notes et export `MusicXML` / `MIDI`.
+## 5. Évolutions futures envisagées
+* Boucle A–B dédiée et métronome avec décompte.
+* Synchronisation et partage cloud optionnel via Google Drive (OAuth 2.0 PKCE).
+* Option de délégation serveur OMR (`RemoteServerOmrBackend`) pour accélérer l'import PDF sur smartphones modestes.

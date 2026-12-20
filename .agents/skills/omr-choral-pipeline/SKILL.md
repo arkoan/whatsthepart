@@ -1,0 +1,59 @@
+---
+name: omr-choral-pipeline
+description: >-
+  Use this skill when modifying, debugging, or benchmarking the local PDF-to-MusicXML
+  optical music recognition pipeline in src-tauri/src/omr.rs, src-tauri/src/homr_onnx.rs,
+  or src-tauri/src/omr_eval.rs (rasterization, curved scan unwarping, staff/system detection,
+  voice label and time signature extraction, ONNX inference, barline consensus, or pitch grounding).
+---
+
+# Pipeline OMR choral local (`What's The Part!`)
+
+Tout le pipeline PDF → MusicXML s'exécute **100 % en local et hors ligne** en Rust pur (`hayro 0.10` + `ort 2.0` ONNX Runtime avec les poids `homr` `encoder.onnx` / `decoder.onnx`).
+
+## Étapes du pipeline (`src-tauri/src/omr.rs`)
+
+1. **Rastérisation & prétraitement par page (`rasterize_single_pdf_page`)**
+   - Rendu multi-thread via `hayro` (`220` / `300` / `360` DPI selon le profil matériel `compact` / `balanced` / `high_precision`).
+   - **Garde-fou pages numériques propres (`is_uniform_clean_white_page`)** : si `>= 82 %` des pixels sont `>= 248`, saute `normalize_scan_illumination` et le plancher de seuil `185` même si `curved_scan_mode` est coché.
+   - **Redressement parabolique (`unwarp_parabolic_scan_page`)** :
+     - Actif uniquement quand `curved_scan_mode == true` (photos de livrets / scans gondolés, ex. *In This Heart*).
+     - Filtre médian vertical strict sur les courbes `(a, b)` pour éviter qu'une portée chargée en doubles-croches n'introduise une fausse courbure.
+     - **Garde-fou anti-régression** : exécute les 2 passes sur une copie et n'accepte le résultat que si le nombre de portées 5 lignes détectées augmente ou que `staff_detection_quality_score` progresse nettement (`+0.12`).
+
+2. **Détection des portées, systèmes et métadonnées vectorielles PDF**
+   - `detect_five_line_staves` (3 passes adaptatives) + `group_staves_into_systems` (barre verticale gauche + fusion anti-coupure sur scan) + `straighten_systems_in_page` (redressement par système).
+   - **Étiquettes de pupitres de marge gauche (`extract_staff_labels_from_pdf_page`)** : extrait le texte vectoriel à gauche de `staff.x_min` (ex. `Soli`, `Soprano`/`S.`, `Alto 1`/`A1`, `Alto 2`/`A2`, `Ténor`/`T.`, `Basse`/`B.`) pour nommer automatiquement les voix (`build_choral_parts_from_pages`) et verrouiller l'affectation des systèmes partiels.
+   - **Chiffrages de mesure explicites (`extract_staff_time_sigs_from_pdf_page`)** : détecte les paires empilées `(numérateur, dénominateur)` (ASCII ou SMuFL `U+E080..=U+E08B`) dans l'en-tête de chaque portée (`7/4`, `5/4`, `12/8`, `6/8`, `4/4`, `2/2`…), puisque le vocabulaire `homr` n'émet que le dénominateur (`timeSignature/4`).
+   - **Tempo initial (`detect_tempo_from_pdf_bytes`)** : lit les indications métronomiques (`♩ = 86`, `Moderate speed (q = 60)`, fourchettes `116-124`) dans les premières pages du PDF.
+
+3. **Inférence ONNX parallèle & réconciliation inter-voix**
+   - Pool de workers `LocalOnnxOmrBackend` calibré automatiquement sur CPU/RAM (`eco` / `auto` / `performance`).
+   - `reconcile_score_clefs_and_keys_with_labels` + `assign_system_staves_to_voices` :
+     - Priorité 1 : correspondance d'étiquette PDF complète/abrégée (`Soli` ≠ `S.`, `A1` ↔ `Alto 1`, `A2` ↔ `Alto 2`).
+     - Priorité 2 : correspondance de clef (`G2`, `G2_8vb`, `F4`).
+     - Priorité 3 : continuité des voix qui **chantaient réellement** (avec notes) au système précédent (évite qu'une voix muette masquée comme `Soli` ne décale les autres voix même sur un scan sans texte).
+     - Harmonise les armures par système en préservant les vraies modulations (suivi `system_trailing_keys` et super-majorité `>= 60 %`).
+     - Injecte/enrichit `timeSignature/{beats}/{denom}` depuis `staff_time_sigs`.
+
+4. **Barres internes, alignement pixel & carte `omr_map.json`**
+   - `detect_internal_barlines_on_staff` : rejette les hampes de notes pleines et blanches creuses (`evaluate_hollow_notehead_at`), accepte les barres de reprise épaisses `:||:` en milieu de portée (`bar_w <= 0.75 * unit`), mais ignore les barres d'ouverture `||:` en tout début de système (`bar_w >= 5 && x < x_min + 10.5 * unit`).
+   - `compute_system_consensus_barlines_with_ticks` : combine votes `homr`, barres pixel et durée totale attendue par mesure (`expected_measure_ticks`) afin qu'une sous-barre en pointillés (ex. découpe `4+3` en `7/4`) ne coupe pas une mesure en deux.
+   - `verify_and_correct_note_pitches_from_pixels` : recale les hauteurs et rondes sur les pixels réels de la portée.
+   - Chaque mesure de chaque voix est indexée dans `omr_map.json` (avec fallback ancré `resolve_measure_location_in_map` pour les archives plus anciennes).
+
+## Validation
+
+```bash
+cd src-tauri
+cargo test --lib omr::tests
+# Banc synthétique de précision MusicXML -> PDF -> OMR (optionnel, lent) :
+cargo test --lib benchmark_choral_stress_suite_clean_and_scanned -- --ignored --nocapture
+```
+
+## Règles de vigilance
+
+- **Toujours tester en non-régression** les cas réels critiques lors d'un changement OMR :
+  - Scans gondolés (`curved_scan_mode: true`) vs PDF vectoriels propres (même avec `curved_scan_mode: true` resté coché).
+  - Systèmes partiels / portées masquées (`Soli` absent sur systèmes intermédiaires, entrées progressives `[S] -> [S,T] -> [S,A,T]`).
+  - Mesures asymétriques (`7/4`, `5/4`) avec voix supérieures en silence entier et sous-barres pointillées.

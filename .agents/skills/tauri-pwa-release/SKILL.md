@@ -1,0 +1,52 @@
+---
+name: tauri-pwa-release
+description: >-
+  Use this skill when packaging, updating icons, editing native menus, persisting
+  Books or per-score tempos, bumping versions, or releasing What's The Part! for
+  Tauri v2 (macOS/Windows/Android) and Web PWA.
+---
+
+# Packaging, Double Cible Tauri v2 + PWA & Release (`What's The Part!`)
+
+## Architecture double cible
+
+- **Natif (Tauri v2)** : `npm run build` (`dist/`) + cœur Rust `src-tauri/`.
+- **Web PWA statique** : `npm run build:web` (`vite build --mode web` -> `dist-web/`, `vite-plugin-pwa` avec `maximumFileSizeToCacheInBytes` adapté à Verovio WASM).
+- **CSP Tauri (`src-tauri/tauri.conf.json`)** : doit toujours conserver `'wasm-unsafe-eval'` dans `script-src` pour Verovio WASM.
+
+## Spécificités macOS & bureau (`src-tauri/src/lib.rs`)
+
+- **Menu natif complet** :
+  - Menu application : *Préférences…* (`CmdOrCtrl+,`, action `"preferences"`).
+  - *Fichier* : Ouvrir (`CmdOrCtrl+O`), Importer un PDF (`CmdOrCtrl+I`), Sauvegarder (`CmdOrCtrl+S`), Sauvegarder sous… (`CmdOrCtrl+Shift+S`).
+  - *Book* : Nouveau Book, Propriétés du Book…, Importer un Book, Exporter le Book.
+  - *Lecture* : Lecture / Pause, Revenir au début, Accord de départ.
+- **Icônes multiplateformes & Dock macOS** :
+  - Générer l'ensemble complet depuis le logo source (`src/assets/whatsthepart-logo.png`) :
+    ```bash
+    npx tauri icon src/assets/whatsthepart-logo.png
+    ```
+  - En développement (`tauri dev`) comme en bundle, `set_macos_dock_icon()` dans `src-tauri/src/lib.rs` (via `objc2-app-kit`) applique explicitement `icons/icon.png` sur l'icône du Dock macOS.
+
+## Persistance des tempos & Books (`src/App.tsx`, `src-tauri/src/books.rs`)
+
+- Toute modification de tempo (boutons `- / +`, glisser-déposer horizontal sur le champ BPM, saisie directe ou double-tap) met immédiatement à jour `override_bpm` dans les Books et déclenche une sauvegarde débouncée (`schedulePersistBpmForCurrentScore` / `flushPendingBpmSave`) dans `book.json` et dans le `.choral`, également vidée au changement de morceau et sur `beforeunload`.
+
+## Checklist de montée de version & release
+
+1. Mettre à jour la version dans les 4 fichiers :
+   - `package.json` (`"version"`)
+   - `package-lock.json` (champs `"version"` racine et `packages[""]`)
+   - `src-tauri/Cargo.toml` (`version = "..."`)
+   - `src-tauri/tauri.conf.json` (`"version"`)
+2. Exécuter la validation complète (met également à jour `src-tauri/Cargo.lock`) :
+   ```bash
+   npm run build && npm run build:web
+   cd src-tauri && cargo test --lib
+   ```
+3. Mettre à jour la documentation (`README.md`, `docs/`) si des fonctionnalités majeures ont évolué.
+4. Commiter sur `main` puis créer un tag annoté `vX.Y.Z` :
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin main --follow-tags
+   ```

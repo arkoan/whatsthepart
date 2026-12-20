@@ -1,0 +1,69 @@
+# What's The Part! (`v1.1.0`)
+
+Application multiplateforme **hors ligne et sans abonnement** conçue pour les choristes et chefs de chœur (partitions chorales en système ouvert : une portée par voix).
+
+- **Applications natives** : macOS, Windows et Android via **Tauri v2** (cœur **Rust** + interface **React / TypeScript**).
+- **Web PWA statique** : même code frontend compilé via `npm run build:web` (`dist-web/`) grâce à l'abstraction `PlatformAdapter`.
+
+---
+
+## Fonctionnalités principales
+
+- **Import PDF 100 % local et hors ligne** : rastérisation Rust pure (`hayro 0.10`) + reconnaissance optique par modèles ONNX locaux (`homr`), multi-threading adaptatif (*Éco / Auto / Rapide*), choix de qualité (*Rapide / Standard / Haute précision*) et mode *Scan photo / page gondolée* (normalisation d'éclairage + redressement parabolique auto-vérifié).
+- **Lecture fidèle des partitions chorales** : détection automatique des noms de pupitres dans la marge du PDF (`Soli`, `Soprano`, `Alto 1`, `Alto 2`, `Ténor`, `Basse`…), gestion des portées masquées / entrées progressives, lecture explicite du tempo et des chiffrages complexes (`7/4`, `5/4`, `7/8`, `6/8`, `12/8`, `3/4`, `4/4`…), barres de reprise `:||:`, triolets, liaisons inter-mesures et sauts de ligne.
+- **Visualisation interactive & comparaison** : modes *Continu* / *Paginé*, mode *Côte à côte* (Partition + PDF original) avec défilement synchronisé et zooms indépendants (*pinch-to-zoom* trackpad), superposition transparente, curseur de lecture rouge invariant au zoom (poignée déplaçable, double-clic pour repositionner).
+- **Mixeur par pupitre** : boutons `S` (*Solo*), `A` (*En avant*), `E` (*Égal*), `M` (*Muet*), **curseur de volume individuel `0–100 %`**, octaveur `-1 / 0 / +1`, choix d'instrument (menu portail toujours au premier plan), renommage direct des voix et accord de départ.
+- **Éditeur visuel instantané par mesure** : clic droit (ou clic à 2 doigts sur Mac) sur n'importe quelle mesure pour ouvrir immédiatement une **portée SVG interactive** (glisser-déposer vertical des notes avec retour sonore, ajout au clic dans la zone `+`, durées, point, triolet, altérations, liaisons, armure/chiffrage/clef) + **relecture approfondie automatique** optionnelle à la demande.
+- **Suivi de tempo & persistance** : modes *Oreille* et *Suivi* (recalage + déduction du BPM par double-tap), réglage du tempo par clic-glissé, sauvegarde automatique du tempo par morceau, gestion des **Books** (propriétés, réordonnancement, import/export `.choralbook`) et **Préférences de l'application** (`⌘,`) pour mémoriser son pupitre par défaut sur tous les Books.
+
+---
+
+## Démarrage rapide
+
+### Prérequis
+- Node.js 20+ & npm
+- Rust toolchain (`rustup`, Cargo)
+
+### Commandes de développement & compilation
+
+```bash
+# Installation des dépendances frontend
+npm install
+
+# Lancement en mode desktop Tauri v2
+npm run tauri dev
+
+# Build frontend Tauri (TypeScript + Vite)
+npm run build
+
+# Build Web PWA statique (dist-web/)
+npm run build:web
+
+# Tests unitaires Rust (OMR, MusicXML, audio)
+cd src-tauri && cargo test --lib
+```
+
+---
+
+## Raccourcis clavier
+
+- `Espace` : Lecture / Pause
+- `←` / `→` : Mesure précédente / suivante
+- `Début` (`Home`) : Revenir à la mesure 1
+- `Clic droit` (ou 2 doigts sur Mac) sur une mesure : Modifier la mesure sur portée interactive
+- `Double-clic` sur la partition : Déplacer le curseur de lecture
+- `⌘,` : Préférences de l'application (pupitre par défaut)
+- `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Ouvrir / Importer PDF / Sauvegarder / Sauvegarder sous…
+
+---
+
+## Documentation & Skills
+
+- [Spécification fonctionnelle](docs/sp_cification_fonctionnelle_choralreader.md)
+- [Spécification technique](docs/sp_cification_technique_choralreader.md)
+- Guide & skills Antigravity versionnés dans [AGENTS.md](AGENTS.md) et `.agents/skills/` :
+  - `omr-choral-pipeline`
+  - `musicxml-choral-rules`
+  - `choral-audio-engine`
+  - `score-viewer-ux`
+  - `tauri-pwa-release`

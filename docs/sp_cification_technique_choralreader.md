@@ -1,231 +1,138 @@
-# Spécification Technique — ChoralReader (`SPEC_TECHNIQUE.md`)
+# Spécification Technique — What's The Part! (`v1.1.0`)
 
 ## 1. Objectif et périmètre
-Concevoir **ChoralReader**, une application multiplateforme (**macOS, Windows, Android** + **Web PWA statique**), fonctionnant **hors ligne et sans abonnement**, destinée à un usage en **chorale** (partitions majoritairement en système ouvert : une portée par voix).
-
-L'application permet de :
-1. Convertir une partition **PDF** en partition interactive **`MusicXML`** en local (sur desktop et Android).
-2. Afficher la partition en **SVG interactif** (Verovio WASM).
-3. Mixer les pupitres (**Solo**, **En avant**, **Égal**, **Muet**) avec correction d'octave (`-1 / 0 / +1`) et choix du timbre.
-4. Jouer une note au toucher (**Mode Oreille**) et un **accord de départ** des voix actives.
-5. Suivre le tempo en direct avec **recalage tactile et déduction automatique du BPM** par double tap.
-6. Organiser les partitions dans des **Books** (`book.json` / `.choralbook`) accessibles depuis un panneau latéral en répétition.
-7. Se connecter à **Google Drive** (API v3, OAuth 2.0 PKCE) pour importer des partitions et partager des Books.
+**What's The Part!** (identifiant technique `fr.choralreader.app`, crate `choral-reader`) est une application multiplateforme (**macOS, Windows, Android** + **Web PWA statique**), fonctionnant **100 % hors ligne et sans abonnement**, dédiée à la lecture et la répétition de partitions chorales en système ouvert (une portée par voix).
 
 ---
 
 ## 2. Architecture globale & double cible (Tauri v2 + Web PWA)
 
-* **Framework applicatif natif** : **Tauri v2** (cœur natif **Rust** + interface **React/TypeScript** en WebView) pour **macOS, Windows et Android**.
-* **Cible Web PWA statique** : même code frontend React/TypeScript + Verovio WASM, compilé via `vite build --mode web` dans `dist-web/` avec Service Worker (`vite-plugin-pwa`).
-* **Abstraction plateforme (`PlatformAdapter`)** : tous les appels natifs (audio, stockage des Books, import PDF, Google Drive) passent par une interface TypeScript unique :
-  * `TauriAdapter` : délègue aux commandes Rust via `invoke(...)`.
-  * `WebAdapter` : utilise la Web Audio API (extensible vers `AudioWorklet` + SoundFont WASM), `localStorage` / `IndexedDB`, et `fetch()` pour Google Drive. La conversion PDF → MusicXML (OMR) est désactivée sur la version Web statique (import de `.choral` / `.choralbook` uniquement).
+* **Application native** : **Tauri v2** (cœur natif **Rust** + interface **React 18 / TypeScript / Vite 6**).
+* **Web PWA statique** : même code frontend + Verovio WASM, compilé via `npm run build:web` (`vite build --mode web` → `dist-web/`) avec `vite-plugin-pwa`.
+* **Abstraction plateforme (`PlatformAdapter`)** : tous les appels système passent par une interface unique :
+  * `TauriAdapter` (`src/platform/tauriAdapter.ts`) : délègue aux commandes IPC Rust (`invoke` / `listen`).
+  * `WebAdapter` (`src/platform/webAdapter.ts`) : Web Audio API polyphonique (timbres distincts, volume individuel, transitions douces), `localStorage`, `JSZip` pour `.choral` / `.choralbook` et éditeur manuel MusicXML côté navigateur.
 
 ---
 
-## 3. Arborescence du projet
+## 3. Arborescence du projet (`v1.1.0`)
 
 ```text
-choral-reader/
+whatsthepart/
+├── AGENTS.md
+├── README.md
+├── .agents/skills/
+│   ├── omr-choral-pipeline/SKILL.md
+│   ├── musicxml-choral-rules/SKILL.md
+│   ├── choral-audio-engine/SKILL.md
+│   ├── score-viewer-ux/SKILL.md
+│   └── tauri-pwa-release/SKILL.md
 ├── docs/
-│   ├── SPEC_TECHNIQUE.md
-│   ├── SPEC_FONCTIONNELLE.md
-│   └── ANTIGRAVITY_PROMPT.md
-├── index.html
+│   ├── sp_cification_fonctionnelle_choralreader.md
+│   └── sp_cification_technique_choralreader.md
 ├── package.json
-├── tsconfig.json
 ├── vite.config.ts
+├── tsconfig.json
 ├── src/
-│   ├── main.tsx
-│   ├── App.tsx
-│   ├── types/
-│   │   └── choral.ts                # Types partagés (.choral, Book, MixMode, NoteEntry)
+│   ├── App.tsx                          # Orchestration état, Books, persistance BPM, raccourcis
+│   ├── styles.css                       # Thème flat émeraude, curseur, portée SVG, portail
+│   ├── assets/whatsthepart-logo.png     # Logo source (W vert + clefs de sol/fa)
+│   ├── types/choral.ts                  # Types partagés (.choral, Book, MixMode, OMR, Menu)
 │   ├── platform/
-│   │   ├── PlatformAdapter.ts       # Interface commune + détection Tauri / Web
-│   │   ├── tauriAdapter.ts          # Appels natifs Rust (invoke)
-│   │   └── webAdapter.ts            # Version navigateur (Web Audio + localStorage/IndexedDB)
+│   │   ├── PlatformAdapter.ts
+│   │   ├── tauriAdapter.ts
+│   │   └── webAdapter.ts
 │   ├── hooks/
-│   │   └── useTempoTap.ts           # Logique de recalage et calcul auto du BPM
+│   │   ├── useTempoTap.ts               # Recalage + lissage pondéré 0.65 / 0.35
+│   │   └── usePinchZoom.ts              # Pinch-to-zoom trackpad indépendant par volet
+│   ├── services/
+│   │   ├── musicxml.ts                  # Parse/import fichiers .musicxml/.mxl/.choral
+│   │   └── verovioEngine.ts             # Rendu Verovio WASM + index notes/liaisons/mesures
 │   └── components/
-│       ├── ScoreViewer.tsx          # Intégration Verovio SVG + détection au toucher
-│       ├── MixerPanel.tsx           # Solo / En avant / Égal / Muet + octave (-1/0/+1)
-│       ├── BookSidebar.tsx          # Panneau latéral de répétition (accès rapide aux Books)
-│       └── TransportBar.tsx         # Lecture/Pause, BPM, accord de départ, mode Oreille/Suivi
+│       ├── ScoreViewer.tsx              # SVG interactif, curseur invariant, côte à côte synchro
+│       ├── MixerPanel.tsx               # S/A/E/M, slider volume, octaveur, menu portail
+│       ├── BookSidebar.tsx              # Panneau latéral Mixeur + Répertoire/Books
+│       ├── TransportBar.tsx             # Navigation Book, transport, BPM scrubbable, modes
+│       ├── MeasureRepairModal.tsx       # Éditeur portée SVG drag-drop + relecture IA optionnelle
+│       ├── PdfImportModal.tsx           # Import PDF compact avec info-bulles
+│       ├── BookPropertiesModal.tsx      # Création et édition des propriétés de Book
+│       ├── AppPreferencesModal.tsx      # Pupitre par défaut au niveau application
+│       └── WhatsThePartLogo.tsx         # Marque & logo
 └── src-tauri/
     ├── Cargo.toml
-    ├── build.rs
     ├── tauri.conf.json
-    ├── capabilities/
-    │   └── default.json             # Permissions Tauri v2 (desktop + mobile)
-    ├── resources/
-    │   └── soundfont/               # SoundFont .sf2 libre (ex. GeneralUser GS)
+    ├── capabilities/default.json
+    ├── icons/                           # Jeu complet généré via `tauri icon` (.icns/.ico/PNG/mobile)
     └── src/
-        ├── main.rs                  # Point d'entrée desktop (appelle choral_reader_lib::run())
-        ├── lib.rs                   # Point d'entrée commun desktop + Android & commandes IPC
-        ├── models.rs                # Structs serde (.choral, Book, MixMode, StartingChordNote)
-        ├── audio.rs                 # Thread audio dédié cpal + rustysynth (CC 7, note_off, accord)
-        ├── books.rs                 # Lecture/écriture book.json et export/import .choralbook
-        ├── gdrive.rs                # Client REST Google Drive v3 + OAuth 2.0 PKCE
-        └── omr.rs                   # Pipeline PDF → MusicXML (ONNX Runtime / Audiveris)
+        ├── main.rs                      # Point d'entrée desktop
+        ├── lib.rs                       # IPC Tauri, menu natif, icône Dock macOS (`objc2-app-kit`)
+        ├── models.rs                    # Structs serde (`PartConfig.volume`, `OmrReanalyzeOptions.skip_ai`…)
+        ├── audio.rs                     # Thread dédié `cpal` 0.15 + `rustysynth` 1.3 + synthé sans clic
+        ├── books.rs                     # Lecture/écriture `.choral`, `book.json`, `.choralbook`, `omr_map.json`
+        ├── omr.rs                       # Pipeline complet `hayro` + prétraitement + ONNX + réanalyse
+        ├── homr_onnx.rs                 # Session `ort` 2.0 encodeur/décodeur `homr` + vocabulaire
+        ├── homr_musicxml.rs             # Génération MusicXML 3.1, intégrité 48 div, édition ciblée
+        ├── omr_eval.rs                  # Banc de test synthétique MusicXML → PDF → OMR
+        └── gdrive.rs                    # Socle Google Drive API v3 + OAuth 2.0 PKCE
 ```
 
 ---
 
-## 4. Pipeline de conversion (PDF → MusicXML)
-1. **Rastérisation PDF → Images** : **PDFium** (binding Rust) ou Poppler sur desktop. Cible : **300 DPI**, niveaux de gris / binarisation adaptative, redressement léger optionnel.
-2. **Reconnaissance OMR (Image → MusicXML)** :
-   * **Moteur embarqué multiplateforme** : modèle open-source (`homr` ou `oemer`) exécuté en local via **ONNX Runtime** (`ort` en Rust) sur macOS, Windows et Android.
-   * **Moteur alternatif desktop (optionnel)** : invocation en ligne de commande d'**Audiveris** si installé sur macOS/Windows.
-3. **Post-traitement & Normalisation** :
-   * Vérification que chaque portée correspond à un `<part>` distinct (système ouvert chorale).
-   * Extraction des métadonnées : titre, compositeur, armure, chiffrage de mesure, tempo initial (90 BPM par défaut si absent).
-   * Indexation des mesures et calcul de la position musicale absolue (`beatPosition` en noires) de chaque note.
+## 4. Pipeline de conversion locale (PDF → MusicXML)
+
+1. **Rastérisation 100 % Rust (`hayro 0.10`)** :
+   - Parallélisée sur plusieurs workers selon le profil matériel (`eco` / `auto` / `performance`) à `220` / `300` / `360` DPI (`compact` / `balanced` / `high_precision`).
+   - **Mode scan photo / page gondolée** (`curved_scan_mode`) : normalisation locale d'éclairage (`normalize_scan_illumination`) + redressement parabolique 2 passes (`unwarp_parabolic_scan_page`), protégés par détection des pages numériques blanches (`is_uniform_clean_white_page`) et garde-fou anti-régression (`staff_detection_quality_score`).
+2. **Détection géométrique & couche texte vectorielle PDF** :
+   - Détection 3 passes des portées 5 lignes (`detect_five_line_staves`), regroupement en systèmes (`group_staves_into_systems`) et redressement par système (`straighten_systems_in_page`).
+   - Extraction des **étiquettes de pupitres de marge gauche** (`extract_staff_labels_from_pdf_page`) pour nommer les voix et aligner les systèmes partiels (`Soli` masqué, entrées progressives).
+   - Extraction des **chiffrages explicites empilés** (`extract_staff_time_sigs_from_pdf_page`, ASCII & SMuFL `U+E080..=U+E08B`) pour supporter `7/4`, `5/4`, `7/8`, `12/8`, etc.
+   - Extraction du **tempo initial** (`detect_tempo_from_pdf_bytes`).
+3. **Reconnaissance ONNX `homr` (`ort 2.0`) & réconciliation** :
+   - Pool de sessions ONNX parallèles (`LocalOnnxOmrBackend`), avec trait `OmrBackend` prêt pour un futur `RemoteServerOmrBackend`.
+   - Réconciliation inter-voix (`reconcile_score_clefs_and_keys_with_labels`) : affectation des portées par étiquettes → clefs → continuité des voix chantées, harmonisation des armures respectant les modulations, propagation des chiffrages explicites.
+   - Détection de barres internes (`detect_internal_barlines_on_staff`) gérant les barres de reprise `:||:` tout en ignorant les barres d'ouverture `||:` et les hampes de blanches creuses ; consensus de mesures pondéré par la durée attendue (`compute_system_consensus_barlines_with_ticks`) résistant aux sous-barres en pointillés.
+   - Recalage pixel des hauteurs (`verify_and_correct_note_pitches_from_pixels`) et construction MusicXML 3.1 (`homr_musicxml.rs`, 48 divisions/noire, triolets, liaisons inter-mesures, sauts de ligne synchronisés, contrôle strict d'intégrité rythmique).
 
 ---
 
 ## 5. Formats de fichiers internes
 
 ### 5.1 Partition `.choral` (archive ZIP)
-Contient :
-* `score.musicxml` : partition reconnue et éventuellement corrigée.
-* `meta.json` :
-```json
-{
-  "schema_version": 1,
-  "title": "Cantique de démonstration",
-  "bpm": 96,
-  "transposition_semitones": 0,
-  "parts": [
-    {
-      "part_id": "P1",
-      "label": "Soprano",
-      "midi_channel": 0,
-      "gm_program": 0,
-      "octave_offset": 0,
-      "mix_mode": "normal"
-    },
-    {
-      "part_id": "P3",
-      "label": "Ténor",
-      "midi_channel": 2,
-      "gm_program": 0,
-      "octave_offset": -1,
-      "mix_mode": "solo"
-    }
-  ]
-}
-```
-* `source.pdf` *(optionnel)* : conservé uniquement pour comparaison avec l'original.
+* `score.musicxml` : partition MusicXML 3.1.
+* `meta.json` : métadonnées (`schema_version`, `title`, `bpm`, `transposition_semitones`, `parts[]` avec `part_id`, `label`, `midi_channel`, `gm_program`, `octave_offset`, `mix_mode`, `volume`).
+* `source.pdf` *(optionnel)* : PDF d'origine conservé pour la vue *Côte à côte*, *Superposition* et la réanalyse localisée.
+* `omr_map.json` *(optionnel)* : index géométrique normalisé `(page, système, portée, mesure, x0..x1, y_top..y_bottom, clef, armure, chiffrage)`.
 
 ### 5.2 Book (`book.json` et archive `.choralbook`)
-Un Book référence les fichiers `.choral` sans les dupliquer en local :
-```json
-{
-  "schema_version": 1,
-  "book_id": "book-concert-printemps-2027",
-  "title": "Concert de printemps 2027",
-  "updated_at": "2026-12-18T09:00:00Z",
-  "items": [
-    {
-      "score_id": "cantique-demo",
-      "file_path": "scores/cantique-demo.choral",
-      "order": 0,
-      "custom_label": "1. Cantique de démonstration",
-      "note": "Départ doux, reprise mesure 16",
-      "override_bpm": null,
-      "override_transposition": 0
-    }
-  ]
-}
-```
-* **Export `.choralbook`** : archive ZIP regroupant `book.json` et les `.choral` référencés pour transfert vers Android / Google Drive / Web PWA.
+* Métadonnées enrichies (`book_id`, `title`, `choir_name`, `season`, `description`, `updated_at`, `items[]` avec `override_bpm`, `override_transposition`, `custom_label`, `note`).
+* Export `.choralbook` : archive ZIP autonome embarquant `book.json` et l'ensemble des `.choral` référencés.
 
 ---
 
 ## 6. Moteur audio temps réel (`cpal` + `rustysynth`)
-* **Thread audio dédié (`mpsc`)** : le callback temps réel `cpal` ne prend aucun `Mutex`. Il possède le `Synthesizer` et draine les commandes non bloquantes (`try_recv`) : `LoadSoundFont`, `NoteOn`, `NoteOff`, `NoteOffAll`, `MidiMessage`.
-* **Arrêt propre (`note_off`)** : chaque note jouée avec `duration_ms` est décomptée en **nombre d'échantillons restants** dans le callback audio pour conserver l'enveloppe *release* naturelle du SoundFont.
-* **Affectation MIDI** : 1 `<part>` = 1 canal MIDI dédié (0 à 15, en évitant le canal 9).
-* **Contrôle des volumes (`CC 7`)** :
-  * `solo` : canal actif à `127`, autres à `0`.
-  * `focus` (*En avant*) : canal actif à `127`, autres à `36` (~28 %).
-  * `normal` (*Égal*) : tous à `100`.
-  * `mute` (*Muet*) : canal à `0`.
-* **Correction d'octave & transposition** : `shifted = midi_pitch + (octave_offset * 12) + transposition`, appliqué à la volée sans altérer le `MusicXML`.
-* **Accord de départ (`play_starting_chord`)** : reçoit la première note de chaque portée sur la mesure voulue, filtre les voix actives (si `Solo` présent → uniquement `Solo`, sinon tout sauf `Mute`), applique un léger retrait de vélocité sur les voix `Normal` si une voix est en `Focus`, et déclenche tous les `NoteOn` simultanément.
+* **Thread dédié sans `Mutex`** : commandes non bloquantes via `mpsc`, fin de note en nombre d'échantillons restants.
+* **Synthétiseur de secours polyphonique sans clic** : enveloppes douces d'attaque/relâchement, timbres acoustiquement distincts par programme GM si aucun SoundFont `.sf2` n'est chargé.
+* **Mixage `CC 7` + volume individuel** : `cc7 = (base_mode_level * part.volume.clamp(0.0, 1.0)).round()` avec `solo` (`127/0`), `focus` (`127/36`), `normal` (`100`), `mute` (`0`), plus `octave_offset` et transposition à la volée.
 
 ---
 
-## 7. Rendu interactif (Verovio WASM) & correspondance SVG ↔ MIDI
-* **CSP Tauri requise** : `script-src 'self' 'wasm-unsafe-eval'` pour autoriser l'exécution de Verovio WASM.
-* **Index des notes (`NoteIndex`)** :
-```ts
-export interface NoteEntry {
-  id: string;
-  partId: string;
-  measureNumber: number;
-  beatPosition: number;   // Position absolue en noires depuis le début
-  durationBeats: number;
-  midiPitch: number;      // Avant octave_offset et transposition
-}
-```
-* Un écouteur `pointerdown` sur le SVG remonte au parent `<g class="note">` le plus proche, lit son `id` et interroge `NoteIndex`.
+## 7. Rendu SVG (Verovio WASM) & édition interactive
+* **CSP Tauri** : `script-src 'self' 'wasm-unsafe-eval'`.
+* Index `NoteEntry` enrichi de `isTiedContinuation` et `soundDurationBeats` pour une lecture fluide des liaisons de tenue.
+* Éditeur de mesure instantané (`skip_ai: true`) avec portée SVG interactive (glisser-déposer vertical des notes, ajout au clic dans la zone `+`) et réanalyse 500 DPI optionnelle.
 
 ---
 
-## 8. Algorithme du pointeur au tempo et recalage tactile
-Lorsque le mode **Suivi de tempo** est actif, un curseur se déplace à 60 fps (`requestAnimationFrame`) :
-$$b(t) = b_{\text{anchor}} + (t - t_{\text{anchor}}) \times \frac{\text{BPM}}{60}$$
-
-À chaque tap sur une note $N_k$ (position $b_k$) à l'instant $t_k$ :
-1. **Premier tap** (ou si $t_k - t_{k-1} > 12\text{ s}$, ou si $b_k \le b_{k-1}$) : recalage simple ($b_{\text{anchor}} \leftarrow b_k$, $t_{\text{anchor}} \leftarrow t_k$), BPM inchangé.
-2. **Tap suivant valide** ($b_k > b_{k-1}$ et $0 < \Delta t \le 12\text{ s}$) :
-   $$\text{BPM}_{\text{raw}} = \frac{b_k - b_{k-1}}{t_k - t_{k-1}} \times 60$$
-   * **Garde-fou** : si $\text{BPM}_{\text{raw}} \notin [30, 220]$, traiter comme un simple recalage.
-   * **Lissage** : moyenne mobile pondérée :
-     $$\text{BPM}_{\text{new}} = 0.65 \cdot \text{BPM}_{\text{raw}} + 0.35 \cdot \text{BPM}_{\text{current}}$$
-   * Mise à jour de l'ancre : $b_{\text{anchor}} \leftarrow b_k$, $t_{\text{anchor}} \leftarrow t_k$.
+## 8. Commandes IPC Tauri (`src-tauri/src/lib.rs`)
+* **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project`.
+* **Projets & Books** : `load_project`, `save_project`, `save_project_as`, `list_books`, `save_book`, `export_choralbook`, `import_choralbook`.
+* **Audio & Transport** : `sync_parts`, `play_single_note`, `play_starting_chord`, `stop_note`, `stop_all_notes`, `transport_control`, `set_mix` (avec `volume`), `set_bpm`, `set_transposition`.
+* **Google Drive (socle)** : `gdrive_status`, `gdrive_connect`, `gdrive_disconnect`, `gdrive_list_folder`, `gdrive_download_file`, `gdrive_push_book`, `gdrive_share_book`.
+* **Événements temps réel** : `omr-progress`, `omr-model-download`, `app-menu-action` (incluant `"preferences"`).
 
 ---
 
-## 9. Connexion Google Drive (API REST v3 + OAuth 2.0 PKCE)
-* **Flux OAuth 2.0 PKCE** (sans secret embarqué) :
-  * **macOS / Windows** : navigateur système + serveur HTTP de callback temporaire sur `127.0.0.1:<port>`.
-  * **Android** : schéma d'URI personnalisé `fr.choralreader.app:/oauth2redirect`.
-  * **Web PWA** : Google Identity Services côté client.
-* **Scopes** : `https://www.googleapis.com/auth/drive.file` (par défaut) + `drive.readonly` en option pour parcourir un dossier partagé de chorale.
-* **Stockage des jetons** : trousseau natif de l'OS via `keyring` (Keychain, Credential Manager, Android Keystore).
-* **Organisation Drive** : dossier `ChoralReader/` contenant `scores/` et `books/`.
-* **Endpoints utilisés** : `GET /drive/v3/files`, `GET /drive/v3/files/{id}?alt=media`, `POST/PATCH /upload/drive/v3/files?uploadType=multipart`, `POST /drive/v3/files/{id}/permissions`.
-
----
-
-## 10. Commandes IPC Tauri (`src-tauri/src/lib.rs`)
-* `import_pdf(path: String) -> ScoreSummary`
-* `load_project(path: String) -> ProjectPayload`
-* `save_project(path: String, meta: ProjectMeta, musicxml?: String)`
-* `play_single_note(part_id: String, midi_pitch: u8, duration_ms?: u32)`
-* `play_starting_chord(notes: Vec<StartingChordNote>, duration_ms?: u32)`
-* `stop_note(part_id: String, midi_pitch: u8)`
-* `stop_all_notes(immediate?: bool)`
-* `transport_control(action: Play | Pause | Stop | SeekBeat | SetLoop)`
-* `set_mix(part_id: String, mode: MixMode, octave_offset: i8, gm_program?: u8)`
-* `set_bpm(bpm: f32)`
-* `list_books() -> Vec<BookPayload>`
-* `save_book(book: BookPayload)`
-* `export_choralbook(book_id: String, dest_path: String)`
-* `import_choralbook(src_path: String) -> BookSummary`
-* `gdrive_connect() / gdrive_disconnect()`
-* `gdrive_list_folder(folder_id?: String) -> Vec<DriveFileItem>`
-* `gdrive_download_file(file_id: String, dest_name: String) -> String`
-* `gdrive_push_book(book_id: String, folder_id?: String) -> DriveFileItem`
-* `gdrive_share_book(file_id: String, role: "reader" | "writer", email?: String) -> String`
-
----
-
-## 11. Contraintes et points de vigilance
-* **Poids estimé de l'app native** : 150 à 300 Mo (modèle ONNX + SoundFont `.sf2`).
-* **Performances mobile** : l'OMR local sur Android prend ~10–30 s/page ; la préparation sur Mac/PC puis transfert `.choralbook` (local ou Drive) contourne cette attente.
-* **Dépendances Cargo principales** : `tauri = "2"`, `tauri-plugin-dialog = "2"`, `tauri-plugin-fs = "2"`, `serde`, `serde_json`, `rustysynth = "1.3.8"`, `cpal = "0.15"`, `zip = "2"`, `reqwest = "0.12"` (features `json`, `multipart`), `tokio = "1"`.
-* **Build Web PWA** : `vite-plugin-pwa` activé uniquement en `--mode web` (`outDir: "dist-web"`, `maximumFileSizeToCacheInBytes: 15 * 1024 * 1024` pour Verovio WASM).
+## 9. Validation & tests
+* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **45 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:`, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons, altérations, modulations, édition ciblée) et l'audio sans clic.
+* **Builds frontend** : `npm run build` (cible Tauri) et `npm run build:web` (cible PWA `dist-web/`).
