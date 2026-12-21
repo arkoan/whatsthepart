@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
-import type { MeasureEntry, NoteEntry } from "../types/choral";
+import type { MeasureEntry, MetronomeSound, NoteEntry } from "../types/choral";
 import { parseMeasureStructure, type MeasureStructure } from "../services/performance";
 import {
   PlaybackScheduler,
@@ -46,6 +46,7 @@ export interface UseTempoTapResult {
   metronome: boolean;
   /** Volume des clics (métronome et décompte), 0 à 1. */
   metronomeLevel: number;
+  metronomeSound: MetronomeSound;
   countIn: boolean;
   loop: LoopRange | null;
   loopProgressive: ProgressiveTempo | null;
@@ -59,6 +60,7 @@ export interface UseTempoTapResult {
   setTempoFactor: (factor: number) => void;
   setMetronome: (on: boolean) => void;
   setMetronomeLevel: (level: number) => void;
+  setMetronomeSound: (sound: MetronomeSound) => void;
   /** Joue un clic accentué au volume courant (réglage du volume). */
   playTestClick: () => void;
   setCountIn: (on: boolean) => void;
@@ -85,9 +87,11 @@ interface PlaybackPrefs {
   countIn: boolean;
   /** Volume des clics (métronome et décompte), 0 à 1. */
   metronomeLevel: number;
+  metronomeSound: MetronomeSound;
 }
 
 const DEFAULT_METRONOME_LEVEL = 0.7;
+const METRONOME_SOUNDS: MetronomeSound[] = ["beep", "wood", "tick"];
 
 function readPrefs(): PlaybackPrefs {
   try {
@@ -99,12 +103,20 @@ function readPrefs(): PlaybackPrefs {
         metronome: Boolean(p.metronome),
         countIn: Boolean(p.countIn),
         metronomeLevel: Math.max(0, Math.min(1, level)),
+        metronomeSound: METRONOME_SOUNDS.includes(p.metronomeSound as MetronomeSound)
+          ? (p.metronomeSound as MetronomeSound)
+          : "beep",
       };
     }
   } catch {
     // Stockage indisponible : valeurs par défaut.
   }
-  return { metronome: false, countIn: false, metronomeLevel: DEFAULT_METRONOME_LEVEL };
+  return {
+    metronome: false,
+    countIn: false,
+    metronomeLevel: DEFAULT_METRONOME_LEVEL,
+    metronomeSound: "beep",
+  };
 }
 
 function writePrefs(patch: Partial<PlaybackPrefs>): void {
@@ -144,6 +156,9 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
   const [metronome, setMetronomeState] = useState<boolean>(initialPrefs.metronome);
   const [countIn, setCountInState] = useState<boolean>(initialPrefs.countIn);
   const [metronomeLevel, setMetronomeLevelState] = useState<number>(initialPrefs.metronomeLevel);
+  const [metronomeSound, setMetronomeSoundState] = useState<MetronomeSound>(
+    initialPrefs.metronomeSound,
+  );
   const [loop, setLoopState] = useState<LoopRange | null>(null);
   const [loopProgressive, setLoopProgressive] = useState<ProgressiveTempo | null>(null);
   const [loopPass, setLoopPass] = useState<number>(0);
@@ -197,6 +212,10 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
   useEffect(() => {
     scheduler.setMetronomeLevel(metronomeLevel);
   }, [metronomeLevel, scheduler]);
+
+  useEffect(() => {
+    scheduler.setMetronomeSound(metronomeSound);
+  }, [metronomeSound, scheduler]);
 
   // Affichage du curseur (60 fps) : simple lecture de l'horloge du séquenceur.
   useEffect(() => {
@@ -278,9 +297,29 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     writePrefs({ metronomeLevel: l });
   }, []);
 
+  const setMetronomeSound = useCallback(
+    (sound: MetronomeSound) => {
+      setMetronomeSoundState(sound);
+      writePrefs({ metronomeSound: sound });
+      scheduler.setMetronomeSound(sound);
+      // Aperçu immédiat : temps fort puis temps faible.
+      void adapter.schedulePlaybackEvents([
+        { kind: "click", delay_ms: 0, accent: true, level: scheduler.metronomeLevel, sound },
+        { kind: "click", delay_ms: 320, accent: false, level: scheduler.metronomeLevel, sound },
+      ]);
+    },
+    [adapter, scheduler],
+  );
+
   const playTestClick = useCallback(() => {
     void adapter.schedulePlaybackEvents([
-      { kind: "click", delay_ms: 0, accent: true, level: scheduler.metronomeLevel },
+      {
+        kind: "click",
+        delay_ms: 0,
+        accent: true,
+        level: scheduler.metronomeLevel,
+        sound: scheduler.metronomeSound,
+      },
     ]);
   }, [adapter, scheduler]);
 
@@ -388,6 +427,7 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     lastFeedback,
     metronome,
     metronomeLevel,
+    metronomeSound,
     countIn,
     loop,
     loopProgressive,
@@ -401,6 +441,7 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     setTempoFactor,
     setMetronome,
     setMetronomeLevel,
+    setMetronomeSound,
     playTestClick,
     setCountIn,
     setLoop,

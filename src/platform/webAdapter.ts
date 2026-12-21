@@ -17,6 +17,7 @@ import type {
   OmrReanalyzeMeasureResult,
   OmrReanalyzeOptions,
   OmrStatus,
+  MetronomeSound,
   PartConfig,
   PlaybackEvent,
   PlatformCapabilities,
@@ -378,24 +379,60 @@ export class WebAdapter implements PlatformAdapter {
     this.scheduledVoices.add(voice);
   }
 
-  /** Clic de métronome : sinusoïde brève à décroissance rapide (Do7 accentué / Sol6). */
-  private scheduleClickAt(startAt: number, accent: boolean, level = 1): void {
+  private noiseBuffer: AudioBuffer | null = null;
+
+  /** Clic de métronome synthétisé : bip (sinusoïde), bois (2 partiels inharmoniques) ou tic (souffle). */
+  private scheduleClickAt(startAt: number, accent: boolean, level = 1, sound: MetronomeSound = "beep"): void {
     if (level <= 0.001) return;
     const ctx = this.ensureAudioContext();
-    const osc = ctx.createOscillator();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(accent ? 2093 : 1568, startAt);
     const gain = ctx.createGain();
     const peak = (accent ? 0.46 : 0.33) * Math.min(1, level);
+    const length = sound === "beep" ? 0.06 : sound === "wood" ? 0.045 : 0.025;
     gain.gain.setValueAtTime(0.0001, startAt);
     gain.gain.linearRampToValueAtTime(peak, startAt + 0.001);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.06);
-    osc.connect(gain);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + length);
     gain.connect(ctx.destination);
-    osc.start(startAt);
-    osc.stop(startAt + 0.07);
-    const voice: ScheduledWebVoice = { oscillators: [osc], gain, startAt };
-    osc.addEventListener("ended", () => this.scheduledVoices.delete(voice));
+    const sources: AudioScheduledSourceNode[] = [];
+
+    if (sound === "tick") {
+      if (!this.noiseBuffer) {
+        const buf = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.05), ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < data.length; i += 1) data[i] = Math.random() * 2 - 1;
+        this.noiseBuffer = buf;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.setValueAtTime(accent ? 3400 : 2600, startAt);
+      src.connect(hp);
+      hp.connect(gain);
+      sources.push(src);
+    } else {
+      const freq = sound === "wood" ? (accent ? 1320 : 990) : accent ? 2093 : 1568;
+      const partials = sound === "wood" ? [[1, 1 / 1.55], [1.58, 0.55 / 1.55]] : [[1, 1]];
+      for (const [ratio, weight] of partials) {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq * ratio, startAt);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(weight, startAt);
+        osc.connect(g);
+        g.connect(gain);
+        sources.push(osc);
+      }
+    }
+    for (const src of sources) {
+      src.start(startAt);
+      src.stop(startAt + length + 0.01);
+    }
+    const voice: ScheduledWebVoice = {
+      oscillators: sources as unknown as OscillatorNode[],
+      gain,
+      startAt,
+    };
+    sources[0]?.addEventListener("ended", () => this.scheduledVoices.delete(voice));
     this.scheduledVoices.add(voice);
   }
 
@@ -704,7 +741,7 @@ export class WebAdapter implements PlatformAdapter {
     for (const ev of events) {
       const at = base + Math.max(0, ev.delay_ms) / 1000;
       if (ev.kind === "click") {
-        this.scheduleClickAt(at, Boolean(ev.accent), ev.level ?? 1);
+        this.scheduleClickAt(at, Boolean(ev.accent), ev.level ?? 1, ev.sound ?? "beep");
       } else if (ev.part_id && typeof ev.midi_pitch === "number") {
         this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000);
       }

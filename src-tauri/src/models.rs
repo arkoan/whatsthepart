@@ -482,4 +482,7 @@ pub struct PlaybackEvent {
     /// Niveau sonore du clic (`0.0..=1.0`, défaut `1.0`).
     #[serde(default)]
     pub level: Option<f32>,
+    /// Son du clic : `"beep"` (défaut), `"wood"` (bloc de bois) ou `"tick"` (tic mécanique).
+    #[serde(default)]
+    pub sound: Option<String>,
 }

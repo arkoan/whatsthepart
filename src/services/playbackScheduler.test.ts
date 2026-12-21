@@ -143,7 +143,10 @@ describe("séquenceur de lecture", () => {
     scheduler.setMetronomeLevel(0.4);
     scheduler.start(0, { countIn: true });
     clock.advance(1000);
-    expect(sink.clicks().every((p) => p.ev.level === 0.4)).toBe(true);
+    expect(sink.clicks().every((p) => p.ev.level === 0.4 && p.ev.sound === "beep")).toBe(true);
+    scheduler.setMetronomeSound("wood");
+    clock.advance(600);
+    expect(sink.clicks().filter((p) => p.at > clock.t).every((p) => p.ev.sound === "wood")).toBe(true);
     scheduler.setMetronomeLevel(0);
     clock.advance(4000);
     const later = sink.clicks().filter((p) => p.at > clock.t - 3500);

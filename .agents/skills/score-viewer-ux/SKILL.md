@@ -46,11 +46,13 @@ description: >-
 6. **Popup d'import PDF compacte (`src/components/PdfImportModal.tsx`)**
    - Largeur compacte (`470px`), explications regroupées dans des info-bulles (`HelpCircle`), zéro texte technique envahissant.
 
-7. **Outils de répétition (`src/components/RehearsalBar.tsx`)** dans la barre de transport : vitesse `50–120 %`, *Métronome* (icône dédiée `MetronomeIcon`, menu ▾ *Volume du métronome* `0–100 %` partagé avec le décompte, mémorisé dans `whatsthepart_playback_prefs_v1`), *Décompte*, *Boucle* (popover : mesures de début/fin, *Accélérer à chaque passage*, touche `L` : début → fin → arrêt) et *Repères* (repères imprimés `<rehearsal>` + repères nommés enregistrés dans `BookItem.markers`). Popovers en portail `position: fixed; z-index: 9999`.
+7. **Outils de répétition (`src/components/RehearsalBar.tsx`)** dans la barre de transport : vitesse `50–120 %`, *Métronome* (icône dédiée `MetronomeIcon`, menu ▾ : son *Bip / Bois / Tic* et volume `0–100 %`, partagés avec le décompte, mémorisés dans `whatsthepart_playback_prefs_v1`), *Décompte*, *Boucle* (popover : mesures de début/fin, *Accélérer à chaque passage*, touche `L` : début → fin → arrêt) et *Repères* (repères imprimés `<rehearsal>` + repères nommés enregistrés dans `BookItem.markers`). Popovers en portail `position: fixed; z-index: 9999`.
 
-8. **Session & accueil** : `src/services/session.ts` (`localStorage`, clé `whatsthepart_session_v1`) mémorise Book, morceau, position du curseur, Continu/Paginé, panneau latéral, mixeur, vitesse et réglages d'affichage de `ScoreViewer` ; l'application se rouvre dans cet état. Aucune partition de démonstration : sans morceau, écran d'accueil (*Importer un PDF* / *Ouvrir*).
+8. **Mode sombre (toute l'interface)** : bouton lune de la partition → `applyTheme()` pose `<html data-theme="dark">` (appliqué dès `main.tsx`, mémorisé dans la session). Toutes les couleurs passent par les variables de `:root` (dont `--warn-*`, `--danger-*`, `--info-*`, `--staff-*` pour la portée de l'éditeur) redéfinies sous `:root[data-theme="dark"]` ; les pages de papier (partition, PDF original, extraits) sont inversées. **Ne jamais coder une couleur en dur** dans `styles.css` : ajouter une variable et sa valeur sombre.
 
-9. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
+9. **Session & accueil** : `src/services/session.ts` (`localStorage`, clé `whatsthepart_session_v1`) mémorise Book, morceau, position du curseur, Continu/Paginé, panneau latéral, mixeur, vitesse et réglages d'affichage de `ScoreViewer` ; l'application se rouvre dans cet état. Aucune partition de démonstration : sans morceau, écran d'accueil (*Importer un PDF* / *Ouvrir*).
+
+10. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
    - Le pupitre par défaut (`Aucun`, `Soprano`, `Alto`, `Ténor`, `Basse` ou personnalisé) et son mode (`En avant (A)` / `Solo (S)`) sont stockés au niveau de l'application (`localStorage`, clé `whatsthepart_app_prefs_v1`), indépendants des Books, et accessibles depuis la sidebar ou `⌘,`.
 
 ## Validation

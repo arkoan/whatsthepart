@@ -33,6 +33,11 @@ export interface AppSession {
 
 const SESSION_KEY = "whatsthepart_session_v1";
 
+/** Applique le thème clair / sombre à toute l'interface (`<html data-theme="…">`). */
+export function applyTheme(dark: boolean): void {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+
 export function loadSession(): AppSession {
   try {
     const raw = window.localStorage.getItem(SESSION_KEY);

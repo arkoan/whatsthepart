@@ -3,6 +3,13 @@ import { createPortal } from "react-dom";
 import { ChevronDown, Flag, Hourglass, Repeat, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { MetronomeIcon } from "./MetronomeIcon";
 import type { LoopRange, ProgressiveTempo } from "../services/playbackScheduler";
+import type { MetronomeSound } from "../types/choral";
+
+const METRONOME_SOUND_OPTIONS: Array<{ id: MetronomeSound; label: string; hint: string }> = [
+  { id: "beep", label: "Bip", hint: "Bip électronique, net et aigu" },
+  { id: "wood", label: "Bois", hint: "Bloc de bois, chaleureux et bref" },
+  { id: "tick", label: "Tic", hint: "Tic mécanique de métronome à balancier" },
+];
 
 export interface RehearsalMarker {
   label: string;
@@ -18,6 +25,7 @@ export interface RehearsalBarProps {
   metronome: boolean;
   /** Volume des clics (métronome et décompte), 0 à 1. */
   metronomeLevel: number;
+  metronomeSound: MetronomeSound;
   countIn: boolean;
   isCountingIn: boolean;
   loop: LoopRange | null;
@@ -29,6 +37,7 @@ export interface RehearsalBarProps {
   onChangeTempoFactor: (factor: number) => void;
   onToggleMetronome: () => void;
   onChangeMetronomeLevel: (level: number) => void;
+  onChangeMetronomeSound: (sound: MetronomeSound) => void;
   onTestMetronome: () => void;
   onToggleCountIn: () => void;
   onSetLoop: (range: LoopRange | null, progressive: ProgressiveTempo | null) => void;
@@ -102,6 +111,7 @@ export function RehearsalBar({
   effectiveBpm,
   metronome,
   metronomeLevel,
+  metronomeSound,
   countIn,
   isCountingIn,
   loop,
@@ -113,6 +123,7 @@ export function RehearsalBar({
   onChangeTempoFactor,
   onToggleMetronome,
   onChangeMetronomeLevel,
+  onChangeMetronomeSound,
   onTestMetronome,
   onToggleCountIn,
   onSetLoop,
@@ -208,8 +219,8 @@ export function RehearsalBar({
           className={`rehearsal-toggle rehearsal-split-caret ${metronome ? "active" : ""}`}
           onClick={() => setOpenMenu(openMenu === "metronome" ? null : "metronome")}
           aria-expanded={openMenu === "metronome"}
-          aria-label="Volume du métronome"
-          title={`Volume du métronome et du décompte : ${Math.round(metronomeLevel * 100)} %`}
+          aria-label="Son et volume du métronome"
+          title={`Son et volume du métronome et du décompte (${Math.round(metronomeLevel * 100)} %)`}
         >
           <ChevronDown size={12} />
         </button>
@@ -256,7 +267,23 @@ export function RehearsalBar({
 
       {openMenu === "metronome" && (
         <Popover anchor={metronomeGroupRef.current} onClose={() => setOpenMenu(null)}>
-          <div className="rehearsal-popover-title">Volume du métronome</div>
+          <div className="rehearsal-popover-title">Son du métronome</div>
+          <div className="rehearsal-sound-choice" role="radiogroup" aria-label="Son du métronome">
+            {METRONOME_SOUND_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={metronomeSound === opt.id}
+                className={`rehearsal-sound-option ${metronomeSound === opt.id ? "active" : ""}`}
+                onClick={() => onChangeMetronomeSound(opt.id)}
+                title={opt.hint}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="rehearsal-popover-subtitle">Volume</div>
           <div className="rehearsal-row rehearsal-volume">
             {metronomeLevel <= 0.001 ? <VolumeX size={15} /> : <Volume2 size={15} />}
             <input

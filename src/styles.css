@@ -21,6 +21,64 @@
   --ok-color: #16a34a;
   --sheet-bg: #ffffff;
   --sheet-ink: #0f172a;
+  --warn-bg: #fffbeb;
+  --warn-border: #fcd34d;
+  --warn-text: #92400e;
+  --danger-bg: #fef2f2;
+  --danger-border: #fca5a5;
+  --danger-text: #b91c1c;
+  --info-bg: #e0f2fe;
+  --info-text: #0369a1;
+  --overlay-veil: rgba(255, 255, 255, 0.78);
+  --staff-bg: #ffffff;
+  --staff-ink: #0f172a;
+  --staff-ink-soft: #475569;
+  --staff-line: #94a3b8;
+}
+
+/* Mode sombre : toute l'interface (activé par le bouton lune de la partition, mémorisé). */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #0e1613;
+  --bg-surface: #151f1b;
+  --bg-elevated: #1b2823;
+  --bg-subtle: #121b17;
+  --border: #2a3b34;
+  --border-strong: #3b5248;
+  --text-primary: #e2eee7;
+  --text-muted: #94ab9f;
+  --accent: #10b981;
+  --accent-strong: #34d399;
+  --accent-soft: #10342a;
+  --accent-border: #1d6a51;
+  --focus-color: #34d399;
+  --focus-soft: #12392d;
+  --solo-color: #f59e0b;
+  --solo-soft: #3a2b0d;
+  --mute-color: #f87171;
+  --mute-soft: #3b1b1b;
+  --ok-color: #22c55e;
+  --warn-bg: #33270d;
+  --warn-border: #7a5a14;
+  --warn-text: #fbbf24;
+  --danger-bg: #3a1717;
+  --danger-border: #7f2a2a;
+  --danger-text: #fca5a5;
+  --info-bg: #0f2a3a;
+  --info-text: #7dd3fc;
+  --overlay-veil: rgba(14, 22, 19, 0.78);
+  --staff-bg: #151f1b;
+  --staff-ink: #e2eee7;
+  --staff-ink-soft: #a7bcb1;
+  --staff-line: #5d7369;
+}
+
+/* En mode sombre, les pages de papier (partition, PDF original, extraits) sont inversées. */
+:root[data-theme="dark"] .verovio-page-sheet,
+:root[data-theme="dark"] .raster-page-card img,
+:root[data-theme="dark"] .omr-preview-card img,
+:root[data-theme="dark"] .repair-crop-frame img {
+  filter: invert(0.92) hue-rotate(180deg);
 }
 
 * {
@@ -233,8 +291,8 @@ select {
 }
 
 .compact-mixer-row.mode-solo {
-  border-color: #fcd34d;
-  background: #fffbeb;
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
 }
 
 .compact-mixer-row.mode-focus {
@@ -830,7 +888,7 @@ select {
 }
 
 .btn-chord:hover {
-  background: #d1fae5;
+  background: var(--focus-soft);
 }
 
 .touch-mode-switch {
@@ -1014,7 +1072,7 @@ select {
 
 .icon-btn-xs.danger:hover:not(:disabled) {
   background: var(--mute-soft);
-  border-color: #fca5a5;
+  border-color: var(--danger-border);
   color: var(--mute-color);
 }
 
@@ -1225,9 +1283,9 @@ select {
 }
 
 .score-state-card.error {
-  border-color: #fca5a5;
-  background: #fef2f2;
-  color: #b91c1c;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
 }
 
 .verovio-pages-stack {
@@ -1246,10 +1304,6 @@ select {
   padding: 8px;
   user-select: none;
   touch-action: manipulation;
-}
-
-.verovio-page-sheet.dark-stand {
-  filter: invert(0.92) hue-rotate(180deg);
 }
 
 /* Conteneur du SVG Verovio : repère exact 0..100 % pour le curseur rouge invariant au zoom */
@@ -1502,7 +1556,7 @@ select {
 }
 
 .status-dismiss:hover {
-  background: #d1fae5;
+  background: var(--focus-soft);
 }
 
 /* ---------------- Modales (Import PDF & Réanalyse 500 DPI) ---------------- */
@@ -1683,7 +1737,7 @@ select {
 
 .model-pill.missing {
   background: var(--solo-soft);
-  color: #b45309;
+  color: var(--warn-text);
 }
 
 .omr-actions-row {
@@ -1725,17 +1779,17 @@ select {
   gap: 7px;
   padding: 7px 10px;
   border-radius: 6px;
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  color: #92400e;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
   font-size: 0.76rem;
   line-height: 1.35;
 }
 
 .omr-warning-box.error {
-  background: #fef2f2;
-  border-color: #fca5a5;
-  color: #b91c1c;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 .omr-result-box {
@@ -2065,7 +2119,7 @@ select {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  background: rgba(255, 255, 255, 0.78);
+  background: var(--overlay-veil);
   color: var(--accent-strong);
   font-size: 0.78rem;
   font-weight: 600;
@@ -2177,13 +2231,13 @@ select {
 }
 
 .confidence-pill.mid {
-  background: #e0f2fe;
-  color: #0369a1;
+  background: var(--info-bg);
+  color: var(--info-text);
 }
 
 .confidence-pill.low {
   background: var(--solo-soft);
-  color: #b45309;
+  color: var(--warn-text);
 }
 
 .repair-candidate-actions {
@@ -2213,7 +2267,7 @@ select {
 
 .rhythm-badge.warn {
   background: var(--solo-soft);
-  color: #b45309;
+  color: var(--warn-text);
 }
 
 .repair-editor-toolbar {
@@ -2329,7 +2383,7 @@ select {
 }
 
 .repair-pitch-display:hover {
-  background: #d1fae5;
+  background: var(--focus-soft);
 }
 
 .repair-duration-row {
@@ -2379,7 +2433,7 @@ select {
 
 .repair-mini-btn.danger:hover {
   background: var(--mute-soft);
-  border-color: #fca5a5;
+  border-color: var(--danger-border);
   color: var(--mute-color);
 }
 
@@ -2453,7 +2507,7 @@ select {
   width: 100%;
   height: 4px;
   border-radius: 999px;
-  background: #d1fae5;
+  background: var(--focus-soft);
   overflow: hidden;
 }
 
@@ -2748,7 +2802,7 @@ select {
 }
 
 .interactive-staff-wrap {
-  background: #ffffff;
+  background: var(--staff-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 6px 8px 4px;
@@ -2782,18 +2836,18 @@ select {
 }
 
 .staff-grid-line {
-  stroke: #94a3b8;
+  stroke: var(--staff-line);
   stroke-width: 1.25;
 }
 
 .staff-barline {
-  stroke: #475569;
+  stroke: var(--staff-ink-soft);
   stroke-width: 1.8;
 }
 
 .staff-clef-glyph {
   font-size: 46px;
-  fill: #1e293b;
+  fill: var(--staff-ink);
   font-family: "Bravura", "Apple Symbols", "Segoe UI Symbol", serif;
   pointer-events: none;
 }
@@ -2801,13 +2855,13 @@ select {
 .staff-clef-8 {
   font-size: 11px;
   font-weight: 700;
-  fill: #334155;
+  fill: var(--staff-ink-soft);
   pointer-events: none;
 }
 
 .staff-key-glyph {
   font-size: 19px;
-  fill: #1e293b;
+  fill: var(--staff-ink);
   font-family: "Apple Symbols", "Segoe UI Symbol", serif;
   pointer-events: none;
 }
@@ -2815,7 +2869,7 @@ select {
 .staff-time-glyph {
   font-size: 22px;
   font-weight: 800;
-  fill: #1e293b;
+  fill: var(--staff-ink);
   font-family: Georgia, "Times New Roman", serif;
   pointer-events: none;
 }
@@ -2851,35 +2905,35 @@ select {
 }
 
 .staff-ledger-line {
-  stroke: #475569;
+  stroke: var(--staff-ink-soft);
   stroke-width: 1.4;
 }
 
 .staff-accidental-glyph {
   font-size: 18px;
   font-weight: 700;
-  fill: #0f172a;
+  fill: var(--staff-ink);
 }
 
 .staff-stem-line {
-  stroke: #0f172a;
+  stroke: var(--staff-ink);
   stroke-width: 1.8;
 }
 
 .staff-flag-path {
   fill: none;
-  stroke: #0f172a;
+  stroke: var(--staff-ink);
   stroke-width: 2;
   stroke-linecap: round;
 }
 
 .staff-note-fill {
-  fill: #0f172a;
+  fill: var(--staff-ink);
 }
 
 .staff-note-hollow {
-  fill: #ffffff;
-  stroke: #0f172a;
+  fill: var(--staff-bg);
+  stroke: var(--staff-ink);
   stroke-width: 2.2;
 }
 
@@ -2907,7 +2961,7 @@ select {
 
 .staff-rest-glyph {
   font-size: 32px;
-  fill: #334155;
+  fill: var(--staff-ink-soft);
   font-family: "Bravura", "Apple Symbols", "Segoe UI Symbol", serif;
 }
 
@@ -2923,7 +2977,7 @@ select {
 
 .staff-tie-arc {
   fill: none;
-  stroke: #0f172a;
+  stroke: var(--staff-ink);
   stroke-width: 1.7;
   stroke-linecap: round;
 }
@@ -3345,4 +3399,33 @@ select {
   color: var(--text-muted);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
+}
+
+/* Choix du son du métronome */
+.rehearsal-sound-choice {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.rehearsal-sound-option {
+  flex: 1;
+  padding: 5px 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.rehearsal-sound-option.active {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.rehearsal-popover-subtitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 4px;
 }

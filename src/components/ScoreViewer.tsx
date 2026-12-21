@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { loadSession, saveSession } from "../services/session";
+import { applyTheme, loadSession, saveSession } from "../services/session";
 import {
   ChevronLeft,
   ChevronRight,
@@ -201,6 +201,11 @@ export function ScoreViewer({
       },
     });
   }, [verovioZoom, rasterZoom, syncSplitScroll, darkStandMode, rasterMode, overlayOpacity, overlayScale]);
+
+  // Le mode sombre s'applique à toute l'interface (et inverse les pages de papier).
+  useEffect(() => {
+    applyTheme(darkStandMode);
+  }, [darkStandMode]);
 
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const rasterPageImgRefs = useRef<Map<number, HTMLImageElement | null>>(
@@ -1031,7 +1036,7 @@ export function ScoreViewer({
             ref={(el) => {
               pageRefs.current[pageIdx] = el;
             }}
-            className={`verovio-page-sheet ${darkStandMode ? "dark-stand" : ""}`}
+            className="verovio-page-sheet"
             onPointerDown={handleSvgPointerDown}
             onDoubleClick={handleSvgDoubleClick}
             onContextMenu={handleSvgContextMenu}
@@ -1235,8 +1240,8 @@ export function ScoreViewer({
                 type="button"
                 className="icon-btn"
                 onClick={() => setDarkStandMode((d) => !d)}
-                title="Basculer le mode pupitre sombre"
-                aria-label="Mode pupitre sombre"
+                title={darkStandMode ? "Revenir au mode clair" : "Mode sombre (toute l'interface)"}
+                aria-label={darkStandMode ? "Mode clair" : "Mode sombre"}
               >
                 {darkStandMode ? <Sun size={15} /> : <Moon size={15} />}
               </button>
@@ -1423,8 +1428,8 @@ export function ScoreViewer({
                   type="button"
                   className="icon-btn"
                   onClick={() => setDarkStandMode((d) => !d)}
-                  title="Basculer le mode pupitre sombre"
-                  aria-label="Mode pupitre sombre"
+                  title={darkStandMode ? "Revenir au mode clair" : "Mode sombre (toute l'interface)"}
+                  aria-label={darkStandMode ? "Mode clair" : "Mode sombre"}
                 >
                   {darkStandMode ? <Sun size={14} /> : <Moon size={14} />}
                 </button>

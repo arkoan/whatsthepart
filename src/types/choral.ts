@@ -370,4 +370,9 @@ export interface PlaybackEvent {
   accent?: boolean;
   /** Niveau sonore d'un clic (0 à 1). */
   level?: number;
+  /** Son du clic. */
+  sound?: MetronomeSound;
 }
+
+/** Sons de métronome : bip électronique, bloc de bois, tic mécanique. */
+export type MetronomeSound = "beep" | "wood" | "tick";

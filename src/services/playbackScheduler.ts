@@ -1,4 +1,4 @@
-import type { NoteEntry, PlaybackEvent } from "../types/choral";
+import type { MetronomeSound, NoteEntry, PlaybackEvent } from "../types/choral";
 import {
   buildLoopTimeline,
   buildPerformanceTimeline,
@@ -87,6 +87,7 @@ export class PlaybackScheduler {
   private metronome = false;
   /** Niveau sonore des clics (métronome et décompte), 0 à 1. */
   private clickLevel = 0.7;
+  private clickSound: MetronomeSound = "beep";
   private running = false;
   private anchor: Anchor = { perf: 0, timeMs: 0, rate: 90 / 60_000 };
   /** Ancre du passage précédent d'une boucle (affichage du curseur jusqu'au point de bouclage). */
@@ -176,6 +177,16 @@ export class PlaybackScheduler {
     const l = Math.max(0, Math.min(1, level));
     if (Math.abs(l - this.clickLevel) < EPS) return;
     this.clickLevel = l;
+    if (this.metronome || this.countIn) this.reschedule();
+  }
+
+  get metronomeSound(): MetronomeSound {
+    return this.clickSound;
+  }
+
+  setMetronomeSound(sound: MetronomeSound): void {
+    if (sound === this.clickSound) return;
+    this.clickSound = sound;
     if (this.metronome || this.countIn) this.reschedule();
   }
 
@@ -428,7 +439,13 @@ export class PlaybackScheduler {
     if (this.countIn) {
       for (const c of this.countIn.clicks) {
         if (c.perf >= p0 - EPS && c.perf < p1 - EPS) {
-          out.push({ kind: "click", delay_ms: delayFor(c.perf), accent: c.accent, level: this.clickLevel });
+          out.push({
+            kind: "click",
+            delay_ms: delayFor(c.perf),
+            accent: c.accent,
+            level: this.clickLevel,
+            sound: this.clickSound,
+          });
         }
       }
     }
@@ -471,7 +488,13 @@ export class PlaybackScheduler {
         for (const c of clicks) {
           const perf = seg.perfStart + c.offset;
           if (perf >= lo - EPS && perf < p1 - EPS) {
-            out.push({ kind: "click", delay_ms: delayFor(perf), accent: c.accent, level: this.clickLevel });
+            out.push({
+              kind: "click",
+              delay_ms: delayFor(perf),
+              accent: c.accent,
+              level: this.clickLevel,
+              sound: this.clickSound,
+            });
           }
         }
       }

@@ -82,6 +82,7 @@ pub enum TimedAction {
         accent: bool,
         /// Niveau sonore `0.0..=1.0`.
         level: f32,
+        sound: ClickSound,
     },
 }
 
@@ -125,11 +126,40 @@ impl AudioClock {
     }
 }
 
-/// Clic de métronome synthétisé (indépendant du SoundFont) : sinusoïde brève à décroissance rapide.
+/// Timbre du métronome (synthétisé, indépendant du SoundFont).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClickSound {
+    /// Bip électronique (sinusoïde brève).
+    #[default]
+    Beep,
+    /// Bloc de bois (partiels inharmoniques, très bref).
+    Wood,
+    /// Tic mécanique (souffle bref).
+    Tick,
+}
+
+impl ClickSound {
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("wood") => Self::Wood,
+            Some("tick") => Self::Tick,
+            _ => Self::Beep,
+        }
+    }
+}
+
+/// Clic de métronome synthétisé : 1 ou 2 partiels + part de bruit, décroissance exponentielle.
 #[derive(Debug, Clone, Copy)]
 struct ClickVoice {
     phase: f32,
     phase_inc: f32,
+    phase2: f32,
+    phase_inc2: f32,
+    /// Poids du 2e partiel.
+    mix2: f32,
+    /// Part de bruit (0 = son pur, 1 = souffle).
+    noise: f32,
+    rng: u32,
     amp: f32,
     decay: f32,
     remaining: u32,
@@ -330,6 +360,7 @@ impl AudioEngine {
                     action: TimedAction::Click {
                         accent: ev.accent,
                         level: ev.level.unwrap_or(1.0).clamp(0.0, 1.0),
+                        sound: ClickSound::from_name(ev.sound.as_deref()),
                     },
                 }),
                 _ => {
@@ -975,17 +1006,27 @@ impl AudioCallbackState {
         }
     }
 
-    fn start_click(&mut self, accent: bool, level: f32) {
+    fn start_click(&mut self, accent: bool, level: f32, sound: ClickSound) {
         if level <= 0.001 {
             return;
         }
         let sr = self.sample_rate.max(8000) as f32;
-        let freq = if accent { 2093.0 } else { 1568.0 }; // Do7 / Sol6
+        // (fréquence, 2e partiel ×, poids du 2e partiel, part de bruit, constante de temps en s)
+        let (freq, ratio2, mix2, noise, tau) = match sound {
+            ClickSound::Beep => (if accent { 2093.0 } else { 1568.0 }, 1.0, 0.0, 0.0, 0.012),
+            ClickSound::Wood => (if accent { 1320.0 } else { 990.0 }, 1.58, 0.55, 0.12, 0.007),
+            ClickSound::Tick => (if accent { 3400.0 } else { 2600.0 }, 1.0, 0.0, 0.8, 0.0035),
+        };
         let voice = ClickVoice {
             phase: 0.0,
             phase_inc: TAU * freq / sr,
+            phase2: 0.0,
+            phase_inc2: TAU * freq * ratio2 / sr,
+            mix2,
+            noise,
+            rng: 0x9E37_79B9 ^ (self.frame_clock as u32),
             amp: CLICK_LEVEL * level * if accent { 1.0 } else { 0.72 },
-            decay: (-1.0 / (0.012 * sr)).exp(),
+            decay: (-1.0 / (tau * sr)).exp(),
             remaining: (0.06 * sr) as u32,
         };
         if self.clicks.len() >= MAX_CLICK_VOICES {
@@ -1013,7 +1054,7 @@ impl AudioCallbackState {
                     velocity,
                     duration_frames,
                 } => self.note_on_now(channel, key, velocity, Some(duration_frames)),
-                TimedAction::Click { accent, level } => self.start_click(accent, level),
+                TimedAction::Click { accent, level, sound } => self.start_click(accent, level, sound),
             }
         }
         self.pending.drain(..due);
@@ -1026,12 +1067,23 @@ impl AudioCallbackState {
         for click in &mut self.clicks {
             let n = frames.min(click.remaining as usize);
             for i in 0..n {
-                let v = click.phase.sin() * click.amp;
+                let tone =
+                    (click.phase.sin() + click.mix2 * click.phase2.sin()) / (1.0 + click.mix2);
+                // Bruit blanc (générateur xorshift, sans allocation).
+                click.rng ^= click.rng << 13;
+                click.rng ^= click.rng >> 17;
+                click.rng ^= click.rng << 5;
+                let white = (click.rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                let v = (tone * (1.0 - click.noise) + white * click.noise) * click.amp;
                 self.left_chunk[i] += v;
                 self.right_chunk[i] += v;
                 click.phase += click.phase_inc;
                 if click.phase > TAU {
                     click.phase -= TAU;
+                }
+                click.phase2 += click.phase_inc2;
+                if click.phase2 > TAU {
+                    click.phase2 -= TAU;
                 }
                 click.amp *= click.decay;
             }
@@ -1307,7 +1359,7 @@ mod tests {
         // Clic à l'échantillon 1000, note à l'échantillon 1700 (au milieu du 4e tampon de 512).
         tx.send(AudioCommand::Schedule(vec![
             TimedEvent { at_frame: 1700, action: TimedAction::NoteOn { channel: 0, key: 69, velocity: 100, duration_frames: 4800 } },
-            TimedEvent { at_frame: 1000, action: TimedAction::Click { accent: true, level: 1.0 } },
+            TimedEvent { at_frame: 1000, action: TimedAction::Click { accent: true, level: 1.0, sound: ClickSound::Beep } },
         ]))
         .unwrap();
         let mut signal = Vec::new();
@@ -1325,13 +1377,42 @@ mod tests {
         let mut quiet = AudioCallbackState::new(rx2, 48_000, 2);
         tx2.send(AudioCommand::Schedule(vec![TimedEvent {
             at_frame: 2000,
-            action: TimedAction::Click { accent: false, level: 1.0 },
+            action: TimedAction::Click { accent: false, level: 1.0, sound: ClickSound::Beep },
         }]))
         .unwrap();
         render_mono(&mut quiet, 512);
         tx2.send(AudioCommand::ClearScheduled).unwrap();
         let rest: Vec<f32> = (0..6).flat_map(|_| render_mono(&mut quiet, 512)).collect();
         assert!(rest.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn metronome_sounds_are_distinct_and_respect_level() {
+        let render_click = |sound: ClickSound, level: f32| -> Vec<f32> {
+            let (tx, rx) = mpsc::channel();
+            let mut state = AudioCallbackState::new(rx, 48_000, 2);
+            tx.send(AudioCommand::Schedule(vec![TimedEvent {
+                at_frame: 0,
+                action: TimedAction::Click { accent: true, level, sound },
+            }]))
+            .unwrap();
+            render_mono(&mut state, 2048)
+        };
+        let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        // Passages par zéro : très nombreux pour le tic (souffle), modérés pour le bois.
+        let crossings = |v: &[f32]| v.windows(2).filter(|w| (w[0] > 0.0) != (w[1] > 0.0)).count();
+        let beep = render_click(ClickSound::Beep, 1.0);
+        let wood = render_click(ClickSound::Wood, 1.0);
+        let tick = render_click(ClickSound::Tick, 1.0);
+        assert!(energy(&beep) > 0.0 && energy(&wood) > 0.0 && energy(&tick) > 0.0);
+        // Le bois et le tic sont nettement plus brefs que le bip.
+        assert!(energy(&wood[600..]) < energy(&beep[600..]) * 0.5);
+        assert!(energy(&tick[400..]) < energy(&beep[400..]) * 0.2);
+        assert!(crossings(&tick[..300]) > crossings(&beep[..300]));
+        // Le niveau sonore module l'amplitude ; 0 = muet.
+        let quiet = render_click(ClickSound::Wood, 0.25);
+        assert!((energy(&quiet) / energy(&wood) - 0.0625).abs() < 0.01);
+        assert!(energy(&render_click(ClickSound::Tick, 0.0)) == 0.0);
     }
 
     #[test]

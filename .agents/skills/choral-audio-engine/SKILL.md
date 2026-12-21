@@ -39,7 +39,7 @@ L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `ru
    - **Jamais de note déclenchée depuis le rendu React.** Toutes les `25 ms`, `PlaybackScheduler` envoie les notes et clics des `150 ms` suivantes via `PlatformAdapter.schedulePlaybackEvents` (délais relatifs) ; `clearScheduledPlayback` annule le futur lors d'un changement de tempo, d'un déplacement ou d'une boucle.
    - Natif : `AudioCommand::Schedule` → file `pending` triée par échantillon absolu, rendu découpé à l'échantillon exact (`fire_due_events`), horloge partagée `AudioClock` (atomiques, sans verrou ni allocation dans le callback), marge `SCHEDULE_SAFETY_MS = 12`.
    - Web : voix planifiées sur `AudioContext.currentTime` (`scheduleVoiceAt`, `scheduleClickAt`).
-   - **Métronome / décompte** : clics synthétisés (Do7 accentué / Sol6), indépendants du SoundFont ; battue composée en `6/8`, `9/8`, `12/8` ; levées alignées sur la fin de mesure.
+   - **Métronome / décompte** : clics synthétisés indépendants du SoundFont, 3 sons (`ClickSound` : *Bip* sinusoïde Do7/Sol6, *Bois* 2 partiels inharmoniques, *Tic* souffle bref), niveau `PlaybackEvent.level` ; battue composée en `6/8`, `9/8`, `12/8` ; levées alignées sur la fin de mesure.
    - **Frise d'exécution (`src/services/performance.ts`)** : reprises, voltas, D.C./D.S./Coda/Fine dépliés ; *temps partition* (curseur) ≠ *temps d'exécution*. Verovio déplie déjà les reprises dans `renderToTimemap` : la durée d'une mesure vient de sa 1re occurrence (`measureDurationById`), jamais du début de la mesure suivante.
    - **Boucle A–B** (`buildLoopTimeline`) avec tempo progressif, **vitesse en %** (`tempoFactor`, sans toucher au tempo enregistré).
 
