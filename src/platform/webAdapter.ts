@@ -909,12 +909,70 @@ function parseWebMeasureFromXml(
           tie_stop: ties.includes("stop"),
           tuplet_actual: validTup ? tAct : null,
           tuplet_normal: validTup ? tNorm : null,
+          lyric: isRest ? null : lyricDisplayFromNote(nEl),
         });
       }
       break;
     }
   }
   return { clef, keyFifths, timeBeats, timeBeatType, events };
+}
+
+// ----------------------------------------------------------------------------
+// Paroles (couplet 1) : forme imprimée `Glo-` / `a_` / `men.` ↔ `<lyric>` MusicXML.
+// Même logique que `src-tauri/src/lyrics.rs` (sans dictionnaire : seuls le tiret et le trait bas
+// finaux sont interprétés, le reste du texte est conservé tel quel).
+// ----------------------------------------------------------------------------
+
+const HYPHEN_CHARS = "-\u2010\u2011\u2012\u2013\u2014";
+
+function isFirstVerseLyric(lyricEl: Element): boolean {
+  const n = lyricEl.getAttribute("number");
+  return n === null || n === "1";
+}
+
+function lyricDisplayFromNote(noteEl: Element): string | null {
+  const lyricEl = Array.from(noteEl.querySelectorAll(":scope > lyric")).find(isFirstVerseLyric);
+  if (!lyricEl) return null;
+  const text = lyricEl.querySelector(":scope > text")?.textContent ?? "";
+  if (!text.trim()) return null;
+  const syllabic = lyricEl.querySelector(":scope > syllabic")?.textContent?.trim();
+  let display = text;
+  if (syllabic === "begin" || syllabic === "middle") display += "-";
+  if (lyricEl.querySelector(":scope > extend")) display += "_";
+  return display;
+}
+
+function parseLyricDisplay(
+  display: string | null | undefined,
+): { text: string; hyphenAfter: boolean; extend: boolean } | null {
+  let text = (display ?? "").trim();
+  let hyphenAfter = false;
+  let extend = false;
+  for (;;) {
+    if (text.endsWith("_")) {
+      extend = true;
+      text = text.slice(0, -1).trimEnd();
+    } else if (Array.from(text).length > 1 && HYPHEN_CHARS.includes(text.slice(-1))) {
+      hyphenAfter = true;
+      while (text && HYPHEN_CHARS.includes(text.slice(-1))) text = text.slice(0, -1);
+      text = text.trimEnd();
+    } else {
+      break;
+    }
+  }
+  while (text && HYPHEN_CHARS.includes(text[0])) text = text.slice(1);
+  text = text.trim();
+  return text ? { text, hyphenAfter, extend } : null;
+}
+
+function syllabicFor(inWord: boolean, hyphenAfter: boolean): string {
+  if (inWord) return hyphenAfter ? "middle" : "end";
+  return hyphenAfter ? "begin" : "single";
+}
+
+function firstVerseLyricsOf(measureEl: Element): Element[] {
+  return Array.from(measureEl.querySelectorAll(":scope > note > lyric")).filter(isFirstVerseLyric);
 }
 
 function replaceWebMeasureInXml(
@@ -1044,6 +1102,20 @@ function replaceWebMeasureInXml(
       }
     }
   }
+
+  // Paroles des notes chantées, réattribuées dans le même ordre après réécriture de la mesure.
+  const isSungNote = (el: Element): boolean =>
+    el.tagName === "note" &&
+    !el.querySelector(":scope > rest, :scope > chord, :scope > grace") &&
+    !el.querySelector(':scope > tie[type="stop"]');
+  // Couplets 2+ conservés tels quels ; le couplet 1 provient de `events[*].lyric`.
+  const previousLyrics: Element[][] = Array.from(targetMeasure.children)
+    .filter(isSungNote)
+    .map((el) =>
+      Array.from(el.querySelectorAll(":scope > lyric"))
+        .filter((l) => !isFirstVerseLyric(l))
+        .map((l) => l.cloneNode(true) as Element),
+    );
 
   for (const child of Array.from(targetMeasure.children)) {
     if (child.tagName === "note" || child.tagName === "backup" || child.tagName === "forward") {
@@ -1211,6 +1283,62 @@ function replaceWebMeasureInXml(
     } else {
       targetMeasure.appendChild(noteEl);
     }
+  }
+
+  // Couplet 1 : syllabique recalculée d'après les tirets et la mesure précédente.
+  let inWord = false;
+  for (let back = 1; back <= 8 && targetIdx - back >= 0; back += 1) {
+    const lyrics = firstVerseLyricsOf(measures[targetIdx - back]);
+    if (lyrics.length > 0) {
+      const syl = lyrics[lyrics.length - 1].querySelector(":scope > syllabic")?.textContent?.trim();
+      inWord = syl === "begin" || syl === "middle";
+      break;
+    }
+  }
+  const mainNotes = Array.from(targetMeasure.children).filter(
+    (el) =>
+      el.tagName === "note" && !el.querySelector(":scope > rest, :scope > chord, :scope > grace"),
+  );
+  const sungEvents = events.filter((ev) => !ev.is_rest && !ev.is_chord);
+  sungEvents.forEach((ev, k) => {
+    const parsed = parseLyricDisplay(ev.lyric);
+    const noteEl = mainNotes[k];
+    if (!parsed || !noteEl) return;
+    const lyricEl = doc.createElement("lyric");
+    lyricEl.setAttribute("number", "1");
+    const sylEl = doc.createElement("syllabic");
+    sylEl.textContent = syllabicFor(inWord, parsed.hyphenAfter);
+    const textEl = doc.createElement("text");
+    textEl.textContent = parsed.text;
+    lyricEl.append(sylEl, textEl);
+    if (parsed.extend) lyricEl.appendChild(doc.createElement("extend"));
+    noteEl.appendChild(lyricEl);
+    inWord = parsed.hyphenAfter;
+  });
+
+  Array.from(targetMeasure.children)
+    .filter(isSungNote)
+    .forEach((noteEl, k) => {
+      for (const lyric of previousLyrics[k] ?? []) {
+        noteEl.appendChild(lyric);
+      }
+    });
+
+  // Un tiret ajouté ou retiré en fin de mesure change le statut de la syllabe suivante.
+  for (let ahead = 1; ahead <= 8 && targetIdx + ahead < measures.length; ahead += 1) {
+    const nextLyric = firstVerseLyricsOf(measures[targetIdx + ahead])[0];
+    if (!nextLyric) continue;
+    let sylEl = nextLyric.querySelector(":scope > syllabic");
+    const cur = sylEl?.textContent?.trim() ?? "single";
+    const wanted = syllabicFor(inWord, cur === "begin" || cur === "middle");
+    if (wanted !== cur) {
+      if (!sylEl) {
+        sylEl = doc.createElement("syllabic");
+        nextLyric.insertBefore(sylEl, nextLyric.firstChild);
+      }
+      sylEl.textContent = wanted;
+    }
+    break;
   }
 
   // Synchronise les liaisons inter-mesures (`M` -> `M+1` et `M` -> `M-1`) en mode Web PWA.

@@ -42,11 +42,21 @@ Tout le pipeline PDF → MusicXML s'exécute **100 % en local et hors ligne** en
    - `verify_and_correct_note_pitches_from_pixels` : recale les hauteurs et rondes sur les pixels réels de la portée.
    - Chaque mesure de chaque voix est indexée dans `omr_map.json` (avec fallback ancré `resolve_measure_location_in_map` pour les archives plus anciennes).
 
+5. **Paroles depuis la couche texte des PDF numériques (`src-tauri/src/lyrics.rs`)**
+   - `extract_page_text_tokens` : mots positionnés via la chasse réelle des glyphes (`/Widths`, `/W` CID, sinon estimation), `Tc`/`Tw`/`Tz`, crénages `TJ` et avance de la matrice de texte après chaque `Tj`.
+   - `collect_staff_lyric_lines` : texte sous chaque portée (bande bornée par la portée suivante, resserrée à `8u` sous la dernière portée de la page). **Une seule ligne de paroles par portée** : la plus haute dont la majorité des syllabes tombe sous des notes (les bas de page, copyright et consignes sont ignorés). Les indications en italique (`cresc.`, `rit.`…) sont écartées.
+   - **Aucun dictionnaire** : le texte est conservé tel qu'imprimé ; seuls les tirets de coupe en bord de mot (`glo-`, `-`) et les prolongations (`a___`) deviennent `<syllabic>` / `<extend/>`. Les tirets et prolongations **dessinés en traits** (MuseScore) sont détectés sur le raster (`detect_drawn_hyphens_and_extenders`).
+   - `build_staff_slots` : abscisse des notes = têtes détectées (`detect_filled/hollow/whole_noteheads_in_span`), sinon estimation rythmique ; `monotone_align_by` associe les syllabes aux notes (ordre préservé, notes de mélisme laissées libres).
+   - **Édition dans l'éditeur de mesure** : `EditableMeasureEvent.lyric` porte la syllabe du couplet 1 sous forme imprimée (`Glo-`, `a_`, `men.`), lue par `lyric_display_from_note_xml` et réécrite par `write_event_lyrics_into_measure` ; la syllabique est recalculée d'après les tirets et la mesure précédente (`in_word_before_measure`), puis la mesure suivante est recalée (`resync_following_syllabic`). Les couplets 2+ sont conservés (`carry_over_measure_lyrics`). Logique miroir dans `webAdapter.ts`.
+
 ## Validation
 
 ```bash
 cd src-tauri
 cargo test --lib omr::tests
+cargo test --lib lyrics::tests
+# Banc paroles sur vrais PDF (lent, modèles requis) :
+LYRICS_PDF_DIR=… LYRICS_MODELS_DIR=… cargo test --release --lib real_pdf_lyrics -- --ignored --nocapture
 # Banc synthétique de précision MusicXML -> PDF -> OMR (optionnel, lent) :
 cargo test --lib benchmark_choral_stress_suite_clean_and_scanned -- --ignored --nocapture
 ```

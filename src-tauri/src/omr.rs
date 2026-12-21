@@ -74,6 +74,8 @@ pub struct RasterizedPage {
     pub staves: Vec<DetectedStaff>,
     pub staff_labels: Vec<Option<String>>,
     pub staff_time_sigs: Vec<Option<(u8, u8)>>,
+    /// Texte vectoriel du PDF (hors polices musicales), positionné en pixels raster.
+    pub text_tokens: Vec<crate::lyrics::PageTextToken>,
     pub systems: Vec<Vec<usize>>,
     pub systems_detected: usize,
     pub preview_data_url: String,
@@ -1185,10 +1187,24 @@ where
         build_omr_measure_map_from_pages(&rasterized_pages, &parts)
     };
 
+    // Paroles lues dans la couche texte du PDF (PDF numériques) et placées sous les notes.
+    let (musicxml_with_lyrics, lyrics_report) = if recognition.used_onnx_recognition {
+        crate::lyrics::apply_pdf_lyrics_to_musicxml(
+            &recognition.musicxml,
+            &rasterized_pages,
+            &omr_map,
+        )
+    } else {
+        (
+            recognition.musicxml.clone(),
+            crate::lyrics::LyricsImportReport::default(),
+        )
+    };
+
     save_project_full(
         &choral_path,
         &meta,
-        Some(&recognition.musicxml),
+        Some(&musicxml_with_lyrics),
         Some(&pdf_bytes),
         Some(&omr_map),
     )?;
@@ -1223,7 +1239,7 @@ where
         percent: 100,
         message: if recognition.used_onnx_recognition {
             format!(
-                "Reconnaissance terminée en {:.1} s ({} workers) : {} note(s), ♩ = {} BPM{}.",
+                "Reconnaissance terminée en {:.1} s ({} workers) : {} note(s), ♩ = {} BPM{}{}.",
                 elapsed_ms as f64 / 1000.0,
                 hardware.planned_workers,
                 recognition.recognized_notes,
@@ -1232,6 +1248,14 @@ where
                     " (lu sur le PDF)"
                 } else {
                     " (par défaut)"
+                },
+                if lyrics_report.syllables_placed > 0 {
+                    format!(
+                        ", paroles : {} syllabe(s) sur {} pupitre(s)",
+                        lyrics_report.syllables_placed, lyrics_report.parts_with_lyrics
+                    )
+                } else {
+                    String::new()
                 }
             )
         } else {
@@ -1263,40 +1287,74 @@ struct PdfFontDecoder {
     cmap: HashMap<u16, String>,
     code_bytes: usize,
     is_music_font: bool,
+    is_italic: bool,
+    /// Largeurs de glyphes en 1/1000 d'em (`/Widths` des polices simples, `/W` des polices CID).
+    widths: HashMap<u16, f32>,
+    /// Largeur par défaut (`/DW` des polices CID), sinon estimation typographique.
+    default_width: Option<f32>,
+}
+
+/// Glyphe décodé : texte Unicode, largeur en 1/1000 d'em, et indicateur d'espace mono-octet
+/// (code `32`, seul concerné par l'espacement de mots `Tw`).
+struct DecodedGlyph {
+    text: String,
+    width_units: f32,
+    is_word_space: bool,
+}
+
+/// Estimation de chasse (1/1000 d'em, proche d'Helvetica/Times) pour les polices standard sans `/Widths`.
+fn estimate_glyph_width_units(text: &str) -> f32 {
+    let Some(ch) = text.chars().next() else {
+        return 500.0;
+    };
+    match ch {
+        ' ' => 278.0,
+        '-' | '\u{2010}' | '\u{2011}' => 333.0,
+        '\u{2013}' => 556.0,
+        '\u{2014}' => 1000.0,
+        'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | '\u{2019}' => 278.0,
+        't' | 'f' | 'r' => 333.0,
+        'm' | 'M' | 'W' => 833.0,
+        'w' => 722.0,
+        c if c.is_ascii_digit() => 556.0,
+        c if c.is_uppercase() => 667.0,
+        _ => 540.0,
+    }
 }
 
 impl PdfFontDecoder {
-    fn decode(&self, raw: &[u8]) -> String {
-        if self.cmap.is_empty() {
-            return raw
-                .iter()
-                .map(|&b| {
-                    if (0x20..=0x7E).contains(&b) {
-                        b as char
-                    } else {
-                        ' '
-                    }
-                })
-                .collect();
-        }
-        let mut out = String::new();
+    /// Décode les codes bruts glyphe par glyphe en conservant leur chasse (pour positionner
+    /// précisément chaque mot / syllabe d'une même chaîne `Tj` / `TJ`).
+    fn decode_glyphs(&self, raw: &[u8]) -> Vec<DecodedGlyph> {
+        let mut out = Vec::new();
         let mut i = 0usize;
         while i < raw.len() {
-            if self.code_bytes >= 2 && i + 1 < raw.len() {
-                let code = u16::from_be_bytes([raw[i], raw[i + 1]]);
-                if let Some(s) = self.cmap.get(&code) {
-                    out.push_str(s);
-                    i += 2;
-                    continue;
-                }
-            }
-            let code1 = raw[i] as u16;
-            if let Some(s) = self.cmap.get(&code1) {
-                out.push_str(s);
-            } else if (0x20..=0x7E).contains(&raw[i]) {
-                out.push(raw[i] as char);
-            }
-            i += 1;
+            let (code, len) = if self.code_bytes >= 2 && i + 1 < raw.len() {
+                (u16::from_be_bytes([raw[i], raw[i + 1]]), 2usize)
+            } else {
+                (raw[i] as u16, 1usize)
+            };
+            let text = if let Some(s) = self.cmap.get(&code) {
+                s.clone()
+            } else if len == 1 && (0x20..=0x7E).contains(&raw[i]) {
+                (raw[i] as char).to_string()
+            } else if len == 1 && self.cmap.is_empty() {
+                " ".to_string()
+            } else {
+                String::new()
+            };
+            let width_units = self
+                .widths
+                .get(&code)
+                .copied()
+                .or(self.default_width)
+                .unwrap_or_else(|| estimate_glyph_width_units(&text));
+            out.push(DecodedGlyph {
+                is_word_space: len == 1 && code == 32,
+                text,
+                width_units,
+            });
+            i += len;
         }
         out
     }
@@ -1444,12 +1502,58 @@ fn apply_affine_2d(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
+/// Fragment de texte (non vectoriel musical) extrait d'un flux de contenu PDF.
+/// Coordonnées en points PDF, origine en haut à gauche (`y_from_top` = ligne de base).
 #[derive(Debug, Clone)]
-struct PdfTextSpan {
-    x: f32,
-    y_from_top: f32,
-    text: String,
-    is_music_font: bool,
+pub(crate) struct PdfTextSpan {
+    pub(crate) x: f32,
+    pub(crate) y_from_top: f32,
+    pub(crate) text: String,
+    pub(crate) is_music_font: bool,
+    pub(crate) is_italic: bool,
+    /// Corps effectif en points page (taille `Tf` × échelle `Tm`·`CTM`).
+    pub(crate) font_size: f32,
+    /// Mots séparés par des espaces, chacun positionné d'après la chasse réelle des glyphes.
+    pub(crate) pieces: Vec<PdfTextPiece>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PdfTextPiece {
+    pub(crate) text: String,
+    pub(crate) x: f32,
+    pub(crate) width: f32,
+}
+
+/// Lit le tableau `/W` d'une police CID : `c [w1 w2 …]` ou `c_first c_last w`.
+fn parse_cid_widths(w_arr: &Array<'_>, widths: &mut HashMap<u16, f32>) {
+    let items: Vec<Object<'_>> = w_arr.filter_iter::<Object<'_>>().collect();
+    let mut i = 0usize;
+    while i < items.len() {
+        let Object::Number(first) = &items[i] else {
+            i += 1;
+            continue;
+        };
+        let first = first.as_i64().clamp(0, u16::MAX as i64) as u16;
+        match items.get(i + 1) {
+            Some(Object::Array(list)) => {
+                for (offset, w) in list.filter_iter::<Number>().enumerate() {
+                    widths.insert(first.saturating_add(offset as u16), w.as_f32());
+                }
+                i += 2;
+            }
+            Some(Object::Number(last)) => {
+                let last = last.as_i64().clamp(0, u16::MAX as i64) as u16;
+                if let Some(Object::Number(w)) = items.get(i + 2) {
+                    let span = last.saturating_sub(first).min(4096);
+                    for offset in 0..=span {
+                        widths.insert(first.saturating_add(offset), w.as_f32());
+                    }
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 fn build_font_decoders(resources: &Resources<'_>) -> HashMap<Vec<u8>, PdfFontDecoder> {
@@ -1480,11 +1584,38 @@ fn build_font_decoders(resources: &Resources<'_>) -> HashMap<Vec<u8>, PdfFontDec
         .iter()
         .any(|kw| base_font.contains(kw));
 
-        let (cmap, code_bytes) = font_dict
+        let (cmap, mut code_bytes) = font_dict
             .get::<Stream<'_>>(b"ToUnicode")
             .and_then(|s| s.decoded_data().ok())
             .map(|d| parse_tounicode_cmap(&d))
             .unwrap_or_default();
+
+        let is_type0 = font_dict
+            .get::<Name<'_>>(b"Subtype")
+            .map(|n| n.as_ref() == b"Type0")
+            .unwrap_or(false);
+        let mut widths: HashMap<u16, f32> = HashMap::new();
+        let mut default_width: Option<f32> = None;
+        if is_type0 {
+            code_bytes = code_bytes.max(2);
+            if let Some(desc) = font_dict
+                .get::<Array<'_>>(b"DescendantFonts")
+                .and_then(|arr| arr.filter_iter::<Dict<'_>>().next())
+            {
+                default_width = Some(desc.get::<Number>(b"DW").map(|n| n.as_f32()).unwrap_or(1000.0));
+                if let Some(w_arr) = desc.get::<Array<'_>>(b"W") {
+                    parse_cid_widths(&w_arr, &mut widths);
+                }
+            }
+        } else if let (Some(first), Some(w_arr)) = (
+            font_dict.get::<Number>(b"FirstChar"),
+            font_dict.get::<Array<'_>>(b"Widths"),
+        ) {
+            let first = first.as_i64().clamp(0, 255) as u16;
+            for (offset, w) in w_arr.filter_iter::<Number>().enumerate() {
+                widths.insert(first.saturating_add(offset as u16), w.as_f32());
+            }
+        }
 
         fonts.insert(
             key.as_ref().to_vec(),
@@ -1492,6 +1623,11 @@ fn build_font_decoders(resources: &Resources<'_>) -> HashMap<Vec<u8>, PdfFontDec
                 cmap,
                 code_bytes,
                 is_music_font,
+                is_italic: ["italic", "oblique", "-it", ",it"]
+                    .iter()
+                    .any(|kw| base_font.contains(kw)),
+                widths,
+                default_width,
             },
         );
     }
@@ -1499,7 +1635,139 @@ fn build_font_decoders(resources: &Resources<'_>) -> HashMap<Vec<u8>, PdfFontDec
     fonts
 }
 
-fn extract_stream_text_spans(
+/// État typographique courant (opérateurs `Tf`, `Tc`, `Tw`, `Tz`).
+#[derive(Clone, Copy)]
+struct PdfTextState {
+    font_size: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+    h_scale: f32,
+}
+
+/// Morceau d'un opérateur d'affichage de texte : chaîne brute ou ajustement `TJ` (1/1000 d'em).
+enum ShowChunk<'s> {
+    Bytes(&'s [u8]),
+    Adjust(f32),
+}
+
+/// Pose une suite de glyphes à partir de la matrice de texte `tm`, la fait avancer de la chasse
+/// totale (sémantique PDF) et ajoute le fragment positionné (découpé en mots) à `spans`.
+#[allow(clippy::too_many_arguments)]
+fn layout_text_show(
+    chunks: &[ShowChunk<'_>],
+    font: Option<&PdfFontDecoder>,
+    ts: PdfTextState,
+    ctm: [f32; 6],
+    tm: &mut [f32; 6],
+    page_h: f32,
+    spans: &mut Vec<PdfTextSpan>,
+) {
+    let trm = mul_affine_2d(ctm, *tm);
+    let size_scale = (trm[2] * trm[2] + trm[3] * trm[3]).sqrt().max(1e-3);
+    let font_size_page = (ts.font_size.abs() * size_scale).max(0.1);
+    let is_music = font.map(|f| f.is_music_font).unwrap_or(false);
+    let is_italic = font.map(|f| f.is_italic).unwrap_or(false);
+    let th = ts.h_scale;
+
+    // Positions en espace texte (avant transformation) de chaque glyphe.
+    let mut cursor = 0.0f32;
+    let mut glyphs: Vec<(String, f32, f32)> = Vec::new(); // (texte, x_debut, avance)
+    for chunk in chunks {
+        match chunk {
+            ShowChunk::Adjust(n) => {
+                let shift = -n / 1000.0 * ts.font_size * th;
+                // Un crénage resserre légèrement deux lettres (valeur positive, < 0,2 em). Un
+                // écartement vers la droite d'au moins 0,1 em, ou tout grand saut, sépare deux mots
+                // ou syllabes posés dans la même chaîne `TJ` (exports MuseScore notamment).
+                if *n <= -100.0 || *n >= 200.0 {
+                    glyphs.push((" ".to_string(), cursor, 0.0));
+                }
+                cursor += shift;
+            }
+            ShowChunk::Bytes(raw) => {
+                let decoded: Vec<DecodedGlyph> = match font {
+                    Some(f) => f.decode_glyphs(raw),
+                    None => raw
+                        .iter()
+                        .map(|&b| {
+                            let text = if (0x20..=0x7E).contains(&b) {
+                                (b as char).to_string()
+                            } else {
+                                " ".to_string()
+                            };
+                            DecodedGlyph {
+                                width_units: estimate_glyph_width_units(&text),
+                                is_word_space: b == 32,
+                                text,
+                            }
+                        })
+                        .collect(),
+                };
+                for g in decoded {
+                    let mut adv = g.width_units / 1000.0 * ts.font_size + ts.char_spacing;
+                    if g.is_word_space {
+                        adv += ts.word_spacing;
+                    }
+                    adv *= th;
+                    glyphs.push((g.text, cursor, adv));
+                    cursor += adv;
+                }
+            }
+        }
+    }
+
+    let to_page = |tx: f32| -> (f32, f32) { apply_affine_2d(trm, tx, 0.0) };
+    let (px0, py0) = to_page(0.0);
+    let text: String = glyphs.iter().map(|g| g.0.as_str()).collect();
+
+    // Découpe en mots positionnés.
+    let mut pieces: Vec<PdfTextPiece> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_x0 = 0.0f32;
+    let mut cur_x1 = 0.0f32;
+    let flush = |cur_text: &mut String, x0: f32, x1: f32, pieces: &mut Vec<PdfTextPiece>| {
+        if !cur_text.trim().is_empty() {
+            let (a, _) = to_page(x0);
+            let (b, _) = to_page(x1);
+            pieces.push(PdfTextPiece {
+                text: cur_text.trim().to_string(),
+                x: a.min(b),
+                width: (b - a).abs(),
+            });
+        }
+        cur_text.clear();
+    };
+    for (g_text, gx, adv) in &glyphs {
+        if g_text.chars().all(char::is_whitespace) {
+            flush(&mut cur_text, cur_x0, cur_x1, &mut pieces);
+            continue;
+        }
+        if cur_text.is_empty() {
+            cur_x0 = *gx;
+        }
+        cur_text.push_str(g_text);
+        cur_x1 = gx + adv;
+    }
+    flush(&mut cur_text, cur_x0, cur_x1, &mut pieces);
+
+    // Avance la matrice de texte de la chasse totale (les `Tj` suivants sans `Td` s'enchaînent).
+    *tm = mul_affine_2d(*tm, [1.0, 0.0, 0.0, 1.0, cursor, 0.0]);
+
+    if text.trim().is_empty() {
+        return;
+    }
+    spans.push(PdfTextSpan {
+        x: px0,
+        y_from_top: (page_h - py0).clamp(0.0, page_h * 1.2),
+        text,
+        is_music_font: is_music,
+        is_italic,
+        font_size: font_size_page,
+        pieces,
+    });
+}
+
+pub(crate) fn extract_stream_text_spans(
     stream_bytes: &[u8],
     resources: &Resources<'_>,
     initial_ctm: [f32; 6],
@@ -1513,37 +1781,27 @@ fn extract_stream_text_spans(
     let fonts = build_font_decoders(resources);
 
     let mut ctm = initial_ctm;
-    let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+    let mut ctm_stack: Vec<([f32; 6], PdfTextState, Vec<u8>)> = Vec::new();
     let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm = tm;
     let mut leading: f32 = 0.0;
     let mut cur_font: Vec<u8> = Vec::new();
-
-    let push_span = |spans: &mut Vec<PdfTextSpan>,
-                     ctm: [f32; 6],
-                     tm: [f32; 6],
-                     text: String,
-                     is_music_font: bool| {
-        if text.trim().is_empty() {
-            return;
-        }
-        let (px, py) = apply_affine_2d(ctm, tm[4], tm[5]);
-        let y_from_top = (page_h - py).clamp(0.0, page_h * 1.2);
-        spans.push(PdfTextSpan {
-            x: px,
-            y_from_top,
-            text,
-            is_music_font,
-        });
+    let mut ts = PdfTextState {
+        font_size: 1.0,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        h_scale: 1.0,
     };
 
     let mut ops = TypedIter::new(stream_bytes);
     while let Some(op) = ops.next() {
         match op {
-            TypedInstruction::SaveState(_) => ctm_stack.push(ctm),
+            TypedInstruction::SaveState(_) => ctm_stack.push((ctm, ts, cur_font.clone())),
             TypedInstruction::RestoreState(_) => {
-                if let Some(prev) = ctm_stack.pop() {
+                if let Some((prev, prev_ts, prev_font)) = ctm_stack.pop() {
                     ctm = prev;
+                    ts = prev_ts;
+                    cur_font = prev_font;
                 }
             }
             TypedInstruction::Transform(t) => {
@@ -1608,7 +1866,11 @@ fn extract_stream_text_spans(
             }
             TypedInstruction::TextFont(tf) => {
                 cur_font = tf.0.as_ref().to_vec();
+                ts.font_size = tf.1.as_f32();
             }
+            TypedInstruction::CharacterSpacing(c) => ts.char_spacing = c.0.as_f32(),
+            TypedInstruction::WordSpacing(w) => ts.word_spacing = w.0.as_f32(),
+            TypedInstruction::HorizontalScaling(h) => ts.h_scale = h.0.as_f32() / 100.0,
             TypedInstruction::SetTextMatrix(m) => {
                 tm = [
                     m.0.as_f32(),
@@ -1634,52 +1896,63 @@ fn extract_stream_text_spans(
                 tm = tlm;
             }
             TypedInstruction::ShowText(st) => {
-                let (decoded, is_music) = fonts
-                    .get(&cur_font)
-                    .map(|f| (f.decode(st.0.as_bytes()), f.is_music_font))
-                    .unwrap_or_else(|| (String::from_utf8_lossy(st.0.as_bytes()).to_string(), false));
-                push_span(spans, ctm, tm, decoded, is_music);
+                layout_text_show(
+                    &[ShowChunk::Bytes(st.0.as_bytes())],
+                    fonts.get(&cur_font),
+                    ts,
+                    ctm,
+                    &mut tm,
+                    page_h,
+                    spans,
+                );
             }
             TypedInstruction::NextLineAndShowText(st) => {
                 tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
                 tm = tlm;
-                let (decoded, is_music) = fonts
-                    .get(&cur_font)
-                    .map(|f| (f.decode(st.0.as_bytes()), f.is_music_font))
-                    .unwrap_or_else(|| (String::from_utf8_lossy(st.0.as_bytes()).to_string(), false));
-                push_span(spans, ctm, tm, decoded, is_music);
+                layout_text_show(
+                    &[ShowChunk::Bytes(st.0.as_bytes())],
+                    fonts.get(&cur_font),
+                    ts,
+                    ctm,
+                    &mut tm,
+                    page_h,
+                    spans,
+                );
             }
             TypedInstruction::ShowTextWithParameters(st) => {
+                ts.word_spacing = st.0.as_f32();
+                ts.char_spacing = st.1.as_f32();
                 tlm = mul_affine_2d(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
                 tm = tlm;
-                let (decoded, is_music) = fonts
-                    .get(&cur_font)
-                    .map(|f| (f.decode(st.2.as_bytes()), f.is_music_font))
-                    .unwrap_or_else(|| (String::from_utf8_lossy(st.2.as_bytes()).to_string(), false));
-                push_span(spans, ctm, tm, decoded, is_music);
+                layout_text_show(
+                    &[ShowChunk::Bytes(st.2.as_bytes())],
+                    fonts.get(&cur_font),
+                    ts,
+                    ctm,
+                    &mut tm,
+                    page_h,
+                    spans,
+                );
             }
             TypedInstruction::ShowTexts(arr) => {
-                let dec = fonts.get(&cur_font);
-                let is_music = dec.map(|f| f.is_music_font).unwrap_or(false);
-                let mut combined = String::new();
-                for obj in arr.0.filter_iter::<Object<'_>>() {
-                    match obj {
-                        Object::String(s) => {
-                            if let Some(f) = dec {
-                                combined.push_str(&f.decode(s.as_bytes()));
-                            } else {
-                                combined.push_str(&String::from_utf8_lossy(s.as_bytes()));
-                            }
-                        }
-                        Object::Number(n) => {
-                            if n.as_f32() < -220.0 && !combined.ends_with(' ') {
-                                combined.push(' ');
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                push_span(spans, ctm, tm, combined, is_music);
+                let objs: Vec<Object<'_>> = arr.0.filter_iter::<Object<'_>>().collect();
+                let chunks: Vec<ShowChunk<'_>> = objs
+                    .iter()
+                    .filter_map(|obj| match obj {
+                        Object::String(s) => Some(ShowChunk::Bytes(s.as_bytes())),
+                        Object::Number(n) => Some(ShowChunk::Adjust(n.as_f32())),
+                        _ => None,
+                    })
+                    .collect();
+                layout_text_show(
+                    &chunks,
+                    fonts.get(&cur_font),
+                    ts,
+                    ctm,
+                    &mut tm,
+                    page_h,
+                    spans,
+                );
             }
             _ => {}
         }
@@ -3362,6 +3635,7 @@ fn rasterize_single_pdf_page<'a>(
     }
     let staff_labels = extract_staff_labels_from_pdf_page(page, &staves, width, height);
     let staff_time_sigs = extract_staff_time_sigs_from_pdf_page(page, &staves, width, height);
+    let text_tokens = crate::lyrics::extract_page_text_tokens(page, width, height);
     let systems_detected = systems.len();
     let preview_data_url =
         render_preview_data_url(&gray, width, height, &staves, PREVIEW_MAX_WIDTH, true)?;
@@ -3375,6 +3649,7 @@ fn rasterize_single_pdf_page<'a>(
         staves,
         staff_labels,
         staff_time_sigs,
+        text_tokens,
         systems,
         systems_detected,
         preview_data_url,
@@ -9402,7 +9677,7 @@ fn has_ledger_line_support(
 /// Détecte toutes les têtes de notes blanches (`note_2`, ovales creux munis d'une hampe) dans la
 /// tranche horizontale `[x0..x1]` d'une portée monophonique, en excluant les abscisses déjà occupées
 /// par des têtes de notes pleines.
-fn detect_hollow_half_noteheads_in_span(
+pub(crate) fn detect_hollow_half_noteheads_in_span(
     gray: &[u8],
     w: u32,
     h: u32,
@@ -9470,7 +9745,7 @@ fn detect_hollow_half_noteheads_in_span(
 
 /// Détecte les têtes de rondes (`note_1`, ovales creux larges sans hampe) dans `[x0..x1]`,
 /// en excluant les abscisses déjà occupées par des têtes pleines ou des blanches.
-fn detect_whole_noteheads_in_span(
+pub(crate) fn detect_whole_noteheads_in_span(
     gray: &[u8],
     w: u32,
     h: u32,
@@ -9539,7 +9814,7 @@ fn detect_whole_noteheads_in_span(
 
 /// Détecte toutes les têtes de notes pleines (noires, croches, doubles…) dans la tranche horizontale
 /// `[x0..x1]` d'une portée monophonique, triées strictement de gauche à droite (`cx`).
-fn detect_filled_noteheads_in_span(
+pub(crate) fn detect_filled_noteheads_in_span(
     gray: &[u8],
     w: u32,
     h: u32,

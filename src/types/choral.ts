@@ -293,6 +293,8 @@ export interface EditableMeasureEvent {
   tie_stop: boolean;
   tuplet_actual?: number | null;
   tuplet_normal?: number | null;
+  /** Syllabe (couplet 1) sous forme imprimée : `Glo-` (le mot continue), `a_` (syllabe tenue), `men.`. */
+  lyric?: string | null;
 }
 
 export interface OmrReanalyzeCandidate {

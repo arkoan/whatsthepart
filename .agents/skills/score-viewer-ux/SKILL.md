@@ -36,6 +36,7 @@ description: >-
      - Glisser-déposer vertical des têtes de notes pour changer la hauteur (avec retour audio immédiat).
      - Zone **`+`** interactive à droite de la portée pour insérer une note directement à la hauteur cliquée.
      - Barre compacte de sélection (note/silence, altérations `♮/♯/♭`, durées, point, triolet, liaisons inter-mesures, suppression, raccourcis `↑/↓/←/→/Suppr`).
+     - Champ **Parole** de la note sélectionnée (forme imprimée : `Glo-` si le mot continue, `a_` pour une syllabe tenue) ; `Entrée`/`Tab` passe à la note chantée suivante, `Maj+Tab` à la précédente. Les syllabes s'affichent sous la portée et sont cliquables. Une relecture automatique conserve les paroles (`withLyricsFrom`).
    - Section **Relecture approfondie automatique (optionnel)** repliée par défaut, déclenchée uniquement sur demande explicite.
 
 5. **Mixeur latéral & popovers (`src/components/MixerPanel.tsx`)**

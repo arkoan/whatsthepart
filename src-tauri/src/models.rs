@@ -389,6 +389,10 @@ pub struct EditableMeasureEvent {
     pub tuplet_actual: Option<u8>,
     #[serde(default)]
     pub tuplet_normal: Option<u8>,
+    /// Syllabe (couplet 1) sous forme imprimée : `Glo-` (mot qui continue), `a_` (syllabe tenue),
+    /// `men.` (fin de mot). `None` = pas de parole sur cette note.
+    #[serde(default)]
+    pub lyric: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

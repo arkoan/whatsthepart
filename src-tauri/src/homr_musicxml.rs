@@ -2747,6 +2747,11 @@ pub fn extract_editable_measure_from_musicxml(
             tie_stop,
             tuplet_actual,
             tuplet_normal,
+            lyric: if is_rest {
+                None
+            } else {
+                crate::lyrics::lyric_display_from_note_xml(n_xml)
+            },
         });
     }
 
@@ -2834,6 +2839,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 tie_stop: false,
                 tuplet_actual: None,
                 tuplet_normal: None,
+                lyric: None,
             }],
             false,
         );
@@ -2876,6 +2882,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 tie_stop,
                 tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
                 tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
+                lyric: None,
             },
             MeasureEvent::Rest {
                 duration_ticks,
@@ -2896,6 +2903,7 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 tie_stop: false,
                 tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
                 tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
+                lyric: None,
             },
         })
         .collect();
@@ -3503,6 +3511,12 @@ fn replace_measure_in_musicxml_inner(
         rebuilt.push('\n');
     }
     rebuilt.push_str("    </measure>");
+    // Paroles : couplet 1 issu des événements édités (syllabique recalculée d'après les tirets et
+    // la mesure précédente), autres couplets conservés dans l'ordre des notes chantées.
+    let prev_in_word = crate::lyrics::in_word_before_measure(xml, part_id, measure_number);
+    let (rebuilt, trailing_in_word) =
+        crate::lyrics::write_event_lyrics_into_measure(&rebuilt, new_events, prev_in_word);
+    let rebuilt = crate::lyrics::carry_over_measure_lyrics(m_xml, &rebuilt);
 
     let mut tail = xml[abs_me..].to_string();
     if need_div_upscale {
@@ -3527,6 +3541,8 @@ fn replace_measure_in_musicxml_inner(
     out.push_str(&xml[..abs_ms]);
     out.push_str(&rebuilt);
     out.push_str(&tail);
+    // Un tiret ajouté ou retiré en fin de mesure change le statut de la syllabe suivante.
+    out = crate::lyrics::resync_following_syllabic(&out, part_id, measure_number, trailing_in_word);
 
     if let Some(ov) = attr_override {
         if ov.apply_key_time_to_all_parts && (ov.key_fifths.is_some() || ov.time_beats.is_some()) {
@@ -3945,6 +3961,7 @@ mod tests {
             tie_stop: true,
             tuplet_actual: None,
             tuplet_normal: None,
+            lyric: None,
         }];
         let updated = replace_measure_in_musicxml(xml, "P1", 2, &fixed).expect("replace M2");
         assert!(updated.contains("<step>A</step><octave>4</octave>")); // M1 intacte
@@ -4064,6 +4081,7 @@ mod tests {
             tie_stop: false,
             tuplet_actual: Some(3),
             tuplet_normal: Some(2),
+            lyric: None,
         };
         let half = EditableMeasureEvent {
             is_rest: false,
@@ -4078,6 +4096,7 @@ mod tests {
             tie_stop: false,
             tuplet_actual: None,
             tuplet_normal: None,
+            lyric: None,
         };
 
         let updated = replace_measure_in_musicxml(xml, "P1", 1, &[trip("E"), trip("F"), trip("G"), half])
@@ -4133,6 +4152,7 @@ mod tests {
             tie_stop: false,
             tuplet_actual: None,
             tuplet_normal: None,
+            lyric: None,
         };
         let ov = MeasureAttributeOverride {
             clef: None,

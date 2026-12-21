@@ -178,7 +178,9 @@ const DURATION_CHOICES: {
 ];
 
 // Géométrie de la portée interactive SVG
-const STAFF_HEIGHT = 178;
+const STAFF_HEIGHT = 204;
+/** Ligne de base des paroles, sous la portée et au-dessus du nom des notes. */
+const LYRIC_Y = STAFF_HEIGHT - 32;
 const STAFF_Y_TOP = 58;
 const STAFF_LINE_GAP = 14;
 const STAFF_HALF_STEP = STAFF_LINE_GAP / 2; // 7 px par degré diatonique
@@ -268,6 +270,27 @@ function isTripletEvent(ev: EditableMeasureEvent): boolean {
   return ev.tuplet_actual === 3 && ev.tuplet_normal === 2;
 }
 
+/** Note chantée pouvant porter une syllabe (ni silence, ni note ajoutée à un accord). */
+function isSungEvent(ev: EditableMeasureEvent): boolean {
+  return !ev.is_rest && !ev.is_chord;
+}
+
+/** Reporte les paroles de `source` sur `target` dans l'ordre des notes chantées (relecture automatique). */
+function withLyricsFrom(
+  target: EditableMeasureEvent[],
+  source: EditableMeasureEvent[],
+): EditableMeasureEvent[] {
+  const lyrics = source.filter(isSungEvent).map((ev) => ev.lyric ?? null);
+  if (lyrics.every((l) => !l)) return target;
+  let k = 0;
+  return target.map((ev) => {
+    if (!isSungEvent(ev)) return ev;
+    const lyric = lyrics[k] ?? null;
+    k += 1;
+    return ev.lyric ? ev : { ...ev, lyric };
+  });
+}
+
 function cloneEvents(events: EditableMeasureEvent[]): EditableMeasureEvent[] {
   return events.map((ev) => ({ ...ev }));
 }
@@ -335,6 +358,7 @@ export function MeasureRepairModal({
   const [error, setError] = useState<string | null>(null);
   const [draggingNoteIdx, setDraggingNoteIdx] = useState<number | null>(null);
   const [hoverAddRelStep, setHoverAddRelStep] = useState<number | null>(null);
+  const lyricInputRef = useRef<HTMLInputElement | null>(null);
 
   const previewTimersRef = useRef<number[]>([]);
   const requestSeqRef = useRef(0);
@@ -906,7 +930,7 @@ export function MeasureRepairModal({
   };
 
   const handleLoadCandidateIntoEditor = (cand: OmrReanalyzeCandidate) => {
-    setDraftEvents(cloneEvents(cand.events));
+    setDraftEvents(withLyricsFrom(cloneEvents(cand.events), draftEvents));
     setSelectedIdx(0);
     if (
       cand.detected_key_fifths !== undefined &&
@@ -947,7 +971,7 @@ export function MeasureRepairModal({
         };
       }
     }
-    void applyEventsToScore(cand.events, candAttr);
+    void applyEventsToScore(withLyricsFrom(cand.events, draftEvents), candAttr);
   };
 
   const toggleOption = (key: keyof OmrReanalyzeOptions) => {
@@ -1469,6 +1493,23 @@ export function MeasureRepairModal({
                         />
                       )}
 
+                      {/* Syllabe (cliquer pour la modifier) */}
+                      {isSungEvent(ev) && ev.lyric && (
+                        <text
+                          x={x}
+                          y={LYRIC_Y}
+                          textAnchor="middle"
+                          className="staff-lyric-text"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedIdx(idx);
+                            window.setTimeout(() => lyricInputRef.current?.focus(), 0);
+                          }}
+                        >
+                          {ev.lyric}
+                        </text>
+                      )}
+
                       {/* Nom de la note en dessous */}
                       <text
                         x={x}
@@ -1596,6 +1637,46 @@ export function MeasureRepairModal({
                           : "♮"}
                     </button>
                   </div>
+                )}
+
+                {isSungEvent(selectedEvent) && (
+                  <label
+                    className="inspector-group inspector-lyric"
+                    title={
+                      "Parole chantée sur cette note, telle qu'imprimée.\n" +
+                      "Terminez par « - » si le mot continue (Glo-), par « _ » pour une syllabe tenue (a_).\n" +
+                      "Entrée ou Tab : note suivante · Maj+Tab : note précédente."
+                    }
+                  >
+                    <span className="inspector-lyric-label">Parole</span>
+                    <input
+                      ref={lyricInputRef}
+                      type="text"
+                      className="inspector-lyric-input"
+                      value={selectedEvent.lyric ?? ""}
+                      placeholder="—"
+                      spellCheck={false}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        updateEvent(selectedIdx, (cur) => ({
+                          ...cur,
+                          lyric: value.trim() ? value : null,
+                        }));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" && e.key !== "Tab") return;
+                        const dir = e.shiftKey ? -1 : 1;
+                        let i = selectedIdx + dir;
+                        while (i >= 0 && i < draftEvents.length && !isSungEvent(draftEvents[i])) {
+                          i += dir;
+                        }
+                        if (i >= 0 && i < draftEvents.length) {
+                          e.preventDefault();
+                          setSelectedIdx(i);
+                        }
+                      }}
+                    />
+                  </label>
                 )}
 
                 <div className="inspector-group">

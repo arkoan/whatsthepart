@@ -3056,3 +3056,37 @@ select {
   border-top: 1px solid var(--border);
   padding-top: 9px;
 }
+
+/* Paroles dans l'éditeur de mesure */
+.staff-lyric-text {
+  font-size: 13px;
+  fill: var(--text-primary);
+  cursor: text;
+}
+.staff-event-group.selected .staff-lyric-text {
+  fill: var(--accent-strong);
+  font-weight: 600;
+}
+.inspector-lyric {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.inspector-lyric-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.inspector-lyric-input {
+  width: 9em;
+  padding: 3px 6px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+.inspector-lyric-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-soft);
+}

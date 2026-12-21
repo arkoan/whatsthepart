@@ -3,6 +3,7 @@ pub mod books;
 pub mod gdrive;
 pub mod homr_musicxml;
 pub mod homr_onnx;
+pub mod lyrics;
 pub mod models;
 pub mod omr;
 pub mod omr_eval;

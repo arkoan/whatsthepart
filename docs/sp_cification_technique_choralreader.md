@@ -72,6 +72,7 @@ whatsthepart/
         ├── omr.rs                       # Pipeline complet `hayro` + prétraitement + ONNX + réanalyse
         ├── homr_onnx.rs                 # Session `ort` 2.0 encodeur/décodeur `homr` + vocabulaire
         ├── homr_musicxml.rs             # Génération MusicXML 3.1, intégrité 48 div, édition ciblée
+        ├── lyrics.rs                    # Paroles PDF vectoriel → `<lyric>` (placement géométrique, sans dictionnaire)
         ├── omr_eval.rs                  # Banc de test synthétique MusicXML → PDF → OMR
         └── gdrive.rs                    # Socle Google Drive API v3 + OAuth 2.0 PKCE
 ```
@@ -92,6 +93,7 @@ whatsthepart/
    - Pool de sessions ONNX parallèles (`LocalOnnxOmrBackend`), avec trait `OmrBackend` prêt pour un futur `RemoteServerOmrBackend`.
    - Réconciliation inter-voix (`reconcile_score_clefs_and_keys_with_labels`) : affectation des portées par étiquettes → clefs → continuité des voix chantées, harmonisation des armures respectant les modulations, propagation des chiffrages explicites.
    - Détection de barres internes (`detect_internal_barlines_on_staff`) gérant les barres de reprise `:||:` tout en ignorant les barres d'ouverture `||:` et les hampes de blanches creuses ; consensus de mesures pondéré par la durée attendue (`compute_system_consensus_barlines_with_ticks`) résistant aux sous-barres en pointillés.
+   - **Paroles** (`lyrics.rs`) : mots positionnés de la couche texte PDF (chasse `/Widths`, crénages `TJ`), lignes par couplet sous chaque portée, tirets/prolongations textuels ou dessinés → `<syllabic>`/`<extend/>`, alignement monotone sur les têtes de notes détectées.
    - Recalage pixel des hauteurs (`verify_and_correct_note_pitches_from_pixels`) et construction MusicXML 3.1 (`homr_musicxml.rs`, 48 divisions/noire, triolets, liaisons inter-mesures, sauts de ligne synchronisés, contrôle strict d'intégrité rythmique).
 
 ---
