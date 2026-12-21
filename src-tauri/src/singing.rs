@@ -603,6 +603,170 @@ pub fn g2p_fr_syllables(syllables: &[String]) -> Vec<Vec<String>> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Anglais → sons prononcés (dictionnaire CMU, notation ARPAbet de la voix)
+// ---------------------------------------------------------------------------------------------
+
+pub const EN_VOWELS: &[&str] = &[
+    "aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh", "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw",
+];
+
+pub fn is_vowel_ph(lang: &str, p: &str) -> bool {
+    match lang {
+        "en" => EN_VOWELS.contains(&p),
+        _ => is_fr_vowel_ph(p),
+    }
+}
+
+/// Dictionnaire de prononciation anglais : mot → sons (sans accents toniques).
+pub type EnDict = HashMap<String, Vec<String>>;
+
+pub fn load_cmudict(path: &Path) -> Result<EnDict, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut d = EnDict::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let mut it = line.split_whitespace();
+        let Some(word) = it.next() else { continue };
+        if word.contains('(') {
+            continue; // variantes : on garde la première prononciation
+        }
+        let phs: Vec<String> = it
+            .map(|p| {
+                let base: String = p.chars().filter(|c| c.is_ascii_alphabetic()).collect::<String>().to_lowercase();
+                // AH non accentué = voyelle neutre.
+                if base == "ah" && p.ends_with('0') { "ax".to_string() } else { base }
+            })
+            .collect();
+        d.insert(word.to_string(), phs);
+    }
+    Ok(d)
+}
+
+/// Règles de secours pour les mots absents du dictionnaire (onomatopées, mots mal lus).
+fn g2p_en_rules(word: &str) -> Vec<String> {
+    let mut w: Vec<char> = Vec::new();
+    for c in word.chars() {
+        if w.len() >= 2 && w[w.len() - 1] == c && w[w.len() - 2] == c {
+            continue; // « heyyy » → « heyy »
+        }
+        w.push(c);
+    }
+    let n = w.len();
+    let st = |i: usize, s: &str| -> bool {
+        let cs: Vec<char> = s.chars().collect();
+        i + cs.len() <= n && w[i..i + cs.len()] == cs[..]
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    let rules: &[(&str, &[&str])] = &[
+        ("igh", &["ay"]), ("tch", &["ch"]), ("th", &["th"]), ("sh", &["sh"]), ("ch", &["ch"]),
+        ("ng", &["ng"]), ("ph", &["f"]), ("ck", &["k"]), ("wh", &["w"]), ("qu", &["k", "w"]),
+        ("oo", &["uw"]), ("ee", &["iy"]), ("ea", &["iy"]), ("ai", &["ey"]), ("ay", &["ey"]),
+        ("ey", &["ey"]), ("oa", &["ow"]), ("ow", &["ow"]), ("ou", &["aw"]), ("oi", &["oy"]),
+        ("oy", &["oy"]), ("au", &["ao"]), ("aw", &["ao"]), ("er", &["er"]), ("ir", &["er"]),
+        ("ur", &["er"]), ("ar", &["aa", "r"]), ("or", &["ao", "r"]), ("ah", &["aa"]), ("oh", &["ow"]),
+    ];
+    'outer: while i < n {
+        for (g, phs) in rules {
+            if st(i, g) {
+                out.extend(phs.iter().map(|p| p.to_string()));
+                i += g.chars().count();
+                continue 'outer;
+            }
+        }
+        let c = w[i];
+        let last = i + 1 == n;
+        let p: &[&str] = match c {
+            'a' => &["ae"],
+            'e' => if last && !out.is_empty() { &[] } else { &["eh"] },
+            'i' => &["ih"],
+            'o' => if last { &["ow"] } else { &["aa"] },
+            'u' => &["ah"],
+            'y' => if i == 0 { &["y"] } else { &["iy"] },
+            'c' => if matches!(w.get(i + 1), Some('e' | 'i' | 'y')) { &["s"] } else { &["k"] },
+            'g' => &["g"],
+            'j' => &["jh"],
+            'x' => &["k", "s"],
+            'q' => &["k"],
+            'h' => &["hh"],
+            'b' | 'd' | 'f' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r' | 's' | 't' | 'v' | 'w' | 'z' => {
+                out.push(c.to_string());
+                i += if w.get(i + 1) == Some(&c) { 2 } else { 1 };
+                continue;
+            }
+            _ => &[],
+        };
+        out.extend(p.iter().map(|x| x.to_string()));
+        i += 1;
+    }
+    out
+}
+
+fn en_word_phonemes(word: &str, dict: &EnDict) -> Vec<String> {
+    let w: String = word.to_lowercase().chars().filter(|c| c.is_ascii_alphabetic() || *c == '\'').collect();
+    let w = w.trim_matches('\'').to_string();
+    if w.is_empty() {
+        return Vec::new();
+    }
+    if let Some(p) = dict.get(&w) {
+        return p.clone();
+    }
+    // « changin' » → « changing »
+    if let Some(stem) = word.to_lowercase().strip_suffix("in'") {
+        if let Some(p) = dict.get(&format!("{stem}ing")) {
+            let mut p = p.clone();
+            if p.last().map(|x| x == "ng").unwrap_or(false) {
+                *p.last_mut().unwrap() = "n".into();
+            }
+            return p;
+        }
+    }
+    let plain = w.replace('\'', "");
+    if let Some(p) = dict.get(&plain) {
+        return p.clone();
+    }
+    g2p_en_rules(&plain)
+}
+
+/// Sons par syllabe pour un mot anglais réparti sur plusieurs notes. Une syllabe sans voyelle
+/// (mot qui a moins de voyelles que de notes) reste vide : sa note prolonge la précédente.
+pub fn g2p_en_syllables(syllables: &[String], dict: &EnDict) -> Vec<Vec<String>> {
+    let word: String = syllables.concat();
+    let phs = en_word_phonemes(&word, dict);
+    let n = syllables.len();
+    let mut per: Vec<Vec<String>> = vec![Vec::new(); n];
+    if phs.is_empty() {
+        per[0].push("uw".into());
+        return per;
+    }
+    let vowel_idx: Vec<usize> = phs.iter().enumerate().filter(|(_, p)| is_vowel_ph("en", p)).map(|(i, _)| i).collect();
+    if vowel_idx.is_empty() {
+        per[0] = phs;
+        per[0].push("ax".into());
+        return per;
+    }
+    // Syllabe k ← voyelle k (les voyelles en trop vont à la dernière syllabe).
+    let mut syl_of_ph = vec![0usize; phs.len()];
+    let mut k = 0usize;
+    for (i, _) in phs.iter().enumerate() {
+        if let Some(vk) = vowel_idx.iter().position(|&v| v == i) {
+            k = vk.min(n - 1);
+        } else if let Some(next_v) = vowel_idx.iter().position(|&v| v > i) {
+            // Consonne : attaque de la voyelle suivante si elle ouvre une nouvelle syllabe.
+            let target = next_v.min(n - 1);
+            if target > k || i < vowel_idx[0] {
+                k = target;
+            }
+        }
+        syl_of_ph[i] = k;
+    }
+    for (p, s) in phs.into_iter().zip(syl_of_ph) {
+        per[s].push(p);
+    }
+    per
+}
+
+// ---------------------------------------------------------------------------------------------
 // Voix DiffSinger
 // ---------------------------------------------------------------------------------------------
 
@@ -692,7 +856,7 @@ pub struct Phrase {
     pub syllables: Vec<Syllable>,
 }
 
-pub fn build_phrases(notes: &[SungNote], lang: &str) -> Vec<Phrase> {
+pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Phrase> {
     let f = fps();
     let frame_of = |t: f64| -> usize { (t * f).round() as usize };
     let head_sec = 0.5;
@@ -715,13 +879,21 @@ pub fn build_phrases(notes: &[SungNote], lang: &str) -> Vec<Phrase> {
                 }
             }
             Some(m) => match &n.lyric {
-                Some((text, syl)) => cur.push(RawSyl { text: text.clone(), syllabic: syl.clone(), notes: vec![(m, n.start_sec, n.dur_sec)] }),
+                Some((text, syl)) => {
+                    let syllabic = if text.ends_with('-') && matches!(syl.as_str(), "single" | "end") {
+                        if syl == "single" { "begin".to_string() } else { "middle".to_string() }
+                    } else {
+                        syl.clone()
+                    };
+                    cur.push(RawSyl { text: text.clone(), syllabic, notes: vec![(m, n.start_sec, n.dur_sec)] })
+                }
                 None => {
                     if let Some(last) = cur.last_mut() {
                         last.notes.push((m, n.start_sec, n.dur_sec));
                     } else {
                         // Note sans parole en début de phrase : « ou ».
-                        cur.push(RawSyl { text: "ou".into(), syllabic: "single".into(), notes: vec![(m, n.start_sec, n.dur_sec)] });
+                        let text = if lang == "en" { "oo" } else { "ou" };
+                        cur.push(RawSyl { text: text.into(), syllabic: "single".into(), notes: vec![(m, n.start_sec, n.dur_sec)] });
                     }
                 }
             },
@@ -747,8 +919,18 @@ pub fn build_phrases(notes: &[SungNote], lang: &str) -> Vec<Phrase> {
                     }
                 }
             }
-            let texts: Vec<String> = raw[k..=j].iter().map(|r| r.text.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string()).collect();
+            let texts: Vec<String> = raw[k..=j]
+                .iter()
+                .map(|r| {
+                    r.text
+                        .replace('ﬁ', "fi")
+                        .replace('ﬂ', "fl")
+                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                        .to_string()
+                })
+                .collect();
             let per = match lang {
+                "en" => g2p_en_syllables(&texts, en_dict),
                 _ => g2p_fr_syllables(&texts),
             };
             syl_phs.extend(per);
@@ -757,14 +939,21 @@ pub fn build_phrases(notes: &[SungNote], lang: &str) -> Vec<Phrase> {
         // 3) trames (bornes calculées sur les temps absolus pour rester alignées).
         let t0 = raw[0].notes[0].1;
         let start_frame = frame_of(t0).saturating_sub(head_frames);
-        let mut syllables = Vec::new();
+        let mut syllables: Vec<Syllable> = Vec::new();
         for (r, phs) in raw.iter().zip(syl_phs) {
-            let notes = r
+            let notes: Vec<(f32, usize)> = r
                 .notes
                 .iter()
                 .map(|&(m, s, d)| (m, frame_of(s + d).saturating_sub(frame_of(s)).max(1)))
                 .collect();
-            syllables.push(Syllable { phonemes: phs, notes });
+            match syllables.last_mut() {
+                // Syllabe sans son propre : sa note prolonge la syllabe précédente.
+                Some(prev) if phs.is_empty() => prev.notes.extend::<Vec<(f32, usize)>>(notes),
+                _ => syllables.push(Syllable {
+                    phonemes: if phs.is_empty() { vec![if lang == "en" { "uw".into() } else { "ou".into() }] } else { phs },
+                    notes,
+                }),
+            }
         }
         out.push(Phrase { start_frame, head_frames: frame_of(t0) - start_frame, tail_frames, syllables });
     }
@@ -794,7 +983,7 @@ impl Voicebank {
     }
 
     fn token(&self, lang: &str, ph: &str) -> Result<(i64, i64), String> {
-        if matches!(ph, "SP" | "AP" | "cl") {
+        if matches!(ph, "SP" | "AP" | "cl" | "hh" | "vf" | "wh") {
             return Ok((*self.phonemes.get(ph).ok_or(format!("son inconnu {ph}"))?, 0));
         }
         let key = format!("{lang}/{ph}");
@@ -816,7 +1005,7 @@ impl Voicebank {
         let mut cur_dur = phrase.head_frames as i64;
         for syl in &phrase.syllables {
             let midi = syl.notes[0].0.round() as i64;
-            let vpos = syl.phonemes.iter().position(|p| is_fr_vowel_ph(p)).unwrap_or(0);
+            let vpos = syl.phonemes.iter().position(|p| is_vowel_ph(lang, p)).unwrap_or(0);
             for p in &syl.phonemes[..vpos] {
                 phs.push(p.clone());
                 ph_midi.push(midi);
@@ -1043,8 +1232,8 @@ pub fn write_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
 }
 
 /// Rend une partie entière (mesures `[0, max_measures)`) dans un tampon mono 44,1 kHz.
-pub fn render_part(vb: &mut Voicebank, notes: &[SungNote], lang: &str, steps: (i64, i64, i64)) -> Result<Vec<f32>, String> {
-    let phrases = build_phrases(notes, lang);
+pub fn render_part(vb: &mut Voicebank, notes: &[SungNote], lang: &str, en_dict: &EnDict, steps: (i64, i64, i64)) -> Result<Vec<f32>, String> {
+    let phrases = build_phrases(notes, lang, en_dict);
     let mut out: Vec<f32> = Vec::new();
     for ph in &phrases {
         let wave = vb.render_phrase(ph, lang, steps)?;
@@ -1123,6 +1312,23 @@ mod tests {
     }
 
     #[test]
+    fn english_words_are_split_over_their_notes() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut d = EnDict::new();
+        d.insert("remember".into(), vec!["r", "ih", "m", "eh", "m", "b", "er"].into_iter().map(String::from).collect());
+        d.insert("changing".into(), vec!["ch", "ey", "n", "jh", "ih", "ng"].into_iter().map(String::from).collect());
+        assert_eq!(
+            g2p_en_syllables(&s(&["re", "mem", "ber"]), &d),
+            vec![s(&["r", "ih"]), s(&["m", "eh"]), s(&["m", "b", "er"])]
+        );
+        // Moins de voyelles que de notes : la note en trop prolonge la syllabe précédente.
+        d.insert("love".into(), s(&["l", "ah", "v"]));
+        assert_eq!(g2p_en_syllables(&s(&["lo", "ve"]), &d), vec![s(&["l", "ah", "v"]), Vec::<String>::new()]);
+        // « changin' » → prononciation de « changing » avec « n » final.
+        assert_eq!(g2p_en_syllables(&s(&["chan", "gin'"]), &d), vec![s(&["ch", "ey"]), s(&["n", "jh", "ih", "n"])]);
+    }
+
+    #[test]
     fn part_notes_keep_lyrics_and_melismas() {
         let xml = r#"<part id="P1"><measure number="1"><attributes><divisions>2</divisions></attributes>
 <note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><lyric number="1"><syllabic>begin</syllabic><text>hom</text></lyric></note>
@@ -1155,8 +1361,20 @@ mod tests {
         let measures: usize = std::env::var("SINGING_MEASURES").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let out = PathBuf::from(std::env::var("SINGING_OUT").unwrap_or_else(|_| "chant.wav".into()));
 
-        let notes = extract_part_notes(&xml, &part, bpm, measures);
-        let phrases = build_phrases(&notes, "fr");
+        let lang = std::env::var("SINGING_LANG").unwrap_or_else(|_| "fr".into());
+        let en_dict = match std::env::var("SINGING_CMUDICT") {
+            Ok(p) => load_cmudict(Path::new(&p)).unwrap(),
+            Err(_) => EnDict::new(),
+        };
+        let mut notes = extract_part_notes(&xml, &part, bpm, measures);
+        // Partie sans paroles : chantée sur « lou » / « loo ».
+        if notes.iter().all(|n| n.lyric.is_none()) {
+            let syl = if lang == "en" { "loo" } else { "lou" };
+            for n in notes.iter_mut().filter(|n| n.midi.is_some()) {
+                n.lyric = Some((syl.to_string(), "single".to_string()));
+            }
+        }
+        let phrases = build_phrases(&notes, &lang, &en_dict);
         for p in &phrases {
             let line: Vec<String> = p.syllables.iter().map(|s| s.phonemes.join(" ")).collect();
             println!("[{:.2}s] {}", p.start_frame as f64 / fps(), line.join(" | "));
@@ -1165,7 +1383,7 @@ mod tests {
         let mut vb = Voicebank::load(&vb_dir).unwrap();
         println!("chargement : {:.1}s", t.elapsed().as_secs_f32());
         let t = std::time::Instant::now();
-        let wave = render_part(&mut vb, &notes, "fr", (20, 20, 10)).unwrap();
+        let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 20, 10)).unwrap();
         println!(
             "rendu : {:.1}s pour {:.1}s de chant",
             t.elapsed().as_secs_f32(),
