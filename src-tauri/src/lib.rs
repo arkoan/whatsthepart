@@ -8,6 +8,7 @@ pub mod lyrics_ocr;
 pub mod models;
 pub mod omr;
 pub mod omr_eval;
+pub mod sound_banks;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ use crate::models::{
 
 pub struct AppState {
     pub audio: AudioEngine,
+    /// Banque de sons en cours (`None` = synthétiseur intégré).
+    pub sound_bank: Mutex<Option<String>>,
     pub transport: Mutex<TransportState>,
     pub gdrive: GDriveClient,
 }
@@ -35,6 +38,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             audio: AudioEngine::new(),
+            sound_bank: Mutex::new(None),
             transport: Mutex::new(TransportState::default()),
             gdrive: GDriveClient::new(),
         }
@@ -318,6 +322,58 @@ fn schedule_playback_events(
     events: Vec<PlaybackEvent>,
 ) -> Result<(), String> {
     state.audio.schedule_events(&events)
+}
+
+fn sound_bank_state(app: &AppHandle, state: &AppState) -> Result<sound_banks::SoundBankState, String> {
+    let data_dir = app_data_dir(app)?;
+    Ok(sound_banks::SoundBankState {
+        banks: sound_banks::list_banks(&data_dir),
+        active: state.sound_bank.lock().map(|g| g.clone()).unwrap_or(None),
+    })
+}
+
+fn apply_sound_bank(state: &AppState, file_name: Option<String>, path: Option<PathBuf>) -> Result<(), String> {
+    match path {
+        Some(p) => state.audio.load_soundfont(p)?,
+        None => state.audio.unload_soundfont()?,
+    }
+    if let Ok(mut current) = state.sound_bank.lock() {
+        *current = file_name;
+    }
+    Ok(())
+}
+
+/// Banques de sons disponibles (vraies voix enregistrées) et banque active.
+#[tauri::command]
+fn list_sound_banks(app: AppHandle, state: State<'_, AppState>) -> Result<sound_banks::SoundBankState, String> {
+    sound_bank_state(&app, &state)
+}
+
+/// Choisit la banque de sons (`None` = synthétiseur intégré), mémorisée pour les prochains lancements.
+#[tauri::command]
+fn select_sound_bank(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_name: Option<String>,
+) -> Result<sound_banks::SoundBankState, String> {
+    let data_dir = app_data_dir(&app)?;
+    let path = sound_banks::choose_bank(&data_dir, file_name.as_deref())?;
+    apply_sound_bank(&state, file_name, path)?;
+    sound_bank_state(&app, &state)
+}
+
+/// Ajoute une banque `.sf2` choisie par le musicien et l'active.
+#[tauri::command]
+fn import_sound_bank(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<sound_banks::SoundBankState, String> {
+    let data_dir = app_data_dir(&app)?;
+    let file_name = sound_banks::import_bank(&data_dir, Path::new(&path))?;
+    let bank_path = sound_banks::choose_bank(&data_dir, Some(&file_name))?;
+    apply_sound_bank(&state, Some(file_name), bank_path)?;
+    sound_bank_state(&app, &state)
 }
 
 #[tauri::command]
@@ -743,7 +799,21 @@ pub fn run() {
                     let _ = app.set_menu(menu);
                 }
             }
-            // Recherche automatique d'un SoundFont .sf2 (ressources, app_data_dir ou dossier dev).
+            // Banque de sons choisie par le musicien (dossier soundfont/ des données de l'application).
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let state = app.state::<AppState>();
+                let has_choice = data_dir.join("audio_settings.json").is_file();
+                match sound_banks::startup_bank(&data_dir) {
+                    Some((name, path)) => {
+                        let _ = apply_sound_bank(&state, Some(name), Some(path));
+                        return Ok(());
+                    }
+                    // Synthétiseur intégré choisi explicitement.
+                    None if has_choice => return Ok(()),
+                    None => {}
+                }
+            }
+            // Sinon : recherche automatique d'un SoundFont .sf2 (ressources ou dossier dev).
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Ok(resource_dir) = app.path().resource_dir() {
                 candidates.push(resource_dir.join("resources").join("soundfont"));
@@ -807,6 +877,9 @@ pub fn run() {
             stop_all_notes,
             schedule_playback_events,
             clear_scheduled_playback,
+            list_sound_banks,
+            select_sound_bank,
+            import_sound_bank,
             transport_control,
             sync_parts,
             set_mix,

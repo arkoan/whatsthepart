@@ -39,6 +39,8 @@ const MAX_FALLBACK_VOICES: usize = 64;
 #[derive(Debug)]
 pub enum AudioCommand {
     LoadSoundFont(PathBuf),
+    /// Revient au synthétiseur intégré.
+    UnloadSoundFont,
     NoteOn {
         channel: i32,
         key: i32,
@@ -209,6 +211,10 @@ impl AudioEngine {
 
     pub fn load_soundfont(&self, path: PathBuf) -> Result<(), String> {
         self.send(AudioCommand::LoadSoundFont(path))
+    }
+
+    pub fn unload_soundfont(&self) -> Result<(), String> {
+        self.send(AudioCommand::UnloadSoundFont)
     }
 
     /// Affecte un canal MIDI par portée (0..=15 en évitant le canal 9 réservé aux percussions GM).
@@ -1133,6 +1139,13 @@ impl AudioCallbackState {
                         .map(|ms| (ms as u64).saturating_mul(self.sample_rate as u64) / 1000);
                     self.note_on_now(channel, key, velocity, frames);
                 }
+                AudioCommand::UnloadSoundFont => {
+                    if let Some(synth) = self.synthesizer.as_mut() {
+                        synth.note_off_all(true);
+                    }
+                    self.synthesizer = None;
+                    self.scheduled_note_offs.clear();
+                }
                 AudioCommand::Schedule(events) => {
                     self.pending.extend(events);
                     self.pending.sort_unstable_by_key(|e| e.at_frame);
@@ -1413,6 +1426,31 @@ mod tests {
         let quiet = render_click(ClickSound::Wood, 0.25);
         assert!((energy(&quiet) / energy(&wood) - 0.0625).abs() < 0.01);
         assert!(energy(&render_click(ClickSound::Tick, 0.0)) == 0.0);
+    }
+
+    /// Banc manuel : `SOUND_BANK=/chemin/banque.sf2 cargo test --lib probe_sound_bank -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_sound_bank() {
+        let Ok(path) = std::env::var("SOUND_BANK") else { return };
+        let started = std::time::Instant::now();
+        let mut file = File::open(&path).unwrap();
+        let sf = Arc::new(SoundFont::new(&mut file).unwrap());
+        println!("chargée en {:?}", started.elapsed());
+        for p in sf.get_presets() {
+            let n = p.get_name().to_lowercase();
+            if p.get_bank_number() == 0 && (n.contains("choir") || n.contains("voice") || n.contains("aah") || n.contains("ooh")) {
+                println!("preset {:3} {}", p.get_patch_number(), p.get_name());
+            }
+        }
+        let mut synth = Synthesizer::new(&sf, &SynthesizerSettings::new(48_000)).unwrap();
+        synth.process_midi_message(0, MIDI_PROGRAM_CHANGE, 52, 0);
+        synth.note_on(0, 60, 100);
+        let (mut l, mut r) = (vec![0.0f32; 24_000], vec![0.0f32; 24_000]);
+        synth.render(&mut l, &mut r);
+        let rms = (l.iter().map(|x| x * x).sum::<f32>() / l.len() as f32).sqrt();
+        println!("Choir Aahs C4 : RMS {rms:.4}");
+        assert!(rms > 1e-4);
     }
 
     #[test]
