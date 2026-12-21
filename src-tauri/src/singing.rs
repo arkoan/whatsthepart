@@ -822,6 +822,9 @@ pub struct Voicebank {
     pub max_depth: f32,
     /// Timbre : 0 = voix de femme (naturelle), > 0 = voix d'homme (jusqu'à 1 = la plus grave).
     pub gender: f32,
+    /// Stabilité de la hauteur : 0 = hauteur expressive du modèle, 1 = notes écrites (avec de
+    /// courts glissés entre elles). Une voix d'apprentissage doit être juste en solo.
+    pub steadiness: f32,
 }
 
 /// Timbre selon le nom du pupitre : soprano / alto → femme ; ténor, baryton, basse → homme.
@@ -1044,6 +1047,7 @@ impl Voicebank {
             vocoder: load_session(&find_vocoder(dir)?)?,
             max_depth: 0.3,
             gender: 0.0,
+            steadiness: 0.8,
         })
     }
 
@@ -1205,7 +1209,7 @@ impl Voicebank {
             ],
             "pitch_pred",
         )?;
-        let pitch_midi = recenter_pitch(&pitch_midi, &note_midi, &note_dur);
+        let pitch_midi = steady_pitch(&recenter_pitch(&pitch_midi, &note_midi, &note_dur), &note_midi, &note_dur, self.steadiness);
 
         // --- souffle / tension ---
         let o = self
@@ -1297,6 +1301,29 @@ pub fn recenter_pitch(pred: &[f32], note_midi: &[f32], note_dur: &[i64]) -> Vec<
             let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
             let o = offset[a..b].iter().sum::<f32>() / (b - a) as f32;
             pred[i] - o
+        })
+        .collect()
+}
+
+/// Rapproche la courbe de hauteur des notes écrites : cible = notes en escalier adoucies aux
+/// transitions (glissé d'environ 60 ms), puis seule une fraction `1 - steadiness` des écarts du
+/// modèle (vibrato, dérives) est conservée.
+pub fn steady_pitch(pred: &[f32], note_midi: &[f32], note_dur: &[i64], steadiness: f32) -> Vec<f32> {
+    let n = pred.len();
+    let mut step = Vec::with_capacity(n);
+    for (&m, &d) in note_midi.iter().zip(note_dur) {
+        for _ in 0..d.max(0) {
+            step.push(m);
+        }
+    }
+    step.resize(n, *note_midi.last().unwrap_or(&60.0));
+    let r = 3usize;
+    let k = steadiness.clamp(0.0, 1.0);
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
+            let target = step[a..b].iter().sum::<f32>() / (b - a) as f32;
+            target + (pred[i] - target) * (1.0 - k)
         })
         .collect()
 }
@@ -1452,6 +1479,15 @@ mod tests {
     }
 
     #[test]
+    fn steady_pitch_keeps_only_a_fraction_of_the_wobble() {
+        let pred: Vec<f32> = (0..60).map(|i| 60.0 + 0.5 * (i as f32 * 0.7).sin()).collect();
+        let out = steady_pitch(&pred, &[60.0], &[60], 0.8);
+        let max_dev = out.iter().map(|p| (p - 60.0).abs()).fold(0.0f32, f32::max);
+        assert!(max_dev <= 0.11, "{max_dev}");
+        assert_eq!(steady_pitch(&pred, &[60.0], &[60], 0.0), pred);
+    }
+
+    #[test]
     fn voice_follows_the_section_name() {
         assert_eq!(gender_for_part_label("Soprano"), 0.0);
         assert_eq!(gender_for_part_label("Alto 1"), 0.0);
@@ -1499,6 +1535,51 @@ mod tests {
         assert_eq!(notes[3].lyric.as_ref().unwrap().0, "me");
     }
 
+    /// Justesse d'un rendu : (% du temps des notes à ±20 cents, % des notes tenues à ±50 cents
+    /// au milieu). `offset` = décalage (s) du début de la partition dans le fichier.
+    fn pitch_report(wave: &[f32], notes: &[SungNote], offset: f64) -> (f64, f64) {
+        let (mut ok_t, mut all_t) = (0usize, 0usize);
+        let (mut ok_n, mut all_n) = (0usize, 0usize);
+        for n in notes.iter().filter(|n| n.midi.is_some() && n.dur_sec >= 0.25) {
+            let m = n.midi.unwrap() as f64;
+            let cents = |t: f64, win: usize| {
+                estimate_f0(wave, ((t + offset) * SAMPLE_RATE as f64) as usize, win).map(|f| (69.0 + 12.0 * (f / 440.0).log2() - m) * 100.0)
+            };
+            let mut t = n.start_sec + 0.08;
+            while t < n.start_sec + n.dur_sec - 0.05 {
+                if let Some(c) = cents(t, 2048) {
+                    all_t += 1;
+                    ok_t += (c.abs() <= 20.0) as usize;
+                }
+                t += 0.02;
+            }
+            if n.dur_sec >= 0.3 {
+                if let Some(c) = cents(n.start_sec + n.dur_sec * 0.6, 4096) {
+                    all_n += 1;
+                    ok_n += (c.abs() < 50.0) as usize;
+                }
+            }
+        }
+        (100.0 * ok_t as f64 / all_t.max(1) as f64, 100.0 * ok_n as f64 / all_n.max(1) as f64)
+    }
+
+    /// `SINGING_XML`, `SINGING_PART`, `SINGING_BPM`, `SINGING_WAV` (liste séparée par des virgules),
+    /// `SINGING_OFFSET` (s).
+    #[test]
+    #[ignore]
+    fn measure_wav_pitch() {
+        let xml = fs::read_to_string(std::env::var("SINGING_XML").expect("SINGING_XML")).unwrap();
+        let part = std::env::var("SINGING_PART").unwrap_or_else(|_| "P1".into());
+        let bpm: f64 = std::env::var("SINGING_BPM").ok().and_then(|v| v.parse().ok()).unwrap_or(90.0);
+        let offset: f64 = std::env::var("SINGING_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let notes = extract_part_notes(&xml, &part, bpm, usize::MAX);
+        for w in std::env::var("SINGING_WAV").expect("SINGING_WAV").split(',') {
+            let wave = read_wav_mono(Path::new(w)).unwrap();
+            let (t, n) = pitch_report(&wave, &notes, offset);
+            println!("{:>5.1} % du temps à ±20 c | {:>5.1} % des notes à ±50 c | {}", t, n, Path::new(w).file_name().unwrap().to_string_lossy());
+        }
+    }
+
     /// Banc d'essai : `SINGING_VB_DIR`, `SINGING_XML`, `SINGING_PART`, `SINGING_BPM`,
     /// `SINGING_MEASURES`, `SINGING_OUT`.
     #[test]
@@ -1533,6 +1614,9 @@ mod tests {
         let mut vb = Voicebank::load(&vb_dir).unwrap();
         let label = part_label(&xml, &part);
         vb.gender = std::env::var("SINGING_GENDER").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| gender_for_part_label(&label));
+        if let Some(k) = std::env::var("SINGING_STEADY").ok().and_then(|v| v.parse().ok()) {
+            vb.steadiness = k;
+        }
         println!("pupitre « {label} » → timbre {}", if vb.gender > 0.0 { format!("homme ({:.1})", vb.gender) } else { "femme".into() });
         println!("chargement : {:.1}s", t.elapsed().as_secs_f32());
         let t = std::time::Instant::now();
@@ -1559,6 +1643,22 @@ mod tests {
         let mut sorted = devs.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("tessiture midi {lo}–{hi} ; écarts (cents) : {:?} ; erreurs d'octave {octave_err}", sorted.iter().map(|d| d.round() as i64).collect::<Vec<_>>());
+        let (mut ok_t, mut all_t) = (0usize, 0usize);
+        for n in notes.iter().filter(|n| n.midi.is_some() && n.dur_sec >= 0.25) {
+            let (a, b) = (n.start_sec + 0.08, n.start_sec + n.dur_sec - 0.05);
+            let mut t = a;
+            while t < b {
+                if let Some(f) = estimate_f0(&wave, (t * SAMPLE_RATE as f64) as usize, 2048) {
+                    all_t += 1;
+                    let c = (69.0 + 12.0 * (f / 440.0).log2() - n.midi.unwrap() as f64) * 100.0;
+                    if c.abs() <= 20.0 {
+                        ok_t += 1;
+                    }
+                }
+                t += 0.02;
+            }
+        }
+        println!("stabilité : {:.0} % du temps des notes à moins de 20 cents", 100.0 * ok_t as f64 / all_t.max(1) as f64);
         devs.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
         let within = devs.iter().filter(|d| d.abs() < 50.0).count();
         println!(
