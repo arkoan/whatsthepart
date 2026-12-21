@@ -359,6 +359,7 @@ export function MeasureRepairModal({
   const [draggingNoteIdx, setDraggingNoteIdx] = useState<number | null>(null);
   const [hoverAddRelStep, setHoverAddRelStep] = useState<number | null>(null);
   const lyricInputRef = useRef<HTMLInputElement | null>(null);
+  const [isCropExpanded, setIsCropExpanded] = useState<boolean>(false);
 
   const previewTimersRef = useRef<number[]>([]);
   const requestSeqRef = useRef(0);
@@ -1105,10 +1106,18 @@ export function MeasureRepairModal({
                   </span>
                 </div>
               </div>
-              <div className="repair-crop-frame compact">
+              <div
+                className={`repair-crop-frame compact ${isCropExpanded ? "expanded" : ""}`}
+                onClick={() => setIsCropExpanded((v) => !v)}
+                title={
+                  isCropExpanded
+                    ? "Cliquer pour réduire l'extrait"
+                    : "Mesure encadrée dans son contexte · cliquer pour agrandir"
+                }
+              >
                 <img
                   src={result.crop_image_data_url}
-                  alt={`Extrait PDF original mesure ${measureNumber}`}
+                  alt={`Extrait PDF original mesure ${measureNumber} dans son contexte`}
                 />
               </div>
             </section>

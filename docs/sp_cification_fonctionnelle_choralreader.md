@@ -24,6 +24,7 @@ Offrir aux choristes et chefs de chœur une application **simple, légère, auto
 * **Extraction intelligente du PDF** :
   * Détection automatique du **tempo initial** (`♩ = 86`, `q = 60`, etc.).
   * Détection automatique des **noms de pupitres** dans la marge gauche (`Soli`, `Soprano`, `Alto 1`, `Alto 2`, `Ténor`, `Basse`, etc.).
+  * **Paroles des partitions scannées** : lecture automatique hors ligne (module optionnel de 8 Mo installé depuis la fenêtre d'import), à vérifier dans l'éditeur de mesure.
   * Import automatique des **paroles** des PDF numériques (une ligne de paroles par portée), placées syllabe par syllabe sous les notes, avec conservation à l'identique du texte imprimé (tirets de coupe, prolongations, apostrophes, élisions). Les bas de page ne sont jamais importés.
   * Détection des **chiffrages complexes et asymétriques** (`7/4`, `5/4`, `5/8`, `7/8`, `6/8`, `9/8`, `12/8`, `2/2`, `3/2`, `3/4`, `4/4`…), des entrées progressives de voix et des portées masquées.
 * **Ouverture directe** de partitions (`.choral`, `.musicxml`, `.xml`) et de Books (`.choralbook`), y compris sur la Web PWA.
@@ -49,7 +50,7 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 
 ### F4 — Modes au toucher & contrôles de lecture
 1. **Mode « Oreille » (par défaut à l'arrêt)** :
-   * Simple clic sur une note → écoute immédiate (avec timbre, volume, octave et transposition du pupitre).
+   * Simple clic sur une note (zone de clic élargie autour de la note, surlignée au survol) → écoute immédiate (avec timbre, volume, octave et transposition du pupitre).
    * Bouton **Accord de départ** → joue simultanément la première note de chaque voix active sur la mesure courante.
 2. **Mode « Suivi » (actif pendant la lecture)** :
    * 1er tap sur une note → recalage immédiat du curseur.
@@ -74,7 +75,7 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
   * Réglage rapide de la note sélectionnée : note ↔ silence, altérations (`♮ / ♯ / ♭`), durées, point, triolet, liaisons (y compris inter-mesures), suppression, raccourcis clavier (`↑/↓/←/→/Suppr`).
   * **Paroles** : champ *Parole* sur la note sélectionnée (`Glo-` si le mot continue, `a_` pour une syllabe tenue), passage à la note suivante par `Entrée`/`Tab`, syllabes affichées sous la portée interactive.
   * Édition de l'armure, du chiffrage (`4/4`, `3/4`, `5/4`, `7/4`, `6/8`, `7/8`, etc.) et de la clef (avec option *Toutes les voix*).
-  * Aperçu compact de l'extrait PDF original et bouton **Écouter** au tempo du morceau.
+  * **Extrait du PDF original** : la mesure est encadrée dans son contexte (mesures voisines, autres pupitres, paroles) ; un clic l'agrandit. Bouton **Écouter** au tempo du morceau.
 * **Relecture approfondie automatique (optionnel)** : section secondaire dépliable permettant, à la demande, de relancer une analyse haute précision (500 DPI) avec options (*Masquer paroles*, *Scan pâle*, *Encre épaisse*, *Voix simple*, *Armure & clef*).
 
 ### F6 — Books, session & préférences de l'application

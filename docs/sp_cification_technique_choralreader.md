@@ -76,6 +76,7 @@ whatsthepart/
         ├── homr_onnx.rs                 # Session `ort` 2.0 encodeur/décodeur `homr` + vocabulaire
         ├── homr_musicxml.rs             # Génération MusicXML 3.1, intégrité 48 div, édition ciblée
         ├── lyrics.rs                    # Paroles PDF vectoriel → `<lyric>` (placement géométrique, sans dictionnaire)
+        ├── lyrics_ocr.rs                # Paroles des scans : PP-OCRv5 latin (ONNX), téléchargement vérifié SHA-256
         ├── omr_eval.rs                  # Banc de test synthétique MusicXML → PDF → OMR
         └── gdrive.rs                    # Socle Google Drive API v3 + OAuth 2.0 PKCE
 ```
@@ -140,5 +141,7 @@ whatsthepart/
 ---
 
 ## 9. Validation & tests
-* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **45 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:`, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons, altérations, modulations, édition ciblée) et l'audio sans clic.
+* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **62 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:` écrites et conservées, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons, altérations, modulations, édition ciblée), les paroles (texte PDF positionné, tirets et prolongations, placement, édition, lecture des scans) et l'audio (sans clic, planification à l'échantillon près, sons de métronome).
+* **Tests frontend** (`npm test`, Vitest) : **28 tests** sur le déroulé des reprises (voltas, D.C., D.S., Coda, Fine), la frise d'exécution, le métronome et le séquenceur de lecture (horloge simulée : tempo, boucle progressive, décompte, déplacement, pause).
+* **Bancs manuels** (lents, `--ignored`) : `benchmark_choral_stress_suite_clean_and_scanned` et `real_pdf_lyrics_report` (paroles sur de vrais PDF ; variables `LYRICS_PDF_DIR`, `LYRICS_MODELS_DIR`, `LYRICS_OCR_DIR`).
 * **Builds frontend** : `npm run build` (cible Tauri) et `npm run build:web` (cible PWA `dist-web/`).

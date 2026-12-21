@@ -745,11 +745,66 @@ export function ScoreViewer({
     }
   };
 
+  /**
+   * Note visée par un clic : la note exactement sous le pointeur, sinon la plus proche dans une zone
+   * élargie autour de sa tête (≈ 1,6 largeur de tête horizontalement, 1,3 hauteur verticalement),
+   * cherchée dans le système sous le pointeur. Rend les notes faciles à toucher, même au doigt.
+   */
+  const findNoteGroupNear = (
+    target: Element | null,
+    host: Element,
+    clientX: number,
+    clientY: number,
+  ): Element | null => {
+    const direct = target?.closest("g.note");
+    if (direct) return direct;
+    const scope = target?.closest("g.system") ?? host;
+    let best: Element | null = null;
+    let bestDist = Infinity;
+    for (const note of Array.from(scope.querySelectorAll("g.note[id]"))) {
+      const head = note.querySelector("g.notehead") ?? note;
+      const r = head.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const rx = Math.max(r.width * 1.6, 10);
+      const ry = Math.max(r.height * 1.3, 9);
+      const dx = (clientX - (r.left + r.width / 2)) / rx;
+      const dy = (clientY - (r.top + r.height / 2)) / ry;
+      const d = dx * dx + dy * dy;
+      if (d <= 1 && d < bestDist) {
+        bestDist = d;
+        best = note;
+      }
+    }
+    return best;
+  };
+
+  const hoverNoteRef = useRef<Element | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const setHoverNote = (note: Element | null) => {
+    if (hoverNoteRef.current === note) return;
+    hoverNoteRef.current?.classList.remove("choral-note-near");
+    note?.classList.add("choral-note-near");
+    hoverNoteRef.current = note;
+  };
+
+  const handleSvgPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== "mouse" || hoverRafRef.current !== null) return;
+    const host = event.currentTarget;
+    const { clientX, clientY } = event;
+    const target = event.target as Element | null;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      setHoverNote(
+        target?.closest(".cursor-grab-handle") ? null : findNoteGroupNear(target, host, clientX, clientY),
+      );
+    });
+  };
+
   const handleSvgPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     const target = event.target as Element | null;
     if (target?.closest(".cursor-grab-handle")) return;
 
-    const noteGroup = target?.closest("g.note");
+    const noteGroup = findNoteGroupNear(target, event.currentTarget, event.clientX, event.clientY);
     if (!noteGroup) return;
 
     const noteId = noteGroup.getAttribute("id");
@@ -778,7 +833,7 @@ export function ScoreViewer({
     const target = event.target as Element | null;
     if (target?.closest(".cursor-grab-handle")) return;
 
-    const noteGroup = target?.closest("g.note");
+    const noteGroup = findNoteGroupNear(target, event.currentTarget, event.clientX, event.clientY);
     if (noteGroup) {
       const noteId = noteGroup.getAttribute("id");
       const entry = noteId ? noteIndex.get(noteId) : undefined;
@@ -1038,6 +1093,8 @@ export function ScoreViewer({
             }}
             className="verovio-page-sheet"
             onPointerDown={handleSvgPointerDown}
+            onPointerMove={handleSvgPointerMove}
+            onPointerLeave={() => setHoverNote(null)}
             onDoubleClick={handleSvgDoubleClick}
             onContextMenu={handleSvgContextMenu}
           >

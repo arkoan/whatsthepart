@@ -2492,29 +2492,51 @@ fn rasterize_single_page_number_from_pdf(
     )
 }
 
+/// Extrait du PDF original pour l'éditeur de mesure : la mesure visée est **encadrée** (et
+/// légèrement teintée) au milieu de son contexte — mesures voisines, portées du dessus et du
+/// dessous, paroles — au lieu d'être découpée au ras de la portée.
 fn render_measure_crop_data_url(
     gray: &[u8],
     width: u32,
     height: u32,
-    staff: &DetectedStaff,
+    staves: &[DetectedStaff],
+    staff_idx: usize,
     x0: u32,
     x1: u32,
 ) -> Result<String, String> {
+    let staff = staves
+        .get(staff_idx)
+        .ok_or_else(|| "Portée introuvable pour l'extrait.".to_string())?;
     let unit = staff.unit_size().max(10.0);
-    let pad_x = (1.6 * unit).round() as u32;
-    let pad_top = (3.2 * unit).round() as u32;
-    let pad_bot = (3.6 * unit).round() as u32;
 
-    let cx0 = x0.saturating_sub(pad_x).min(width.saturating_sub(1));
+    // Contexte horizontal : environ une mesure de chaque côté (au moins 10 interlignes).
+    let measure_w = x1.saturating_sub(x0).max(1);
+    let pad_x = measure_w.max((10.0 * unit) as u32);
+    let cx0 = x0.saturating_sub(pad_x);
     let cx1 = (x1 + pad_x).min(width).max(cx0 + 1);
-    let cy0 = staff.y_top.saturating_sub(pad_top).min(height.saturating_sub(1));
-    let cy1 = (staff.y_bottom + pad_bot).min(height).max(cy0 + 1);
+
+    // Contexte vertical : portée voisine du dessus et du dessous (autres pupitres, paroles).
+    let above = staff_idx
+        .checked_sub(1)
+        .and_then(|i| staves.get(i))
+        .filter(|s| s.y_bottom < staff.y_top);
+    let below = staves.get(staff_idx + 1).filter(|s| s.y_top > staff.y_bottom);
+    let cy0 = match above {
+        Some(s) => s.y_top.saturating_sub((1.5 * unit) as u32),
+        None => staff.y_top.saturating_sub((5.0 * unit) as u32),
+    }
+    .min(height.saturating_sub(1));
+    let cy1 = match below {
+        Some(s) => s.y_bottom + (1.5 * unit) as u32,
+        None => staff.y_bottom + (8.0 * unit) as u32,
+    }
+    .min(height)
+    .max(cy0 + 1);
 
     let cw = cx1 - cx0;
     let ch = cy1 - cy0;
     let pw = width as usize;
     let mut rgb = RgbImage::new(cw, ch);
-
     for y in 0..ch {
         let src_row = ((cy0 + y) as usize) * pw;
         for x in 0..cw {
@@ -2523,24 +2545,36 @@ fn render_measure_crop_data_url(
         }
     }
 
-    // Trace un fin cadre bleu autour de la mesure cible pour la repérer instantanément.
-    let bx0 = x0.saturating_sub(cx0).min(cw.saturating_sub(1));
-    let bx1 = x1.saturating_sub(cx0).min(cw.saturating_sub(1));
-    let by0 = staff.y_top.saturating_sub(cy0).min(ch.saturating_sub(1));
-    let by1 = staff.y_bottom.saturating_sub(cy0).min(ch.saturating_sub(1));
-    let blue = Rgb([56, 189, 248]);
-    for x in bx0..=bx1 {
-        rgb.put_pixel(x, by0, blue);
-        rgb.put_pixel(x, by1, blue);
-    }
+    // Cadre émeraude épais autour de la mesure visée (portée + marges), intérieur légèrement teinté.
+    let margin = (0.9 * unit) as u32;
+    let bx0 = x0.saturating_sub(cx0);
+    let bx1 = x1.saturating_sub(cx0).min(cw - 1);
+    let by0 = staff.y_top.saturating_sub(margin).saturating_sub(cy0);
+    let by1 = (staff.y_bottom + margin).saturating_sub(cy0).min(ch - 1);
+    let thickness = ((unit * 0.28).round() as u32).clamp(2, 8);
+    let frame = [16u8, 185, 129];
+    let tint = [16.0f32, 185.0, 129.0];
     for y in by0..=by1 {
-        rgb.put_pixel(bx0, y, blue);
-        rgb.put_pixel(bx1, y, blue);
+        for x in bx0..=bx1 {
+            let on_border = x < bx0 + thickness
+                || x + thickness > bx1
+                || y < by0 + thickness
+                || y + thickness > by1;
+            let px = rgb.get_pixel_mut(x, y);
+            if on_border {
+                *px = Rgb(frame);
+            } else {
+                for c in 0..3 {
+                    px.0[c] = (px.0[c] as f32 * 0.86 + tint[c] * 0.14).round() as u8;
+                }
+            }
+        }
     }
 
-    let final_img = if cw > 1100 {
-        let new_h = ((ch as f32) * (1100.0 / cw as f32)).round().max(1.0) as u32;
-        image::imageops::resize(&rgb, 1100, new_h, FilterType::Triangle)
+    let max_w = 1400u32;
+    let final_img = if cw > max_w {
+        let new_h = ((ch as f32) * (max_w as f32 / cw as f32)).round().max(1.0) as u32;
+        image::imageops::resize(&rgb, max_w, new_h, FilterType::Triangle)
     } else {
         rgb
     };
@@ -3014,7 +3048,6 @@ pub fn reanalyze_measure_in_project(
                             })
                             .map(|(i, _)| i)
                             .unwrap_or(0);
-                        let st = &page_fast.staves[s_idx];
                         let mx0 = (loc.x0_norm * page_fast.width as f32)
                             .round()
                             .clamp(0.0, (page_fast.width.saturating_sub(1)) as f32)
@@ -3027,7 +3060,8 @@ pub fn reanalyze_measure_in_project(
                             &page_fast.gray,
                             page_fast.width,
                             page_fast.height,
-                            st,
+                            &page_fast.staves,
+                            s_idx,
                             mx0,
                             mx1,
                         )
@@ -3203,7 +3237,15 @@ pub fn reanalyze_measure_in_project(
     };
 
     let crop_image_data_url =
-        render_measure_crop_data_url(&page500.gray, page500.width, page500.height, staff, mx0, mx1)
+        render_measure_crop_data_url(
+            &page500.gray,
+            page500.width,
+            page500.height,
+            &page500.staves,
+            staff_idx,
+            mx0,
+            mx1,
+        )
             .ok();
 
     // 3. Prépare 4 passes complémentaires à 500 DPI :

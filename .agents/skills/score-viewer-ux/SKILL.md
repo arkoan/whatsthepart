@@ -21,7 +21,7 @@ description: >-
    - Rendu SVG via `src/services/verovioEngine.ts` (modes *Continu* et *Paginé*).
    - **Curseur vertical rouge invariant au zoom** : positionné en pourcentages exacts dans `.verovio-svg-host` pour ne jamais se décaler ni chevaucher deux systèmes lorsqu'on zoome.
    - **Interactions précises** :
-     - **Simple clic** sur une note (mode *Oreille*) : joue uniquement la note.
+     - **Simple clic** sur une note (mode *Oreille*) : joue uniquement la note. La zone cliquable est élargie (`findNoteGroupNear` : ≈ 1,6 × largeur et 1,3 × hauteur de la tête, dans le système sous le pointeur) et la note visée s'allume au survol (`choral-note-near`).
      - **Double-clic** sur la partition : déplace le curseur à cet endroit.
      - **Glisser la poignée rouge** (cercle en haut du curseur uniquement, `pointer-events: none` sur la ligne verticale) : déplace librement la barre de lecture sans bloquer les clics sur les notes.
      - **Clic droit** (ou clic à 2 doigts sur trackpad Mac) sur une mesure : ouvre l'éditeur de mesure directement sur cette voix et cette mesure.
@@ -37,6 +37,7 @@ description: >-
      - Zone **`+`** interactive à droite de la portée pour insérer une note directement à la hauteur cliquée.
      - Barre compacte de sélection (note/silence, altérations `♮/♯/♭`, durées, point, triolet, liaisons inter-mesures, suppression, raccourcis `↑/↓/←/→/Suppr`).
      - Champ **Parole** de la note sélectionnée (forme imprimée : `Glo-` si le mot continue, `a_` pour une syllabe tenue) ; `Entrée`/`Tab` passe à la note chantée suivante, `Maj+Tab` à la précédente. Les syllabes s'affichent sous la portée et sont cliquables. Une relecture automatique conserve les paroles (`withLyricsFrom`).
+   - **Extrait du PDF original encadré, jamais découpé au ras** (`render_measure_crop_data_url`) : la mesure est encadrée en émeraude (intérieur légèrement teinté) au milieu de son contexte — ~1 mesure de chaque côté, portées voisines, paroles. Clic sur l'extrait : agrandissement à taille réelle avec défilement.
    - Section **Relecture approfondie automatique (optionnel)** repliée par défaut, déclenchée uniquement sur demande explicite.
 
 5. **Mixeur latéral & popovers (`src/components/MixerPanel.tsx`)**
