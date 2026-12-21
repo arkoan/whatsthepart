@@ -1387,6 +1387,15 @@ mod tests {
     }
 
     #[test]
+    fn stereo_mix_pans_and_normalises() {
+        let mix = mix_stereo(&[(vec![1.0, 1.0], -1.0), (vec![0.5], 1.0)]);
+        assert_eq!(mix.len(), 4);
+        assert!((mix[0] - 0.9).abs() < 1e-4); // gauche = piste 1 seule, crête 0,9
+        assert!(mix[1] > 0.0 && mix[1] < mix[0]); // droite = piste 2
+        assert!(mix[3].abs() < 1e-4); // 2e échantillon : piste 1 à gauche seulement
+    }
+
+    #[test]
     fn voice_follows_the_section_name() {
         assert_eq!(gender_for_part_label("Soprano"), 0.0);
         assert_eq!(gender_for_part_label("Alto 1"), 0.0);
@@ -1503,6 +1512,110 @@ mod tests {
             devs.get(devs.len() / 2).copied().unwrap_or(0.0).abs()
         );
         println!("écrit : {}", out.display());
+    }
+}
+
+/// Mixe des pistes mono en stéréo (panoramique par piste, -1 = gauche … 1 = droite) et ramène la
+/// crête à 0,9. Renvoie les échantillons entrelacés G/D.
+pub fn mix_stereo(tracks: &[(Vec<f32>, f32)]) -> Vec<f32> {
+    let len = tracks.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    let mut out = vec![0.0f32; len * 2];
+    for (t, pan) in tracks {
+        let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let (gl, gr) = (a.cos(), a.sin());
+        for (i, s) in t.iter().enumerate() {
+            out[2 * i] += s * gl;
+            out[2 * i + 1] += s * gr;
+        }
+    }
+    let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if peak > 0.0 {
+        let g = 0.9 / peak;
+        out.iter_mut().for_each(|s| *s *= g);
+    }
+    out
+}
+
+pub fn write_wav_stereo(path: &Path, interleaved: &[f32]) -> Result<(), String> {
+    let mut b = Vec::with_capacity(44 + interleaved.len() * 2);
+    let data_len = (interleaved.len() * 2) as u32;
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    b.extend_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+    b.extend_from_slice(&4u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for s in interleaved {
+        b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    fs::write(path, b).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod choir_mix {
+    use super::*;
+
+    /// Banc d'essai : toutes les parties d'un MusicXML chantées et mixées.
+    /// `SINGING_VB_DIR`, `SINGING_XML`, `SINGING_BPM`, `SINGING_LANG`, `SINGING_CMUDICT`,
+    /// `SINGING_MEASURES` (défaut : tout), `SINGING_OUT` (préfixe des fichiers).
+    #[test]
+    #[ignore]
+    fn render_choir_mix() {
+        let vb_dir = PathBuf::from(std::env::var("SINGING_VB_DIR").expect("SINGING_VB_DIR"));
+        let xml = fs::read_to_string(std::env::var("SINGING_XML").expect("SINGING_XML")).unwrap();
+        let bpm: f64 = std::env::var("SINGING_BPM").ok().and_then(|v| v.parse().ok()).unwrap_or(90.0);
+        let measures: usize = std::env::var("SINGING_MEASURES").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let prefix = std::env::var("SINGING_OUT").unwrap_or_else(|_| "choeur".into());
+        let lang = std::env::var("SINGING_LANG").unwrap_or_else(|_| "fr".into());
+        let en_dict = match std::env::var("SINGING_CMUDICT") {
+            Ok(p) => load_cmudict(Path::new(&p)).unwrap(),
+            Err(_) => EnDict::new(),
+        };
+        let mut vb = Voicebank::load(&vb_dir).unwrap();
+        let ids: Vec<String> = blocks(&xml, "score-part")
+            .iter()
+            .filter_map(|b| {
+                let i = b.find("id=\"")? + 4;
+                Some(b[i..i + b[i..].find('"')?].to_string())
+            })
+            .collect();
+        let n = ids.len().max(1);
+        let mut tracks = Vec::new();
+        let total = std::time::Instant::now();
+        for (k, id) in ids.iter().enumerate() {
+            let label = part_label(&xml, id);
+            let mut notes = extract_part_notes(&xml, id, bpm, measures);
+            if notes.iter().all(|x| x.lyric.is_none()) {
+                let syl = if lang == "en" { "loo" } else { "lou" };
+                for x in notes.iter_mut().filter(|x| x.midi.is_some()) {
+                    x.lyric = Some((syl.to_string(), "single".to_string()));
+                }
+            }
+            vb.gender = gender_for_part_label(&label);
+            let t = std::time::Instant::now();
+            let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 20, 10)).unwrap();
+            println!(
+                "{label} ({}) : {:.0}s de chant en {:.0}s",
+                if vb.gender > 0.0 { "homme" } else { "femme" },
+                wave.len() as f32 / SAMPLE_RATE as f32,
+                t.elapsed().as_secs_f32()
+            );
+            let stem = format!("{prefix}-{}.wav", label.to_lowercase().replace(' ', "-"));
+            write_wav(Path::new(&stem), &wave).unwrap();
+            // Panoramique doux : premier pupitre à gauche, dernier à droite.
+            let pan = if n > 1 { -0.5 + k as f32 / (n - 1) as f32 } else { 0.0 };
+            tracks.push((wave, pan));
+        }
+        let mix = mix_stereo(&tracks);
+        let out = format!("{prefix}-choeur.wav");
+        write_wav_stereo(Path::new(&out), &mix).unwrap();
+        println!("mixage : {out} ({:.0}s, calcul total {:.0}s)", mix.len() as f32 / 2.0 / SAMPLE_RATE as f32, total.elapsed().as_secs_f32());
     }
 }
 
