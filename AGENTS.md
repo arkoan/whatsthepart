@@ -14,6 +14,7 @@
    - Tout appel natif (audio, fichiers, Books, import PDF, réanalyse) passe exclusivement par `PlatformAdapter` (`src/platform/tauriAdapter.ts` et `src/platform/webAdapter.ts`).
 4. **Tests & validation obligatoires avant commit** :
    - Frontend Tauri + PWA : `npm run build && npm run build:web`
+   - Logique frontend (déroulé des reprises, séquenceur de lecture) : `npm test`
    - Cœur Rust : `cargo test --lib` (dans `src-tauri/`)
 
 ## Skills métier disponibles (`.agents/skills/`)

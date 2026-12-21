@@ -114,6 +114,11 @@ export async function renderMusicXmlWithVerovio(
   const onsetBeatById = new Map<string, number>();
   const durationBeatById = new Map<string, number>();
   const measureStartBeatById = new Map<string, number>();
+  // Durée réelle de chaque mesure (1re occurrence). Verovio déplie les reprises dans sa carte
+  // temporelle : la mesure suivante dans la partition ne commence donc pas forcément à la fin
+  // de la précédente (ex. après `:||`, la mesure 3 démarre à 16 et non à 8).
+  const measureDurationById = new Map<string, number>();
+  let openMeasure: { id: string; start: number } | null = null;
   let maxBeat = 0;
 
   for (const entry of timemap) {
@@ -122,6 +127,12 @@ export async function renderMusicXmlWithVerovio(
       maxBeat = beat;
     }
     const measureOn = (entry as { measureOn?: string }).measureOn;
+    if (typeof measureOn === "string") {
+      if (openMeasure && !measureDurationById.has(openMeasure.id) && beat > openMeasure.start) {
+        measureDurationById.set(openMeasure.id, beat - openMeasure.start);
+      }
+      openMeasure = { id: measureOn, start: beat };
+    }
     if (typeof measureOn === "string" && !measureStartBeatById.has(measureOn)) {
       measureStartBeatById.set(measureOn, beat);
     }
@@ -261,10 +272,16 @@ export async function renderMusicXmlWithVerovio(
       endBeat: raw.maxNoteEndBeat ?? fallbackStart,
     };
   });
+  if (openMeasure && !measureDurationById.has(openMeasure.id) && maxBeat > openMeasure.start) {
+    measureDurationById.set(openMeasure.id, maxBeat - openMeasure.start);
+  }
   for (let i = 0; i < measures.length; i += 1) {
+    const ownDuration =
+      measures[i].elementId !== null ? measureDurationById.get(measures[i].elementId!) : undefined;
     const nextStart =
       i + 1 < measures.length ? measures[i + 1].startBeat : totalBeats;
-    measures[i].endBeat = Math.max(measures[i].startBeat + 0.25, nextStart);
+    const end = ownDuration !== undefined ? measures[i].startBeat + ownDuration : nextStart;
+    measures[i].endBeat = Math.max(measures[i].startBeat + 0.25, end);
   }
 
   // Calcule la durée audio cumulée (`soundDurationBeats`) pour chaque note qui démarre une liaison `<tie>`.

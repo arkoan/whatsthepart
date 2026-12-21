@@ -46,11 +46,15 @@ description: >-
 6. **Popup d'import PDF compacte (`src/components/PdfImportModal.tsx`)**
    - Largeur compacte (`470px`), explications regroupées dans des info-bulles (`HelpCircle`), zéro texte technique envahissant.
 
-7. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
+7. **Outils de répétition (`src/components/RehearsalBar.tsx`)** dans la barre de transport : vitesse `50–120 %`, *Métronome*, *Décompte*, *Boucle* (popover : mesures de début/fin, *Accélérer à chaque passage*, touche `L` : début → fin → arrêt) et *Repères* (repères imprimés `<rehearsal>` + repères nommés enregistrés dans `BookItem.markers`). Popovers en portail `position: fixed; z-index: 9999`.
+
+8. **Session & accueil** : `src/services/session.ts` (`localStorage`, clé `whatsthepart_session_v1`) mémorise Book, morceau, position du curseur, Continu/Paginé, panneau latéral, mixeur, vitesse et réglages d'affichage de `ScoreViewer` ; l'application se rouvre dans cet état. Aucune partition de démonstration : sans morceau, écran d'accueil (*Importer un PDF* / *Ouvrir*).
+
+9. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
    - Le pupitre par défaut (`Aucun`, `Soprano`, `Alto`, `Ténor`, `Basse` ou personnalisé) et son mode (`En avant (A)` / `Solo (S)`) sont stockés au niveau de l'application (`localStorage`, clé `whatsthepart_app_prefs_v1`), indépendants des Books, et accessibles depuis la sidebar ou `⌘,`.
 
 ## Validation
 
 ```bash
-npm run build && npm run build:web
+npm run build && npm run build:web && npm test
 ```

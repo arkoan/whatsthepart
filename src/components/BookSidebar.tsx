@@ -227,7 +227,9 @@ export function BookSidebar({
           {!activeBook || filteredItems.length === 0 ? (
             <p className="sidebar-empty">
               {activeBook
-                ? "Aucun morceau ne correspond au filtre."
+                ? activeBook.items.length === 0
+                  ? "Ce Book est vide : importez un PDF ou ouvrez une partition pour l'ajouter."
+                  : "Aucun morceau ne correspond au filtre."
                 : "Créez votre premier Book."}
             </p>
           ) : (

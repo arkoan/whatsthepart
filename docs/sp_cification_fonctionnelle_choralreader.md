@@ -54,7 +54,13 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 2. **Mode « Suivi » (actif pendant la lecture)** :
    * 1er tap sur une note → recalage immédiat du curseur.
    * 2e tap sur une note suivante → calcul et lissage automatique du BPM (plage 30–220 BPM, timeout 12 s).
-3. **Barre de transport compacte** :
+3. **Outils de répétition** :
+   * **Reprises** (`||: :||`, 1re/2e fois, D.C., D.S., Coda, Fine) jouées dans l'ordre d'exécution, y compris pour les PDF importés.
+   * **Boucle A–B** (bouton *Boucle* ou touche `L`) avec option *Accélérer à chaque passage* (ex. de 70 % à 100 % par paliers de 5 %).
+   * **Métronome** (accent sur le 1er temps, battue à la noire pointée en 6/8) et **Décompte** d'une mesure avant le départ.
+   * **Vitesse de lecture en %** (50 à 120 %) sans modifier le tempo enregistré du morceau.
+   * **Repères** : repères imprimés sur la partition et repères nommés (« Refrain », « Coda »…) enregistrés dans le Book.
+4. **Barre de transport compacte** :
    * Navigation morceau précédent / suivant du Book, distincte des boutons de lecture (**Début**, **−1 mesure**, **Lecture/Pause**, **+1 mesure**).
    * **Tempo éditable au clic-glissé** horizontal/vertical (ou saisie / `-` `+`) avec **persistance automatique par morceau**.
    * **Transposition globale** en demi-tons (`-12` à `+12`).
@@ -71,7 +77,8 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
   * Aperçu compact de l'extrait PDF original et bouton **Écouter** au tempo du morceau.
 * **Relecture approfondie automatique (optionnel)** : section secondaire dépliable permettant, à la demande, de relancer une analyse haute précision (500 DPI) avec options (*Masquer paroles*, *Scan pâle*, *Encre épaisse*, *Voix simple*, *Armure & clef*).
 
-### F6 — Books & préférences de l'application
+### F6 — Books, session & préférences de l'application
+* **Reprise de session** : à la réouverture, même Book, même morceau, même mesure, même affichage (Continu/Paginé, côte à côte, zooms, vitesse). Aucune partition de démonstration : sans morceau ouvert, un écran d'accueil propose d'importer un PDF ou d'ouvrir une partition.
 * **Gestion complète des Books** : création, fenêtre *Propriétés du Book* (nom, chorale, saison, notes), filtre par titre, réordonnancement, suppression, import/export `.choralbook`.
 * **Menu natif complet** (macOS/bureau) : *Préférences…* (`⌘,`), *Fichier* (*Ouvrir*, *Importer un PDF*, *Sauvegarder*, *Sauvegarder sous…*), *Book*, *Lecture*.
 * **Préférences de l'application (`⌘,`)** : choix du **pupitre par défaut** (*Aucun*, *Soprano*, *Alto*, *Ténor*, *Basse* ou personnalisé) et de son mode (*En avant (A)* / *Solo (S)*), indépendant des Books et appliqué automatiquement à chaque ouverture de morceau si *Mon pupitre* est coché.
@@ -87,6 +94,5 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 ---
 
 ## 5. Évolutions futures envisagées
-* Boucle A–B dédiée et métronome avec décompte.
 * Synchronisation et partage cloud optionnel via Google Drive (OAuth 2.0 PKCE).
 * Option de délégation serveur OMR (`RemoteServerOmrBackend`) pour accélérer l'import PDF sur smartphones modestes.

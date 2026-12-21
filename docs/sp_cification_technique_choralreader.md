@@ -46,6 +46,9 @@ whatsthepart/
 │   │   ├── useTempoTap.ts               # Recalage + lissage pondéré 0.65 / 0.35
 │   │   └── usePinchZoom.ts              # Pinch-to-zoom trackpad indépendant par volet
 │   ├── services/
+│   │   ├── performance.ts               # Déroulé reprises/voltas/D.C./D.S., frise d'exécution, clics de métronome
+│   │   ├── playbackScheduler.ts         # Séquenceur audio (lookahead 150 ms), boucle A–B, décompte
+│   │   ├── session.ts                   # Reprise de session (Book, morceau, mesure, affichage)
 │   │   ├── musicxml.ts                  # Parse/import fichiers .musicxml/.mxl/.choral
 │   │   └── verovioEngine.ts             # Rendu Verovio WASM + index notes/liaisons/mesures
 │   └── components/
@@ -113,6 +116,7 @@ whatsthepart/
 ---
 
 ## 6. Moteur audio temps réel (`cpal` + `rustysynth`)
+* **Séquenceur** : le frontend planifie notes et clics 150 ms à l'avance (`PlaybackScheduler`) ; le moteur natif les déclenche à l'échantillon près (file horodatée + horloge `AudioClock` sans verrou), le Web sur `AudioContext.currentTime`. Le curseur n'est qu'un affichage de la position du séquenceur.
 * **Thread dédié sans `Mutex`** : commandes non bloquantes via `mpsc`, fin de note en nombre d'échantillons restants.
 * **Synthétiseur de secours polyphonique sans clic** : enveloppes douces d'attaque/relâchement, timbres acoustiquement distincts par programme GM si aucun SoundFont `.sf2` n'est chargé.
 * **Mixage `CC 7` + volume individuel** : `cc7 = (base_mode_level * part.volume.clamp(0.0, 1.0)).round()` avec `solo` (`127/0`), `focus` (`127/36`), `normal` (`100`), `mute` (`0`), plus `octave_offset` et transposition à la volée.
@@ -129,7 +133,7 @@ whatsthepart/
 ## 8. Commandes IPC Tauri (`src-tauri/src/lib.rs`)
 * **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project`.
 * **Projets & Books** : `load_project`, `save_project`, `save_project_as`, `list_books`, `save_book`, `export_choralbook`, `import_choralbook`.
-* **Audio & Transport** : `sync_parts`, `play_single_note`, `play_starting_chord`, `stop_note`, `stop_all_notes`, `transport_control`, `set_mix` (avec `volume`), `set_bpm`, `set_transposition`.
+* **Audio & Transport** : `schedule_playback_events` (séquenceur, notes et clics horodatés), `clear_scheduled_playback`, `sync_parts`, `play_single_note`, `play_starting_chord`, `stop_note`, `stop_all_notes`, `transport_control`, `set_mix` (avec `volume`), `set_bpm`, `set_transposition`.
 * **Google Drive (socle)** : `gdrive_status`, `gdrive_connect`, `gdrive_disconnect`, `gdrive_list_folder`, `gdrive_download_file`, `gdrive_push_book`, `gdrive_share_book`.
 * **Événements temps réel** : `omr-progress`, `omr-model-download`, `app-menu-action` (incluant `"preferences"`).
 

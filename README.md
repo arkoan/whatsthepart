@@ -14,6 +14,8 @@ Application multiplateforme **hors ligne et sans abonnement** conçue pour les c
 - **Visualisation interactive & comparaison** : modes *Continu* / *Paginé*, mode *Côte à côte* (Partition + PDF original) avec défilement synchronisé et zooms indépendants (*pinch-to-zoom* trackpad), superposition transparente, curseur de lecture rouge invariant au zoom (poignée déplaçable, double-clic pour repositionner).
 - **Mixeur par pupitre** : boutons `S` (*Solo*), `A` (*En avant*), `E` (*Égal*), `M` (*Muet*), **curseur de volume individuel `0–100 %`**, octaveur `-1 / 0 / +1`, choix d'instrument (menu portail toujours au premier plan), renommage direct des voix et accord de départ.
 - **Éditeur visuel instantané par mesure** : clic droit (ou clic à 2 doigts sur Mac) sur n'importe quelle mesure pour ouvrir immédiatement une **portée SVG interactive** (glisser-déposer vertical des notes avec retour sonore, ajout au clic dans la zone `+`, durées, point, triolet, altérations, liaisons, armure/chiffrage/clef) + **relecture approfondie automatique** optionnelle à la demande.
+- **Outils de répétition** : reprises, 1re/2e fois, D.C./D.S./Coda jouées dans l'ordre ; lecture au rythme exact (indépendante de l'affichage) ; **boucle A–B** avec accélération progressive ; **métronome** et **décompte** ; **vitesse en %** ; **repères** imprimés ou nommés (« Refrain », « Coda »…).
+- **Reprise de session** : l'application se rouvre sur le même Book, le même morceau et la même mesure, avec le même affichage.
 - **Suivi de tempo & persistance** : modes *Oreille* et *Suivi* (recalage + déduction du BPM par double-tap), réglage du tempo par clic-glissé, sauvegarde automatique du tempo par morceau, gestion des **Books** (propriétés, réordonnancement, import/export `.choralbook`) et **Préférences de l'application** (`⌘,`) pour mémoriser son pupitre par défaut sur tous les Books.
 
 ---
@@ -39,6 +41,9 @@ npm run build
 # Build Web PWA statique (dist-web/)
 npm run build:web
 
+# Tests frontend (reprises, séquenceur de lecture)
+npm test
+
 # Tests unitaires Rust (OMR, MusicXML, audio)
 cd src-tauri && cargo test --lib
 ```
@@ -50,6 +55,7 @@ cd src-tauri && cargo test --lib
 - `Espace` : Lecture / Pause
 - `←` / `→` : Mesure précédente / suivante
 - `Début` (`Home`) : Revenir à la mesure 1
+- `L` : Boucle (1er appui : début, 2e : fin, 3e : arrêt)
 - `Clic droit` (ou 2 doigts sur Mac) sur une mesure : Modifier la mesure sur portée interactive
 - `Double-clic` sur la partition : Déplacer le curseur de lecture
 - `⌘,` : Préférences de l'application (pupitre par défaut)

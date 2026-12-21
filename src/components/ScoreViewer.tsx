@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { loadSession, saveSession } from "../services/session";
 import {
   ChevronLeft,
   ChevronRight,
@@ -164,20 +165,42 @@ export function ScoreViewer({
   onCursorDragStateChange,
   onRequestMeasureRepair,
 }: ScoreViewerProps) {
-  const [verovioZoom, setVerovioZoom] = useState<number>(100);
-  const [rasterZoom, setRasterZoom] = useState<number>(100);
-  const [syncSplitScroll, setSyncSplitScroll] = useState<boolean>(true);
-  const [darkStandMode, setDarkStandMode] = useState<boolean>(false);
+  // Réglages d'affichage restaurés depuis la dernière session.
+  const savedView = useMemo(() => loadSession().viewer ?? {}, []);
+  const [verovioZoom, setVerovioZoom] = useState<number>(savedView.verovioZoom ?? 100);
+  const [rasterZoom, setRasterZoom] = useState<number>(savedView.rasterZoom ?? 100);
+  const [syncSplitScroll, setSyncSplitScroll] = useState<boolean>(
+    savedView.syncSplitScroll ?? true,
+  );
+  const [darkStandMode, setDarkStandMode] = useState<boolean>(savedView.darkStandMode ?? false);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [beatAnchors, setBeatAnchors] = useState<BeatAnchorRect[]>([]);
   const [systemsGeometry, setSystemsGeometry] = useState<SystemGeometry[]>([]);
   const [isDraggingCursor, setIsDraggingCursor] = useState<boolean>(false);
 
   // Contrôles de superposition / comparaison du raster PDF original
-  const [rasterMode, setRasterMode] = useState<RasterViewMode>("score");
-  const [overlayOpacity, setOverlayOpacity] = useState<number>(45);
+  const [rasterMode, setRasterMode] = useState<RasterViewMode>(
+    savedView.rasterMode === "overlay" || savedView.rasterMode === "split"
+      ? (savedView.rasterMode as RasterViewMode)
+      : "score",
+  );
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(savedView.overlayOpacity ?? 45);
   const [overlayOffsetY, setOverlayOffsetY] = useState<number>(0);
-  const [overlayScale, setOverlayScale] = useState<number>(100);
+  const [overlayScale, setOverlayScale] = useState<number>(savedView.overlayScale ?? 100);
+
+  useEffect(() => {
+    saveSession({
+      viewer: {
+        verovioZoom,
+        rasterZoom,
+        syncSplitScroll,
+        darkStandMode,
+        rasterMode,
+        overlayOpacity,
+        overlayScale,
+      },
+    });
+  }, [verovioZoom, rasterZoom, syncSplitScroll, darkStandMode, rasterMode, overlayOpacity, overlayScale]);
 
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const rasterPageImgRefs = useRef<Map<number, HTMLImageElement | null>>(

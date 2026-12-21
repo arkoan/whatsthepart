@@ -19,9 +19,10 @@ import { MixerPanel } from "./components/MixerPanel";
 import { PdfImportModal } from "./components/PdfImportModal";
 import { ScoreViewer } from "./components/ScoreViewer";
 import { TransportBar } from "./components/TransportBar";
-import { BUILTIN_DEMO_SCORES } from "./data/demoScores";
+import { loadSession, saveSession } from "./services/session";
 import { useTempoTap } from "./hooks/useTempoTap";
 import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
+import { WhatsThePartLogo } from "./components/WhatsThePartLogo";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
   buildProjectMetaFromMusicXml,
@@ -45,50 +46,38 @@ import type {
   TouchMode,
 } from "./types/choral";
 
+/** Book vide créé au tout premier lancement (aucune partition de démonstration). */
 function createDefaultBook(): BookPayload {
   return {
     schema_version: 1,
-    book_id: "book-repetition-demo",
-    title: "Concert de printemps 2027",
+    book_id: "book-mon-repertoire",
+    title: "Mon répertoire",
     updated_at: new Date().toISOString(),
-    items: [
-      {
-        score_id: "cantique-demo",
-        file_path: "scores/cantique-demo.choral",
-        order: 0,
-        custom_label: "Cantique de démonstration (SATB)",
-        note: "Départ doux, bien écouter l'accord de départ",
-        override_bpm: 96,
-        override_transposition: 0,
-      },
-      {
-        score_id: "ave-verum-demo",
-        file_path: "scores/ave-verum-demo.choral",
-        order: 1,
-        custom_label: "Motet lent — Répétition",
-        note: "Respiration mesurée avant la mesure 3",
-        override_bpm: 72,
-        override_transposition: 0,
-      },
-    ],
+    items: [],
   };
 }
 
+const EMPTY_META: ProjectMeta = {
+  schema_version: 1,
+  title: "",
+  bpm: 90,
+  transposition_semitones: 0,
+  parts: [],
+};
+
 export default function App() {
   const adapter = useMemo(() => getPlatformAdapter(), []);
+  /** Session du lancement précédent (Book, morceau, mesure, affichage). */
+  const initialSession = useMemo(loadSession, []);
 
-  const [books, setBooks] = useState<BookPayload[]>([createDefaultBook()]);
+  const [books, setBooks] = useState<BookPayload[]>([]);
   const [activeBookId, setActiveBookId] = useState<string>(
-    "book-repetition-demo",
+    initialSession.bookId ?? "",
   );
-  const [activeScoreId, setActiveScoreId] = useState<string>("cantique-demo");
+  const [activeScoreId, setActiveScoreId] = useState<string>("");
 
-  const [meta, setMeta] = useState<ProjectMeta>(
-    BUILTIN_DEMO_SCORES["cantique-demo"].meta,
-  );
-  const [musicxml, setMusicxml] = useState<string>(
-    BUILTIN_DEMO_SCORES["cantique-demo"].musicxml,
-  );
+  const [meta, setMeta] = useState<ProjectMeta>(EMPTY_META);
+  const [musicxml, setMusicxml] = useState<string>("");
 
   // État Verovio WASM
   const [svgPages, setSvgPages] = useState<string[]>([]);
@@ -98,7 +87,9 @@ export default function App() {
   const [verovioVersion, setVerovioVersion] = useState<string | null>(null);
   const [isRenderingScore, setIsRenderingScore] = useState<boolean>(true);
   const [renderError, setRenderError] = useState<string | null>(null);
-  const [continuousMode, setContinuousMode] = useState<boolean>(true);
+  const [continuousMode, setContinuousMode] = useState<boolean>(
+    initialSession.continuousMode ?? true,
+  );
   const [activeProjectPath, setActiveProjectPath] = useState<string | null>(
     null,
   );
@@ -108,11 +99,20 @@ export default function App() {
   );
   const [isLoadingSourcePdf, setIsLoadingSourcePdf] = useState<boolean>(false);
   const [measureMap, setMeasureMap] = useState<OmrMeasureMap | null>(null);
-  const [showRasterGuides, setShowRasterGuides] = useState<boolean>(true);
+  const [showRasterGuides, setShowRasterGuides] = useState<boolean>(
+    initialSession.viewer?.showRasterGuides ?? true,
+  );
 
   const [touchMode, setTouchMode] = useState<TouchMode>("ear");
-  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
-  const [isMixerCollapsed, setIsMixerCollapsed] = useState<boolean>(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(
+    initialSession.sidebarOpen ?? true,
+  );
+  const [isMixerCollapsed, setIsMixerCollapsed] = useState<boolean>(
+    initialSession.mixerCollapsed ?? false,
+  );
+  /** Restauration en cours : rien n'est réenregistré tant que la session n'est pas réappliquée. */
+  const sessionRestoredRef = useRef<boolean>(false);
+  const pendingRestoreBeatRef = useRef<number | null>(null);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState<boolean>(false);
   const [bookPropsModalMode, setBookPropsModalMode] = useState<
     "edit" | "create" | null
@@ -298,8 +298,17 @@ export default function App() {
   // Rendu Verovio WASM dès que le MusicXML ou le mode Continu/Paginé change.
   useEffect(() => {
     let cancelled = false;
-    setIsRenderingScore(true);
     setRenderError(null);
+    if (!musicxml.trim()) {
+      // Aucune partition ouverte : écran d'accueil.
+      setSvgPages([]);
+      setNotes([]);
+      setMeasures([]);
+      setTotalBeats(16);
+      setIsRenderingScore(false);
+      return;
+    }
+    setIsRenderingScore(true);
 
     void renderMusicXmlWithVerovio(musicxml, {
       continuous: continuousMode,
@@ -345,31 +354,58 @@ export default function App() {
     void adapter.syncParts(initialParts, meta.transposition_semitones);
     void (async () => {
       try {
-        const stored = await adapter.listBooks();
-        if (stored.length > 0) {
-          setBooks(stored);
-          setActiveBookId(stored[0].book_id);
-          const initialItem = stored[0].items.find(
-            (i) => i.score_id === activeScoreIdRef.current,
-          );
-          if (initialItem?.override_bpm != null) {
-            const restoredBpm = Math.round(
-              Math.max(30, Math.min(220, initialItem.override_bpm)),
-            );
-            setMeta((prev) => ({ ...prev, bpm: restoredBpm }));
-            tempo.setManualBpm(restoredBpm, true);
-            void adapter.setBpm(restoredBpm);
-          }
-        } else {
+        let stored = await adapter.listBooks();
+        if (stored.length === 0) {
           const seed = createDefaultBook();
           await adapter.saveBook(seed);
-          setBooks([seed]);
-          setActiveBookId(seed.book_id);
+          stored = [seed];
+        }
+        booksRef.current = stored;
+        setBooks(stored);
+
+        // Réouvre le Book et le morceau de la dernière session (à défaut : 1er morceau du 1er Book).
+        const book =
+          stored.find((b) => b.book_id === initialSession.bookId) ?? stored[0];
+        setActiveBookId(book.book_id);
+        const ordered = [...book.items].sort((x, y) => x.order - y.order);
+        const sessionItem = ordered.find(
+          (i) =>
+            (initialSession.scoreId && i.score_id === initialSession.scoreId) ||
+            (initialSession.projectPath && i.file_path === initialSession.projectPath),
+        );
+        if (sessionItem && typeof initialSession.beat === "number") {
+          pendingRestoreBeatRef.current = initialSession.beat;
+        }
+        if (typeof initialSession.tempoFactor === "number") {
+          tempo.setTempoFactor(initialSession.tempoFactor);
+        }
+
+        if (sessionItem ?? ordered[0]) {
+          await openBookItem((sessionItem ?? ordered[0]) as BookItem);
+        } else if (initialSession.projectPath) {
+          // Morceau ouvert hors Book lors de la dernière session.
+          try {
+            const payload = await adapter.loadProject(initialSession.projectPath);
+            if (typeof initialSession.beat === "number") {
+              pendingRestoreBeatRef.current = initialSession.beat;
+            }
+            await activateLoadedProject(
+              initialSession.scoreId ?? payload.meta.title,
+              payload,
+              false,
+            );
+          } catch {
+            // Fichier déplacé ou supprimé : écran d'accueil.
+          }
         }
       } catch (err) {
         setStatusMessage(
           err instanceof Error ? err.message : "Impossible de charger les Books.",
         );
+      } finally {
+        if (pendingRestoreBeatRef.current === null) {
+          sessionRestoredRef.current = true;
+        }
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -566,22 +602,9 @@ export default function App() {
       setTouchMode("ear");
       setActiveScoreId(item.score_id);
 
-      const demo = BUILTIN_DEMO_SCORES[item.score_id];
       let nextMeta: ProjectMeta;
       let nextMusicXml: string;
-
-      if (demo) {
-        setActiveProjectPath(null);
-        setProjectLoadNonce((n) => n + 1);
-        nextMeta = {
-          ...demo.meta,
-          bpm: item.override_bpm ?? demo.meta.bpm,
-          transposition_semitones:
-            item.override_transposition ?? demo.meta.transposition_semitones,
-          parts: demo.meta.parts.map((p) => ({ ...p })),
-        };
-        nextMusicXml = demo.musicxml;
-      } else {
+      {
         try {
           const loaded = await adapter.loadProject(item.file_path);
           setActiveProjectPath(loaded.path);
@@ -1014,6 +1037,58 @@ export default function App() {
     },
     [adapter, tempo, totalBeats],
   );
+
+  // Restauration : replace le curseur à la position de la dernière session dès que la partition est prête.
+  useEffect(() => {
+    const beat = pendingRestoreBeatRef.current;
+    if (beat === null || measures.length === 0) return;
+    pendingRestoreBeatRef.current = null;
+    void handleSeekBeat(beat);
+    sessionRestoredRef.current = true;
+  }, [handleSeekBeat, measures]);
+
+  // Mémorise la session (Book, morceau, affichage) pour la rouvrir au prochain lancement.
+  useEffect(() => {
+    if (!sessionRestoredRef.current) return;
+    saveSession({
+      bookId: activeBookId || null,
+      scoreId: activeScoreId || null,
+      projectPath: activeProjectPath,
+      continuousMode,
+      sidebarOpen: isSidebarOpen,
+      mixerCollapsed: isMixerCollapsed,
+      tempoFactor: tempo.tempoFactor,
+      viewer: { showRasterGuides },
+    });
+  }, [
+    activeBookId,
+    activeScoreId,
+    activeProjectPath,
+    continuousMode,
+    isSidebarOpen,
+    isMixerCollapsed,
+    showRasterGuides,
+    tempo.tempoFactor,
+  ]);
+
+  // Position du curseur : enregistrée à chaque changement de mesure et à la fermeture.
+  const currentBeatRef = useRef<number>(0);
+  currentBeatRef.current = tempo.currentBeat;
+  useEffect(() => {
+    if (!sessionRestoredRef.current || measures.length === 0) return;
+    saveSession({ beat: measures[currentMeasureIndex]?.startBeat ?? 0 });
+  }, [currentMeasureIndex, measures]);
+  useEffect(() => {
+    const onUnload = () => {
+      if (sessionRestoredRef.current) saveSession({ beat: currentBeatRef.current });
+    };
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
+    };
+  }, []);
 
   const handlePlayPause = useCallback(async () => {
     if (tempo.isRunning) {
@@ -1542,31 +1617,75 @@ export default function App() {
           }
         />
 
-        <ScoreViewer
-          pages={svgPages}
-          parts={meta.parts}
-          notes={notes}
-          measures={measures}
-          currentBeat={tempo.currentBeat}
-          touchMode={touchMode}
-          isLoading={isRenderingScore}
-          error={renderError}
-          verovioVersion={verovioVersion}
-          continuousMode={continuousMode}
-          sourcePdfKey={`${activeProjectPath ?? "none"}#${projectLoadNonce}`}
-          sourcePdfPages={sourcePdfPages}
-          isLoadingSourcePdf={isLoadingSourcePdf}
-          measureMap={measureMap}
-          showRasterGuides={showRasterGuides}
-          onToggleContinuousMode={setContinuousMode}
-          onToggleRasterGuides={setShowRasterGuides}
-          onNoteTap={(note) => void handleNoteTap(note)}
-          onSeekBeat={(beat) => void handleSeekBeat(beat)}
-          onCursorDragStateChange={handleCursorDragStateChange}
-          onRequestMeasureRepair={(partId, measureNumber) =>
-            setRepairTarget({ partId, measureNumber })
-          }
-        />
+        {musicxml.trim() ? (
+          <ScoreViewer
+            pages={svgPages}
+            parts={meta.parts}
+            notes={notes}
+            measures={measures}
+            currentBeat={tempo.currentBeat}
+            touchMode={touchMode}
+            isLoading={isRenderingScore}
+            error={renderError}
+            verovioVersion={verovioVersion}
+            continuousMode={continuousMode}
+            sourcePdfKey={`${activeProjectPath ?? "none"}#${projectLoadNonce}`}
+            sourcePdfPages={sourcePdfPages}
+            isLoadingSourcePdf={isLoadingSourcePdf}
+            measureMap={measureMap}
+            showRasterGuides={showRasterGuides}
+            onToggleContinuousMode={setContinuousMode}
+            onToggleRasterGuides={setShowRasterGuides}
+            onNoteTap={(note) => void handleNoteTap(note)}
+            onSeekBeat={(beat) => void handleSeekBeat(beat)}
+            onCursorDragStateChange={handleCursorDragStateChange}
+            onRequestMeasureRepair={(partId, measureNumber) =>
+              setRepairTarget({ partId, measureNumber })
+            }
+          />
+        ) : (
+          <div className="welcome-screen">
+            <WhatsThePartLogo />
+            <h2>Aucune partition ouverte</h2>
+            <p>
+              Importez une partition PDF ou ouvrez une partition, puis retrouvez-la dans
+              votre Book au prochain lancement.
+            </p>
+            <div className="welcome-actions">
+              {adapter.capabilities.supportsLocalOmr && (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => setIsPdfModalOpen(true)}
+                >
+                  Importer un PDF
+                </button>
+              )}
+              {adapter.capabilities.runtime === "tauri" ? (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() => void handleOpenScoreNative()}
+                >
+                  Ouvrir une partition ou un Book
+                </button>
+              ) : (
+                <label className="primary-btn welcome-file-btn">
+                  Ouvrir une partition
+                  <input
+                    type="file"
+                    accept=".choral,.musicxml,.xml,.mxl"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleOpenScoreFile(file);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        )}
 
         {statusMessage && (
           <footer className="status-bar" role="status">

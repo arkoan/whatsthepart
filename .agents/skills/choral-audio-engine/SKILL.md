@@ -35,13 +35,22 @@ L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `ru
 4. **Accord de départ (`play_starting_chord`)**
    - Joue simultanément la première note de chaque pupitre actif sur la mesure courante, en respectant `Solo` / `Focus` / `Mute`, `volume`, `octave_offset` et transposition.
 
-5. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
+5. **Séquenceur de lecture (`src/services/playbackScheduler.ts`)**
+   - **Jamais de note déclenchée depuis le rendu React.** Toutes les `25 ms`, `PlaybackScheduler` envoie les notes et clics des `150 ms` suivantes via `PlatformAdapter.schedulePlaybackEvents` (délais relatifs) ; `clearScheduledPlayback` annule le futur lors d'un changement de tempo, d'un déplacement ou d'une boucle.
+   - Natif : `AudioCommand::Schedule` → file `pending` triée par échantillon absolu, rendu découpé à l'échantillon exact (`fire_due_events`), horloge partagée `AudioClock` (atomiques, sans verrou ni allocation dans le callback), marge `SCHEDULE_SAFETY_MS = 12`.
+   - Web : voix planifiées sur `AudioContext.currentTime` (`scheduleVoiceAt`, `scheduleClickAt`).
+   - **Métronome / décompte** : clics synthétisés (Do7 accentué / Sol6), indépendants du SoundFont ; battue composée en `6/8`, `9/8`, `12/8` ; levées alignées sur la fin de mesure.
+   - **Frise d'exécution (`src/services/performance.ts`)** : reprises, voltas, D.C./D.S./Coda/Fine dépliés ; *temps partition* (curseur) ≠ *temps d'exécution*. Verovio déplie déjà les reprises dans `renderToTimemap` : la durée d'une mesure vient de sa 1re occurrence (`measureDurationById`), jamais du début de la mesure suivante.
+   - **Boucle A–B** (`buildLoopTimeline`) avec tempo progressif, **vitesse en %** (`tempoFactor`, sans toucher au tempo enregistré).
+
+6. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
    - 1er tap (ou retour en arrière, ou `Δt > 12 s`, ou BPM hors `[30, 220]`) : recalage de position seul.
-   - 2e tap valide : calcul du BPM brut puis lissage `0.65 * bpm_raw + 0.35 * bpm_current`.
+   - 2e tap valide : calcul du BPM brut (en temps d'exécution, reprises comprises) puis lissage `0.65 * bpm_raw + 0.35 * bpm_current` ; le tempo de référence est déduit du tempo % courant.
 
 ## Validation
 
 ```bash
 cd src-tauri
 cargo test --lib audio::tests
+cd .. && npm test   # déroulé des reprises + séquenceur (horloge simulée)
 ```

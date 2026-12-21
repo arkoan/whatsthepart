@@ -41,7 +41,7 @@ description: >-
    - `src-tauri/tauri.conf.json` (`"version"`)
 2. Exécuter la validation complète (met également à jour `src-tauri/Cargo.lock`) :
    ```bash
-   npm run build && npm run build:web
+   npm run build && npm run build:web && npm test
    cd src-tauri && cargo test --lib
    ```
 3. Mettre à jour la documentation (`README.md`, `docs/`) si des fonctionnalités majeures ont évolué.
