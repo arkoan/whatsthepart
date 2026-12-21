@@ -8,6 +8,7 @@ pub mod lyrics_ocr;
 pub mod models;
 pub mod omr;
 pub mod omr_eval;
+pub mod singing;
 pub mod sound_banks;
 
 use std::fs;
