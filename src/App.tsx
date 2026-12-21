@@ -1585,6 +1585,7 @@ export default function App() {
               tempoFactor={tempo.tempoFactor}
               effectiveBpm={tempo.effectiveBpm}
               metronome={tempo.metronome}
+              metronomeLevel={tempo.metronomeLevel}
               countIn={tempo.countIn}
               isCountingIn={tempo.isCountingIn}
               loop={tempo.loop}
@@ -1595,6 +1596,8 @@ export default function App() {
               markers={rehearsalMarkers}
               onChangeTempoFactor={tempo.setTempoFactor}
               onToggleMetronome={() => tempo.setMetronome(!tempo.metronome)}
+              onChangeMetronomeLevel={tempo.setMetronomeLevel}
+              onTestMetronome={tempo.playTestClick}
               onToggleCountIn={() => tempo.setCountIn(!tempo.countIn)}
               onSetLoop={(range, progressive) => {
                 tempo.setLoop(range, progressive);

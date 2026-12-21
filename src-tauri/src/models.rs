@@ -461,4 +461,7 @@ pub struct PlaybackEvent {
     pub duration_ms: Option<u32>,
     #[serde(default)]
     pub accent: bool,
+    /// Niveau sonore du clic (`0.0..=1.0`, défaut `1.0`).
+    #[serde(default)]
+    pub level: Option<f32>,
 }

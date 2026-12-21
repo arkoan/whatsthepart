@@ -379,13 +379,14 @@ export class WebAdapter implements PlatformAdapter {
   }
 
   /** Clic de métronome : sinusoïde brève à décroissance rapide (Do7 accentué / Sol6). */
-  private scheduleClickAt(startAt: number, accent: boolean): void {
+  private scheduleClickAt(startAt: number, accent: boolean, level = 1): void {
+    if (level <= 0.001) return;
     const ctx = this.ensureAudioContext();
     const osc = ctx.createOscillator();
     osc.type = "sine";
     osc.frequency.setValueAtTime(accent ? 2093 : 1568, startAt);
     const gain = ctx.createGain();
-    const peak = accent ? 0.32 : 0.23;
+    const peak = (accent ? 0.46 : 0.33) * Math.min(1, level);
     gain.gain.setValueAtTime(0.0001, startAt);
     gain.gain.linearRampToValueAtTime(peak, startAt + 0.001);
     gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.06);
@@ -703,7 +704,7 @@ export class WebAdapter implements PlatformAdapter {
     for (const ev of events) {
       const at = base + Math.max(0, ev.delay_ms) / 1000;
       if (ev.kind === "click") {
-        this.scheduleClickAt(at, Boolean(ev.accent));
+        this.scheduleClickAt(at, Boolean(ev.accent), ev.level ?? 1);
       } else if (ev.part_id && typeof ev.midi_pitch === "number") {
         this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000);
       }

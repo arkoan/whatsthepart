@@ -29,7 +29,8 @@ const VELOCITY_CHORD_BACKGROUND: i32 = 74;
 const DEFAULT_CHORD_DURATION_MS: u32 = 1800;
 /// Marge de sécurité ajoutée à chaque événement planifié (absorbe la latence IPC + tampon).
 const SCHEDULE_SAFETY_MS: f64 = 12.0;
-const CLICK_LEVEL: f32 = 0.32;
+/// Amplitude d'un clic accentué au niveau maximal (le curseur « Volume du métronome » la module).
+const CLICK_LEVEL: f32 = 0.46;
 const MAX_CLICK_VOICES: usize = 8;
 const RENDER_CHUNK_FRAMES: usize = 256;
 const MAX_FALLBACK_VOICES: usize = 64;
@@ -79,6 +80,8 @@ pub enum TimedAction {
     },
     Click {
         accent: bool,
+        /// Niveau sonore `0.0..=1.0`.
+        level: f32,
     },
 }
 
@@ -324,7 +327,10 @@ impl AudioEngine {
             match ev.kind.as_str() {
                 "click" => timed.push(TimedEvent {
                     at_frame,
-                    action: TimedAction::Click { accent: ev.accent },
+                    action: TimedAction::Click {
+                        accent: ev.accent,
+                        level: ev.level.unwrap_or(1.0).clamp(0.0, 1.0),
+                    },
                 }),
                 _ => {
                     let (Some(part_id), Some(pitch)) = (ev.part_id.as_deref(), ev.midi_pitch) else {
@@ -969,13 +975,16 @@ impl AudioCallbackState {
         }
     }
 
-    fn start_click(&mut self, accent: bool) {
+    fn start_click(&mut self, accent: bool, level: f32) {
+        if level <= 0.001 {
+            return;
+        }
         let sr = self.sample_rate.max(8000) as f32;
         let freq = if accent { 2093.0 } else { 1568.0 }; // Do7 / Sol6
         let voice = ClickVoice {
             phase: 0.0,
             phase_inc: TAU * freq / sr,
-            amp: CLICK_LEVEL * if accent { 1.0 } else { 0.72 },
+            amp: CLICK_LEVEL * level * if accent { 1.0 } else { 0.72 },
             decay: (-1.0 / (0.012 * sr)).exp(),
             remaining: (0.06 * sr) as u32,
         };
@@ -1004,7 +1013,7 @@ impl AudioCallbackState {
                     velocity,
                     duration_frames,
                 } => self.note_on_now(channel, key, velocity, Some(duration_frames)),
-                TimedAction::Click { accent } => self.start_click(accent),
+                TimedAction::Click { accent, level } => self.start_click(accent, level),
             }
         }
         self.pending.drain(..due);
@@ -1298,7 +1307,7 @@ mod tests {
         // Clic à l'échantillon 1000, note à l'échantillon 1700 (au milieu du 4e tampon de 512).
         tx.send(AudioCommand::Schedule(vec![
             TimedEvent { at_frame: 1700, action: TimedAction::NoteOn { channel: 0, key: 69, velocity: 100, duration_frames: 4800 } },
-            TimedEvent { at_frame: 1000, action: TimedAction::Click { accent: true } },
+            TimedEvent { at_frame: 1000, action: TimedAction::Click { accent: true, level: 1.0 } },
         ]))
         .unwrap();
         let mut signal = Vec::new();
@@ -1316,7 +1325,7 @@ mod tests {
         let mut quiet = AudioCallbackState::new(rx2, 48_000, 2);
         tx2.send(AudioCommand::Schedule(vec![TimedEvent {
             at_frame: 2000,
-            action: TimedAction::Click { accent: false },
+            action: TimedAction::Click { accent: false, level: 1.0 },
         }]))
         .unwrap();
         render_mono(&mut quiet, 512);

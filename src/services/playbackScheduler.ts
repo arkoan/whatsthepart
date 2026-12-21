@@ -85,6 +85,8 @@ export class PlaybackScheduler {
   private bpm = 90;
   private factor = 1;
   private metronome = false;
+  /** Niveau sonore des clics (métronome et décompte), 0 à 1. */
+  private clickLevel = 0.7;
   private running = false;
   private anchor: Anchor = { perf: 0, timeMs: 0, rate: 90 / 60_000 };
   /** Ancre du passage précédent d'une boucle (affichage du curseur jusqu'au point de bouclage). */
@@ -163,6 +165,18 @@ export class PlaybackScheduler {
     this.retime(() => {
       this.factor = f;
     });
+  }
+
+  get metronomeLevel(): number {
+    return this.clickLevel;
+  }
+
+  /** Règle le volume des clics ; les clics déjà planifiés sont replanifiés au nouveau niveau. */
+  setMetronomeLevel(level: number): void {
+    const l = Math.max(0, Math.min(1, level));
+    if (Math.abs(l - this.clickLevel) < EPS) return;
+    this.clickLevel = l;
+    if (this.metronome || this.countIn) this.reschedule();
   }
 
   setMetronome(on: boolean): void {
@@ -414,7 +428,7 @@ export class PlaybackScheduler {
     if (this.countIn) {
       for (const c of this.countIn.clicks) {
         if (c.perf >= p0 - EPS && c.perf < p1 - EPS) {
-          out.push({ kind: "click", delay_ms: delayFor(c.perf), accent: c.accent });
+          out.push({ kind: "click", delay_ms: delayFor(c.perf), accent: c.accent, level: this.clickLevel });
         }
       }
     }
@@ -457,7 +471,7 @@ export class PlaybackScheduler {
         for (const c of clicks) {
           const perf = seg.perfStart + c.offset;
           if (perf >= lo - EPS && perf < p1 - EPS) {
-            out.push({ kind: "click", delay_ms: delayFor(perf), accent: c.accent });
+            out.push({ kind: "click", delay_ms: delayFor(perf), accent: c.accent, level: this.clickLevel });
           }
         }
       }

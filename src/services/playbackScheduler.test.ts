@@ -137,6 +137,21 @@ describe("séquenceur de lecture", () => {
     expect(accents[5]).toEqual([2500, false]);
   });
 
+  it("applique le volume du métronome aux clics, y compris en cours de lecture", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    scheduler.setMetronome(true);
+    scheduler.setMetronomeLevel(0.4);
+    scheduler.start(0, { countIn: true });
+    clock.advance(1000);
+    expect(sink.clicks().every((p) => p.ev.level === 0.4)).toBe(true);
+    scheduler.setMetronomeLevel(0);
+    clock.advance(4000);
+    const later = sink.clicks().filter((p) => p.at > clock.t - 3500);
+    expect(later.length).toBeGreaterThan(0);
+    expect(later.every((p) => p.ev.level === 0)).toBe(true);
+    expect(sink.notes().length).toBeGreaterThan(0);
+  });
+
   it("change de tempo en cours de lecture sans décalage", () => {
     const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
     const t0 = clock.t;

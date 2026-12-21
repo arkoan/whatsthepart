@@ -3293,3 +3293,37 @@ select {
 .welcome-file-btn input {
   display: none;
 }
+
+/* Bouton Métronome + menu de volume accolé */
+.rehearsal-split {
+  display: inline-flex;
+  align-items: stretch;
+}
+.rehearsal-split > .rehearsal-toggle:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.rehearsal-split-caret {
+  padding: 0 4px;
+  margin-left: -1px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.rehearsal-volume input[type="range"] {
+  flex: 1;
+  min-width: 140px;
+  padding: 0;
+  border: none;
+  accent-color: var(--accent);
+}
+.rehearsal-volume-value {
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.rehearsal-hint {
+  margin: -2px 0 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}

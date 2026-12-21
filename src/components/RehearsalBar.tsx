@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Flag, Hourglass, Repeat, Timer, Trash2, X } from "lucide-react";
+import { ChevronDown, Flag, Hourglass, Repeat, Trash2, Volume2, VolumeX, X } from "lucide-react";
+import { MetronomeIcon } from "./MetronomeIcon";
 import type { LoopRange, ProgressiveTempo } from "../services/playbackScheduler";
 
 export interface RehearsalMarker {
@@ -15,6 +16,8 @@ export interface RehearsalBarProps {
   tempoFactor: number;
   effectiveBpm: number;
   metronome: boolean;
+  /** Volume des clics (métronome et décompte), 0 à 1. */
+  metronomeLevel: number;
   countIn: boolean;
   isCountingIn: boolean;
   loop: LoopRange | null;
@@ -25,6 +28,8 @@ export interface RehearsalBarProps {
   markers: RehearsalMarker[];
   onChangeTempoFactor: (factor: number) => void;
   onToggleMetronome: () => void;
+  onChangeMetronomeLevel: (level: number) => void;
+  onTestMetronome: () => void;
   onToggleCountIn: () => void;
   onSetLoop: (range: LoopRange | null, progressive: ProgressiveTempo | null) => void;
   onJumpToMeasure: (measureIndex: number) => void;
@@ -96,6 +101,7 @@ export function RehearsalBar({
   tempoFactor,
   effectiveBpm,
   metronome,
+  metronomeLevel,
   countIn,
   isCountingIn,
   loop,
@@ -106,14 +112,17 @@ export function RehearsalBar({
   markers,
   onChangeTempoFactor,
   onToggleMetronome,
+  onChangeMetronomeLevel,
+  onTestMetronome,
   onToggleCountIn,
   onSetLoop,
   onJumpToMeasure,
   onAddMarker,
   onDeleteMarker,
 }: RehearsalBarProps) {
-  const [openMenu, setOpenMenu] = useState<"loop" | "markers" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"loop" | "markers" | "metronome" | null>(null);
   const loopBtnRef = useRef<HTMLButtonElement | null>(null);
+  const metronomeGroupRef = useRef<HTMLDivElement | null>(null);
   const markersBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const lastIdx = Math.max(0, totalMeasures - 1);
@@ -183,16 +192,28 @@ export function RehearsalBar({
         {percent !== 100 && <span className="rehearsal-tempo-bpm">♩ {Math.round(effectiveBpm)}</span>}
       </label>
 
-      <button
-        type="button"
-        className={`rehearsal-toggle ${metronome ? "active" : ""}`}
-        onClick={onToggleMetronome}
-        aria-pressed={metronome}
-        title="Métronome : un clic à chaque temps, accentué sur le premier temps"
-      >
-        <Timer size={13} />
-        <span>Métronome</span>
-      </button>
+      <div ref={metronomeGroupRef} className="rehearsal-split">
+        <button
+          type="button"
+          className={`rehearsal-toggle ${metronome ? "active" : ""}`}
+          onClick={onToggleMetronome}
+          aria-pressed={metronome}
+          title="Métronome : un clic à chaque temps, accentué sur le premier temps"
+        >
+          <MetronomeIcon size={14} />
+          <span>Métronome</span>
+        </button>
+        <button
+          type="button"
+          className={`rehearsal-toggle rehearsal-split-caret ${metronome ? "active" : ""}`}
+          onClick={() => setOpenMenu(openMenu === "metronome" ? null : "metronome")}
+          aria-expanded={openMenu === "metronome"}
+          aria-label="Volume du métronome"
+          title={`Volume du métronome et du décompte : ${Math.round(metronomeLevel * 100)} %`}
+        >
+          <ChevronDown size={12} />
+        </button>
+      </div>
 
       <button
         type="button"
@@ -232,6 +253,38 @@ export function RehearsalBar({
         <Flag size={13} />
         <span>Repères{sortedMarkers.length > 0 ? ` (${sortedMarkers.length})` : ""}</span>
       </button>
+
+      {openMenu === "metronome" && (
+        <Popover anchor={metronomeGroupRef.current} onClose={() => setOpenMenu(null)}>
+          <div className="rehearsal-popover-title">Volume du métronome</div>
+          <div className="rehearsal-row rehearsal-volume">
+            {metronomeLevel <= 0.001 ? <VolumeX size={15} /> : <Volume2 size={15} />}
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round(metronomeLevel * 100)}
+              onChange={(e) => onChangeMetronomeLevel(Number(e.target.value) / 100)}
+              onPointerUp={onTestMetronome}
+              onKeyUp={(e) => {
+                if (e.key.startsWith("Arrow")) onTestMetronome();
+              }}
+              aria-label="Volume du métronome"
+            />
+            <span className="rehearsal-volume-value">
+              {metronomeLevel <= 0.001 ? "Muet" : `${Math.round(metronomeLevel * 100)} %`}
+            </span>
+          </div>
+          <div className="rehearsal-hint">S'applique aussi au décompte.</div>
+          <div className="rehearsal-actions">
+            <button type="button" className="secondary-btn" onClick={onTestMetronome}>
+              <MetronomeIcon size={13} />
+              <span>Écouter</span>
+            </button>
+          </div>
+        </Popover>
+      )}
 
       {openMenu === "loop" && (
         <Popover anchor={loopBtnRef.current} onClose={() => setOpenMenu(null)}>

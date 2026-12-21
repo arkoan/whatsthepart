@@ -44,6 +44,8 @@ export interface UseTempoTapResult {
   isCountingIn: boolean;
   lastFeedback: TempoTapFeedback | null;
   metronome: boolean;
+  /** Volume des clics (métronome et décompte), 0 à 1. */
+  metronomeLevel: number;
   countIn: boolean;
   loop: LoopRange | null;
   loopProgressive: ProgressiveTempo | null;
@@ -56,6 +58,9 @@ export interface UseTempoTapResult {
   setManualBpm: (bpm: number, silent?: boolean) => void;
   setTempoFactor: (factor: number) => void;
   setMetronome: (on: boolean) => void;
+  setMetronomeLevel: (level: number) => void;
+  /** Joue un clic accentué au volume courant (réglage du volume). */
+  playTestClick: () => void;
   setCountIn: (on: boolean) => void;
   setLoop: (range: LoopRange | null, progressive?: ProgressiveTempo | null) => void;
   /** Glisser-déposer du curseur en cours : la lecture se tait puis reprend au relâchement. */
@@ -75,22 +80,36 @@ function clampBpm(value: number): number {
 
 const PREFS_KEY = "whatsthepart_playback_prefs_v1";
 
-function readPrefs(): { metronome: boolean; countIn: boolean } {
+interface PlaybackPrefs {
+  metronome: boolean;
+  countIn: boolean;
+  /** Volume des clics (métronome et décompte), 0 à 1. */
+  metronomeLevel: number;
+}
+
+const DEFAULT_METRONOME_LEVEL = 0.7;
+
+function readPrefs(): PlaybackPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_KEY);
     if (raw) {
-      const p = JSON.parse(raw) as { metronome?: boolean; countIn?: boolean };
-      return { metronome: Boolean(p.metronome), countIn: Boolean(p.countIn) };
+      const p = JSON.parse(raw) as Partial<PlaybackPrefs>;
+      const level = typeof p.metronomeLevel === "number" ? p.metronomeLevel : DEFAULT_METRONOME_LEVEL;
+      return {
+        metronome: Boolean(p.metronome),
+        countIn: Boolean(p.countIn),
+        metronomeLevel: Math.max(0, Math.min(1, level)),
+      };
     }
   } catch {
     // Stockage indisponible : valeurs par défaut.
   }
-  return { metronome: false, countIn: false };
+  return { metronome: false, countIn: false, metronomeLevel: DEFAULT_METRONOME_LEVEL };
 }
 
-function writePrefs(prefs: { metronome: boolean; countIn: boolean }): void {
+function writePrefs(patch: Partial<PlaybackPrefs>): void {
   try {
-    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ...readPrefs(), ...patch }));
   } catch {
     // Stockage indisponible : préférence non mémorisée.
   }
@@ -124,6 +143,7 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
   const initialPrefs = useMemo(readPrefs, []);
   const [metronome, setMetronomeState] = useState<boolean>(initialPrefs.metronome);
   const [countIn, setCountInState] = useState<boolean>(initialPrefs.countIn);
+  const [metronomeLevel, setMetronomeLevelState] = useState<number>(initialPrefs.metronomeLevel);
   const [loop, setLoopState] = useState<LoopRange | null>(null);
   const [loopProgressive, setLoopProgressive] = useState<ProgressiveTempo | null>(null);
   const [loopPass, setLoopPass] = useState<number>(0);
@@ -173,6 +193,10 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
   useEffect(() => {
     scheduler.setMetronome(metronome);
   }, [metronome, scheduler]);
+
+  useEffect(() => {
+    scheduler.setMetronomeLevel(metronomeLevel);
+  }, [metronomeLevel, scheduler]);
 
   // Affichage du curseur (60 fps) : simple lecture de l'horloge du séquenceur.
   useEffect(() => {
@@ -243,22 +267,28 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     [scheduler],
   );
 
-  const setMetronome = useCallback(
-    (on: boolean) => {
-      setMetronomeState(on);
-      writePrefs({ metronome: on, countIn: countInRef.current });
-    },
-    [],
-  );
+  const setMetronome = useCallback((on: boolean) => {
+    setMetronomeState(on);
+    writePrefs({ metronome: on });
+  }, []);
 
-  const setCountIn = useCallback(
-    (on: boolean) => {
-      countInRef.current = on;
-      setCountInState(on);
-      writePrefs({ metronome, countIn: on });
-    },
-    [metronome],
-  );
+  const setMetronomeLevel = useCallback((level: number) => {
+    const l = Math.max(0, Math.min(1, level));
+    setMetronomeLevelState(l);
+    writePrefs({ metronomeLevel: l });
+  }, []);
+
+  const playTestClick = useCallback(() => {
+    void adapter.schedulePlaybackEvents([
+      { kind: "click", delay_ms: 0, accent: true, level: scheduler.metronomeLevel },
+    ]);
+  }, [adapter, scheduler]);
+
+  const setCountIn = useCallback((on: boolean) => {
+    countInRef.current = on;
+    setCountInState(on);
+    writePrefs({ countIn: on });
+  }, []);
 
   const setLoop = useCallback(
     (range: LoopRange | null, progressive: ProgressiveTempo | null = null) => {
@@ -357,6 +387,7 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     isCountingIn,
     lastFeedback,
     metronome,
+    metronomeLevel,
     countIn,
     loop,
     loopProgressive,
@@ -369,6 +400,8 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     setManualBpm,
     setTempoFactor,
     setMetronome,
+    setMetronomeLevel,
+    playTestClick,
     setCountIn,
     setLoop,
     setScrubbing,
