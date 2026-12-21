@@ -766,6 +766,40 @@ pub fn g2p_en_syllables(syllables: &[String], dict: &EnDict) -> Vec<Vec<String>>
     per
 }
 
+/// Recolle les mots coupés sans trait d'union par la lecture des paroles (« re | mem | ber ») :
+/// des syllabes isolées consécutives sont réunies quand le mot entier est connu du dictionnaire
+/// et qu'au moins un morceau ne l'est pas.
+pub fn repair_split_words(groups: &[(usize, usize)], texts: &[String], dict: &EnDict) -> Vec<(usize, usize)> {
+    let known = |w: &str| dict.contains_key(&w.to_lowercase());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut g = 0;
+    while g < groups.len() {
+        let mut merged = false;
+        for len in [3usize, 2] {
+            if g + len > groups.len() {
+                continue;
+            }
+            let span = &groups[g..g + len];
+            let pieces: Vec<String> = span.iter().map(|&(a, b)| texts[a..=b].concat()).collect();
+            if pieces.iter().any(|p| p.is_empty()) {
+                continue;
+            }
+            let word = pieces.concat();
+            if known(&word) && pieces.iter().any(|p| !known(p)) {
+                out.push((span[0].0, span[len - 1].1));
+                g += len;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            out.push(groups[g]);
+            g += 1;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Voix DiffSinger
 // ---------------------------------------------------------------------------------------------
@@ -877,6 +911,8 @@ pub struct Phrase {
     pub head_frames: usize,
     pub tail_frames: usize,
     pub syllables: Vec<Syllable>,
+    /// Inspiration audible avant la phrase (après un silence suffisant).
+    pub breath: bool,
 }
 
 pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Phrase> {
@@ -926,10 +962,14 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
         phrases_raw.push(cur);
     }
 
+    let clean = |t: &str| -> String {
+        t.replace('ﬁ', "fi").replace('ﬂ', "fl").replace('-', "").trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string()
+    };
     let mut out = Vec::new();
+    let mut prev_end = f64::NEG_INFINITY;
     for raw in phrases_raw {
-        // 2) mots → sons par syllabe.
-        let mut syl_phs: Vec<Vec<String>> = Vec::new();
+        // 2) mots (groupes de syllabes) puis sons par syllabe.
+        let mut groups: Vec<(usize, usize)> = Vec::new();
         let mut k = 0;
         while k < raw.len() {
             let mut j = k;
@@ -942,22 +982,20 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
                     }
                 }
             }
-            let texts: Vec<String> = raw[k..=j]
-                .iter()
-                .map(|r| {
-                    r.text
-                        .replace('ﬁ', "fi")
-                        .replace('ﬂ', "fl")
-                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
-                        .to_string()
-                })
-                .collect();
+            groups.push((k, j));
+            k = j + 1;
+        }
+        if lang == "en" && !en_dict.is_empty() {
+            groups = repair_split_words(&groups, &raw.iter().map(|r| clean(&r.text)).collect::<Vec<_>>(), en_dict);
+        }
+        let mut syl_phs: Vec<Vec<String>> = Vec::new();
+        for &(k, j) in &groups {
+            let texts: Vec<String> = raw[k..=j].iter().map(|r| clean(&r.text)).collect();
             let per = match lang {
                 "en" => g2p_en_syllables(&texts, en_dict),
                 _ => g2p_fr_syllables(&texts),
             };
             syl_phs.extend(per);
-            k = j + 1;
         }
         // 3) trames (bornes calculées sur les temps absolus pour rester alignées).
         let t0 = raw[0].notes[0].1;
@@ -978,7 +1016,10 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
                 }),
             }
         }
-        out.push(Phrase { start_frame, head_frames: frame_of(t0) - start_frame, tail_frames, syllables });
+        let breath = t0 - prev_end >= 0.35;
+        let last = raw.last().and_then(|r| r.notes.last()).copied().unwrap_or((0.0, t0, 0.0));
+        prev_end = last.1 + last.2;
+        out.push(Phrase { start_frame, head_frames: frame_of(t0) - start_frame, tail_frames, syllables, breath });
     }
     out
 }
@@ -1018,7 +1059,7 @@ impl Voicebank {
     /// Rend une phrase ; renvoie les échantillons (44,1 kHz) à partir de `phrase.start_frame`.
     pub fn render_phrase(&mut self, phrase: &Phrase, lang: &str, steps: (i64, i64, i64)) -> Result<Vec<f32>, String> {
         // --- séquence de sons et découpage en « mots » DiffSinger (voyelle + consonnes suivantes) ---
-        let mut phs: Vec<String> = vec!["SP".into()];
+        let mut phs: Vec<String> = vec![if phrase.breath { "AP".into() } else { "SP".into() }];
         let mut ph_midi: Vec<i64> = Vec::new();
         let mut word_div: Vec<i64> = Vec::new();
         let mut word_dur: Vec<i64> = Vec::new();
@@ -1396,6 +1437,21 @@ mod tests {
     }
 
     #[test]
+    fn words_split_by_the_lyrics_reader_are_glued_back() {
+        let mut d = EnDict::new();
+        for w in ["remember", "re", "the", "night"] {
+            d.insert(w.into(), vec!["x".into()]);
+        }
+        let t = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // « re | mem | ber | the » → « remember » + « the ».
+        let g = repair_split_words(&[(0, 0), (1, 1), (2, 2), (3, 3)], &t(&["re", "mem", "ber", "the"]), &d);
+        assert_eq!(g, vec![(0, 2), (3, 3)]);
+        // Mots déjà connus : inchangés.
+        let g = repair_split_words(&[(0, 0), (1, 1)], &t(&["the", "night"]), &d);
+        assert_eq!(g, vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
     fn voice_follows_the_section_name() {
         assert_eq!(gender_for_part_label("Soprano"), 0.0);
         assert_eq!(gender_for_part_label("Alto 1"), 0.0);
@@ -1480,7 +1536,7 @@ mod tests {
         println!("pupitre « {label} » → timbre {}", if vb.gender > 0.0 { format!("homme ({:.1})", vb.gender) } else { "femme".into() });
         println!("chargement : {:.1}s", t.elapsed().as_secs_f32());
         let t = std::time::Instant::now();
-        let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 20, 10)).unwrap();
+        let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 40, 10)).unwrap();
         println!(
             "rendu : {:.1}s pour {:.1}s de chant",
             t.elapsed().as_secs_f32(),
@@ -1599,7 +1655,7 @@ mod choir_mix {
             }
             vb.gender = gender_for_part_label(&label);
             let t = std::time::Instant::now();
-            let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 20, 10)).unwrap();
+            let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 40, 10)).unwrap();
             println!(
                 "{label} ({}) : {:.0}s de chant en {:.0}s",
                 if vb.gender > 0.0 { "homme" } else { "femme" },
@@ -1616,6 +1672,155 @@ mod choir_mix {
         let out = format!("{prefix}-choeur.wav");
         write_wav_stereo(Path::new(&out), &mix).unwrap();
         println!("mixage : {out} ({:.0}s, calcul total {:.0}s)", mix.len() as f32 / 2.0 / SAMPLE_RATE as f32, total.elapsed().as_secs_f32());
+    }
+}
+
+/// Partition au format `ustx SCORE.json` d'OpenUtau.Cli pour une partie : un mot par note de
+/// début de mot ; les mots de plusieurs syllabes reçoivent leurs sons syllabe par syllabe
+/// (`texte[s o n s]`), les mélismes et notes liées deviennent `+`.
+pub fn openutau_score_json(notes: &[SungNote], bpm: f64, lang: &str, en_dict: &EnDict, singer: &str, phonemizer: &str, genc: f32, name: &str) -> serde_json::Value {
+    let ticks = |sec: f64| -> i64 { (sec * bpm / 60.0 * 480.0).round() as i64 };
+    let start = 1920i64;
+    // Regroupe les syllabes en mots (même logique que build_phrases), sur toute la partie.
+    let sung: Vec<usize> = notes.iter().enumerate().filter(|(_, n)| n.midi.is_some()).map(|(i, _)| i).collect();
+    let mut lyric_of: HashMap<usize, String> = HashMap::new();
+    let lyr_idx: Vec<usize> = sung.iter().copied().filter(|&i| notes[i].lyric.is_some()).collect();
+    let texts: Vec<String> = lyr_idx
+        .iter()
+        .map(|&i| notes[i].lyric.as_ref().unwrap().0.replace('ﬁ', "fi").replace('ﬂ', "fl").replace('-', "").trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string())
+        .collect();
+    let syl: Vec<String> = lyr_idx.iter().map(|&i| notes[i].lyric.as_ref().unwrap().1.clone()).collect();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut k = 0;
+    while k < lyr_idx.len() {
+        let mut j = k;
+        if matches!(syl[k].as_str(), "begin" | "middle") || notes[lyr_idx[k]].lyric.as_ref().unwrap().0.ends_with('-') {
+            while j + 1 < lyr_idx.len() && !matches!(syl[j + 1].as_str(), "begin" | "single") {
+                j += 1;
+                if syl[j] == "end" {
+                    break;
+                }
+            }
+        }
+        groups.push((k, j));
+        k = j + 1;
+    }
+    if lang == "en" && !en_dict.is_empty() {
+        groups = repair_split_words(&groups, &texts, en_dict);
+    }
+    for &(a, b) in &groups {
+        let word: String = texts[a..=b].concat();
+        if a == b {
+            lyric_of.insert(lyr_idx[a], if word.is_empty() { "oo".into() } else { word });
+        } else {
+            let per = g2p_en_syllables(&texts[a..=b].to_vec(), en_dict);
+            for (n, phs) in (a..=b).zip(per) {
+                let l = if phs.is_empty() { "+".to_string() } else { format!("{}[{}]", texts[n], phs.join(" ")) };
+                lyric_of.insert(lyr_idx[n], l);
+            }
+        }
+    }
+    let mut out_notes = Vec::new();
+    let mut prev_end: Option<i64> = None;
+    for &i in &sung {
+        let n = &notes[i];
+        // « + » seulement si la note touche la précédente (sinon début de phrase : « oo »).
+        let touches = prev_end == Some(ticks(n.start_sec));
+        prev_end = Some(ticks(n.start_sec + n.dur_sec));
+        let lyric = match lyric_of.get(&i) {
+            Some(l) if l == "+" && !touches => "oo".to_string(),
+            Some(l) => l.clone(),
+            None if touches => "+".to_string(),
+            None => "oo".to_string(),
+        };
+        out_notes.push(serde_json::json!({
+            "lyric": lyric,
+            "tone": n.midi.unwrap().round() as i64,
+            "duration": ticks(n.start_sec + n.dur_sec) - ticks(n.start_sec),
+            "position": start + ticks(n.start_sec),
+        }));
+    }
+    let mut score = serde_json::json!({
+        "name": name, "bpm": bpm, "time_signature": [4, 4], "start": start,
+        "singer": singer, "phonemizer": phonemizer, "notes": out_notes,
+    });
+    if genc != 0.0 {
+        score["curves"] = serde_json::json!({ "genc": genc });
+    }
+    score
+}
+
+#[cfg(test)]
+mod openutau_export {
+    use super::*;
+
+    /// `SINGING_XML`, `SINGING_BPM`, `SINGING_CMUDICT`, `SINGING_OUT` (préfixe des .json).
+    #[test]
+    #[ignore]
+    fn export_openutau_scores() {
+        let xml = fs::read_to_string(std::env::var("SINGING_XML").expect("SINGING_XML")).unwrap();
+        let bpm: f64 = std::env::var("SINGING_BPM").ok().and_then(|v| v.parse().ok()).unwrap_or(90.0);
+        let prefix = std::env::var("SINGING_OUT").unwrap_or_else(|_| "score".into());
+        let en_dict = load_cmudict(Path::new(&std::env::var("SINGING_CMUDICT").expect("SINGING_CMUDICT"))).unwrap();
+        for b in blocks(&xml, "score-part") {
+            let Some(i) = b.find("id=\"").map(|i| i + 4) else { continue };
+            let id = &b[i..i + b[i..].find('"').unwrap()];
+            let label = part_label(&xml, id);
+            let mut notes = extract_part_notes(&xml, id, bpm, usize::MAX);
+            if notes.iter().all(|x| x.lyric.is_none()) {
+                for x in notes.iter_mut().filter(|x| x.midi.is_some()) {
+                    x.lyric = Some(("loo".into(), "single".into()));
+                }
+            }
+            let genc = gender_for_part_label(&label) * 100.0;
+            let json = openutau_score_json(&notes, bpm, "en", &en_dict, "Chiaki", "OpenUtau.Core.DiffSinger.DiffSingerEnglishPhonemizer", genc, &label);
+            let path = format!("{prefix}-{}.json", label.to_lowercase().replace(' ', "-"));
+            fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+            println!("{label} : {} notes, genc {genc} → {path}", json["notes"].as_array().unwrap().len());
+        }
+    }
+}
+
+/// Lit un WAV PCM 16 bits mono (ou la voie gauche d'un stéréo).
+pub fn read_wav_mono(path: &Path) -> Result<Vec<f32>, String> {
+    let b = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut pos = 12;
+    let mut channels = 1usize;
+    while pos + 8 <= b.len() {
+        let id = &b[pos..pos + 4];
+        let len = u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+        let body = &b[pos + 8..(pos + 8 + len).min(b.len())];
+        if id == b"fmt " {
+            channels = u16::from_le_bytes([body[2], body[3]]) as usize;
+        } else if id == b"data" {
+            return Ok(body
+                .chunks_exact(2 * channels)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect());
+        }
+        pos += 8 + len + (len & 1);
+    }
+    Err("WAV sans données".into())
+}
+
+#[cfg(test)]
+mod wav_mix {
+    use super::*;
+
+    /// `MIX_IN` = fichiers WAV mono séparés par des virgules (ordre = gauche → droite), `MIX_OUT`.
+    #[test]
+    #[ignore]
+    fn mix_wav_files() {
+        let ins: Vec<String> = std::env::var("MIX_IN").expect("MIX_IN").split(',').map(String::from).collect();
+        let n = ins.len().max(1);
+        let tracks: Vec<(Vec<f32>, f32)> = ins
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (read_wav_mono(Path::new(p)).unwrap(), if n > 1 { -0.5 + k as f32 / (n - 1) as f32 } else { 0.0 }))
+            .collect();
+        let out = std::env::var("MIX_OUT").expect("MIX_OUT");
+        write_wav_stereo(Path::new(&out), &mix_stereo(&tracks)).unwrap();
+        println!("mixage : {out}");
     }
 }
 
@@ -1679,8 +1884,9 @@ mod vowel_probe {
                 head_frames: 20,
                 tail_frames: 10,
                 syllables: vec![Syllable { phonemes: vec![v.to_string()], notes: vec![(55.0, 120)] }],
+                breath: false,
             };
-            let wave = vb.render_phrase(&phrase, "fr", (20, 20, 10)).unwrap();
+            let wave = vb.render_phrase(&phrase, "fr", (20, 40, 10)).unwrap();
             let mid = (20 + 60) * HOP;
             let (f1, f2) = formants(&wave[mid - 2048..mid + 2048]);
             println!("{v:>3}  F1 {f1:>5.0}  F2 {f2:>5.0}");
