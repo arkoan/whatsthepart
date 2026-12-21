@@ -786,6 +786,29 @@ pub struct Voicebank {
     acoustic: Session,
     vocoder: Session,
     pub max_depth: f32,
+    /// Timbre : 0 = voix de femme (naturelle), > 0 = voix d'homme (jusqu'à 1 = la plus grave).
+    pub gender: f32,
+}
+
+/// Timbre selon le nom du pupitre : soprano / alto → femme ; ténor, baryton, basse → homme.
+pub fn gender_for_part_label(label: &str) -> f32 {
+    let l = label.to_lowercase();
+    if ["ténor", "tenor", "tén", "ten.", "t."].iter().any(|k| l.contains(k)) {
+        0.8
+    } else if ["baryton", "bariton", "basse", "bass", "b."].iter().any(|k| l.contains(k)) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Nom du pupitre (`<part-name>`) d'une partie MusicXML.
+pub fn part_label(xml: &str, part_id: &str) -> String {
+    let marker = format!("<score-part id=\"{part_id}\"");
+    xml.find(&marker)
+        .and_then(|i| tag_text(&xml[i..], "part-name"))
+        .map(xml_unescape)
+        .unwrap_or_default()
 }
 
 fn read_emb(p: &Path) -> Result<Vec<f32>, String> {
@@ -979,6 +1002,7 @@ impl Voicebank {
             acoustic: load_session(&f("files/acoustic.onnx"))?,
             vocoder: load_session(&find_vocoder(dir)?)?,
             max_depth: 0.3,
+            gender: 0.0,
         })
     }
 
@@ -1140,6 +1164,7 @@ impl Voicebank {
             ],
             "pitch_pred",
         )?;
+        let pitch_midi = recenter_pitch(&pitch_midi, &note_midi, &note_dur);
 
         // --- souffle / tension ---
         let o = self
@@ -1180,7 +1205,7 @@ impl Voicebank {
                 (Cow::from("f0"), t_f32(vec![1, nf], f0.clone())),
                 (Cow::from("tension"), t_f32(vec![1, nf], tension)),
                 (Cow::from("breathiness"), t_f32(vec![1, nf], breath)),
-                (Cow::from("gender"), t_f32(vec![1, nf], vec![0.0; n_frames])),
+                (Cow::from("gender"), t_f32(vec![1, nf], vec![self.gender; n_frames])),
                 (Cow::from("velocity"), t_f32(vec![1, nf], vec![1.0; n_frames])),
                 (Cow::from("spk_embed"), t_f32(vec![1, nf, 384], repeat_emb(&self.emb_acoustic, n_frames))),
                 (Cow::from("depth"), t_f32(vec![], vec![self.max_depth])),
@@ -1198,6 +1223,41 @@ impl Voicebank {
         )?;
         Ok(wave)
     }
+}
+
+/// Recale la courbe de hauteur prédite sur les notes écrites : pour chaque note, l'écart médian
+/// (sur le cœur de la note) est retiré, puis les décalages sont lissés aux transitions. Le
+/// vibrato et les liaisons restent ceux de la voix ; seule la justesse moyenne est corrigée (le
+/// modèle chante trop haut sous sa tessiture, p. ex. une basse sous do 3).
+pub fn recenter_pitch(pred: &[f32], note_midi: &[f32], note_dur: &[i64]) -> Vec<f32> {
+    let n = pred.len();
+    let mut offset = vec![0.0f32; n];
+    let mut start = 0usize;
+    for (&m, &d) in note_midi.iter().zip(note_dur) {
+        let d = d.max(0) as usize;
+        let end = (start + d).min(n);
+        if end > start {
+            // Cœur de la note : on ignore le premier et le dernier quart (transitions).
+            let a = start + (end - start) / 4;
+            let b = (end - (end - start) / 4).max(a + 1).min(end);
+            let mut devs: Vec<f32> = pred[a..b].iter().map(|p| p - m).collect();
+            devs.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let med = devs[devs.len() / 2];
+            for o in &mut offset[start..end] {
+                *o = med;
+            }
+        }
+        start = end;
+    }
+    // Lissage (moyenne glissante sur ±4 trames ≈ ±46 ms).
+    let r = 4usize;
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(r), (i + r + 1).min(n));
+            let o = offset[a..b].iter().sum::<f32>() / (b - a) as f32;
+            pred[i] - o
+        })
+        .collect()
 }
 
 fn find_vocoder(dir: &Path) -> Result<PathBuf, String> {
@@ -1312,6 +1372,31 @@ mod tests {
     }
 
     #[test]
+    fn pitch_is_recentred_on_written_notes_keeping_vibrato() {
+        // Note 1 : 40 trames chantées 0,7 demi-ton trop haut avec un vibrato ±0,2.
+        let pred: Vec<f32> = (0..80)
+            .map(|i| if i < 40 { 40.7 + 0.2 * (i as f32 * 0.8).sin() } else { 45.0 })
+            .collect();
+        let out = recenter_pitch(&pred, &[40.0, 45.0], &[40, 40]);
+        let mean: f32 = out[10..30].iter().sum::<f32>() / 20.0;
+        assert!((mean - 40.0).abs() < 0.1, "{mean}");
+        // Le vibrato est conservé.
+        let span = out[10..30].iter().cloned().fold(f32::MIN, f32::max) - out[10..30].iter().cloned().fold(f32::MAX, f32::min);
+        assert!(span > 0.3);
+        assert!((out[60] - 45.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn voice_follows_the_section_name() {
+        assert_eq!(gender_for_part_label("Soprano"), 0.0);
+        assert_eq!(gender_for_part_label("Alto 1"), 0.0);
+        assert!(gender_for_part_label("Ténor") > 0.0);
+        assert_eq!(gender_for_part_label("Baryton"), 1.0);
+        assert_eq!(gender_for_part_label("Basse"), 1.0);
+        assert_eq!(part_label(r#"<score-part id="P2"><part-name>Alto</part-name></score-part>"#, "P2"), "Alto");
+    }
+
+    #[test]
     fn english_words_are_split_over_their_notes() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut d = EnDict::new();
@@ -1381,6 +1466,9 @@ mod tests {
         }
         let t = std::time::Instant::now();
         let mut vb = Voicebank::load(&vb_dir).unwrap();
+        let label = part_label(&xml, &part);
+        vb.gender = std::env::var("SINGING_GENDER").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| gender_for_part_label(&label));
+        println!("pupitre « {label} » → timbre {}", if vb.gender > 0.0 { format!("homme ({:.1})", vb.gender) } else { "femme".into() });
         println!("chargement : {:.1}s", t.elapsed().as_secs_f32());
         let t = std::time::Instant::now();
         let wave = render_part(&mut vb, &notes, &lang, &en_dict, (20, 20, 10)).unwrap();
@@ -1400,6 +1488,12 @@ mod tests {
                 devs.push((m - n.midi.unwrap() as f64) * 100.0);
             }
         }
+        let lo = notes.iter().filter_map(|n| n.midi).fold(f32::MAX, f32::min);
+        let hi = notes.iter().filter_map(|n| n.midi).fold(f32::MIN, f32::max);
+        let octave_err = devs.iter().filter(|d| (d.abs() - 1200.0).abs() < 100.0).count();
+        let mut sorted = devs.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("tessiture midi {lo}–{hi} ; écarts (cents) : {:?} ; erreurs d'octave {octave_err}", sorted.iter().map(|d| d.round() as i64).collect::<Vec<_>>());
         devs.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
         let within = devs.iter().filter(|d| d.abs() < 50.0).count();
         println!(
