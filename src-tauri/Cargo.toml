@@ -28,6 +28,7 @@ log = "0.4"
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
+sha2 = "0.10"
 ort = { version = "2.0.0-rc.15", features = ["download-binaries"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

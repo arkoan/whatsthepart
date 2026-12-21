@@ -377,6 +377,17 @@ export function PdfImportModal({
                         Module de lecture non installé
                       </span>
                     )}
+                    {status.local_models_ready && (
+                      <span
+                        className={`model-pill ${status.lyrics_reader_ready ? "ready" : "missing"}`}
+                        title="Lit les paroles des partitions scannées (photos, scans). Les PDF exportés par un logiciel de gravure n'en ont pas besoin."
+                      >
+                        {status.lyrics_reader_ready ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
+                        {status.lyrics_reader_ready
+                          ? "Paroles des scans : prêt"
+                          : "Paroles des scans : non installé"}
+                      </span>
+                    )}
                   </div>
                 </div>
               )}
@@ -392,7 +403,21 @@ export function PdfImportModal({
                     <Download size={15} />
                     {isDownloadingModels
                       ? "Téléchargement…"
-                      : "Installer le module de lecture (~100 Mo)"}
+                      : "Installer le module de lecture (~108 Mo)"}
+                  </button>
+                )}
+                {status && status.local_models_ready && !status.lyrics_reader_ready && (
+                  <button
+                    type="button"
+                    className="btn-chord"
+                    disabled={isBusy}
+                    onClick={() => void handleDownloadModels()}
+                    title="Téléchargement unique, vérifié, puis 100 % hors ligne"
+                  >
+                    <Download size={15} />
+                    {isDownloadingModels
+                      ? "Téléchargement…"
+                      : "Lire les paroles des scans (8 Mo)"}
                   </button>
                 )}
 

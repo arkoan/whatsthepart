@@ -40,7 +40,7 @@ const NORM_STD: f32 = 0.1738;
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
-fn get_ort_env() -> Result<Environment, String> {
+pub(crate) fn get_ort_env() -> Result<Environment, String> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }

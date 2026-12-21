@@ -4,6 +4,7 @@ pub mod gdrive;
 pub mod homr_musicxml;
 pub mod homr_onnx;
 pub mod lyrics;
+pub mod lyrics_ocr;
 pub mod models;
 pub mod omr;
 pub mod omr_eval;
@@ -108,6 +109,13 @@ async fn omr_download_models(app: AppHandle) -> Result<OmrStatus, String> {
 
     homr_onnx::download_homr_models(&models_dir, move |evt| {
         let _ = app_handle.emit("omr-model-download", evt);
+    })
+    .await?;
+
+    // Lecture des paroles sur les scans (~8 Mo, empreinte vérifiée).
+    let lyrics_handle = app.clone();
+    lyrics_ocr::download_lyrics_ocr_model(&lyrics_ocr::lyrics_models_dir(&data_dir), move |evt| {
+        let _ = lyrics_handle.emit("omr-model-download", evt);
     })
     .await?;
 

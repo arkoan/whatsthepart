@@ -265,6 +265,9 @@ pub struct OmrStatus {
     pub settings: OmrSettings,
     pub hardware: OmrHardwareInfo,
     pub available_profiles: Vec<OmrModelPresetInfo>,
+    /// Lecture des paroles sur les partitions scannées installée.
+    #[serde(default)]
+    pub lyrics_reader_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

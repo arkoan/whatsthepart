@@ -30,6 +30,8 @@ pub struct PageTextToken {
     /// Corps de la police.
     pub font_px: f32,
     pub is_italic: bool,
+    /// Mot lu sur une image scannée (et non extrait du texte du PDF).
+    pub from_scan: bool,
 }
 
 /// Bilan de l'import des paroles.
@@ -82,6 +84,7 @@ pub fn extract_page_text_tokens(
                 baseline: sp.y_from_top * sy,
                 font_px: sp.font_size * sy,
                 is_italic: sp.is_italic,
+                from_scan: false,
             });
         }
     }
@@ -284,6 +287,7 @@ fn detect_drawn_hyphens_and_extenders(
     w: u32,
     h: u32,
     staff_x_max: f32,
+    detect_hyphens: bool,
 ) {
     let fs = line.font_px.max(4.0);
     let base = line.baseline;
@@ -295,7 +299,7 @@ fn detect_drawn_hyphens_and_extenders(
         } else {
             staff_x_max
         };
-        if !line.syllables[i].hyphen_after && i + 1 < n {
+        if detect_hyphens && !line.syllables[i].hyphen_after && i + 1 < n {
             let gap = x_next - x_end;
             if gap > 0.12 * fs
                 && zone_has_thin_horizontal_stroke(
@@ -444,7 +448,10 @@ fn collect_staff_lyric_lines(
             font_px,
             syllables,
         };
-        detect_drawn_hyphens_and_extenders(&mut line, gray, w, h, staff.x_max as f32);
+        // Sur un scan, seuls les tirets lus comptent : hampes et points entre les mots
+        // tromperaient la détection des tirets dessinés. Les prolongations (longs traits) restent.
+        let from_scan = g.iter().all(|t| t.from_scan);
+        detect_drawn_hyphens_and_extenders(&mut line, gray, w, h, staff.x_max as f32, !from_scan);
         lines.push(line);
     }
     lines
@@ -1251,6 +1258,7 @@ mod tests {
             baseline: 100.0,
             font_px: 20.0,
             is_italic: false,
+            from_scan: false,
         }
     }
 
@@ -1334,7 +1342,7 @@ mod tests {
                 Syllable { text: "men".into(), left: 300.0, width: 40.0, hyphen_after: false, extend: false },
             ],
         };
-        detect_drawn_hyphens_and_extenders(&mut line, &gray, w, h, 390.0);
+        detect_drawn_hyphens_and_extenders(&mut line, &gray, w, h, 390.0, true);
         assert!(line.syllables[0].hyphen_after);
         assert!(!line.syllables[1].hyphen_after && !line.syllables[1].extend);
         assert!(line.syllables[2].extend && !line.syllables[2].hyphen_after);
@@ -1621,9 +1629,19 @@ mod tests {
             let name = pdf.file_stem().unwrap().to_string_lossy().to_string();
             let data_dir = std::path::Path::new(&pdf_dir).join("out").join(&name);
             let _ = std::fs::create_dir_all(&data_dir);
-            let link = data_dir.join("models");
-            if !link.exists() {
-                std::os::unix::fs::symlink(&models_dir, &link).expect("lien modèles");
+            // models/homr → modèles des notes ; models/lyrics → lecture des paroles (optionnel).
+            let models_root = data_dir.join("models");
+            let _ = std::fs::create_dir_all(&models_root);
+            let homr_link = models_root.join("homr");
+            if !homr_link.exists() {
+                std::os::unix::fs::symlink(std::path::Path::new(&models_dir).join("homr"), &homr_link)
+                    .expect("lien modèles");
+            }
+            if let Ok(ocr_dir) = std::env::var("LYRICS_OCR_DIR") {
+                let lyrics_link = models_root.join("lyrics");
+                if !lyrics_link.exists() {
+                    std::os::unix::fs::symlink(&ocr_dir, &lyrics_link).expect("lien paroles");
+                }
             }
             let result = match crate::omr::import_pdf_portable(&pdf, &data_dir, |_| {}) {
                 Ok(r) => r,
@@ -1635,7 +1653,7 @@ mod tests {
             let payload = crate::books::load_project(std::path::Path::new(&result.summary.file_path))
                 .expect("lecture .choral");
             let xml = payload.musicxml;
-            println!("=== {name}");
+            println!("=== {name} — {}", result.lyrics.message);
             for part in xml.split("<part id=\"").skip(1) {
                 let pid = &part[..part.find('"').unwrap_or(0)];
                 let mut words = String::new();

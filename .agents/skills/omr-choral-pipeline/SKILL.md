@@ -47,6 +47,7 @@ Tout le pipeline PDF → MusicXML s'exécute **100 % en local et hors ligne** en
    - `collect_staff_lyric_lines` : texte sous chaque portée (bande bornée par la portée suivante, resserrée à `8u` sous la dernière portée de la page). **Une seule ligne de paroles par portée** : la plus haute dont la majorité des syllabes tombe sous des notes (les bas de page, copyright et consignes sont ignorés). Les indications en italique (`cresc.`, `rit.`…) sont écartées.
    - **Aucun dictionnaire** : le texte est conservé tel qu'imprimé ; seuls les tirets de coupe en bord de mot (`glo-`, `-`) et les prolongations (`a___`) deviennent `<syllabic>` / `<extend/>`. Les tirets et prolongations **dessinés en traits** (MuseScore) sont détectés sur le raster (`detect_drawn_hyphens_and_extenders`).
    - `build_staff_slots` : abscisse des notes = têtes détectées (`detect_filled/hollow/whole_noteheads_in_span`), sinon estimation rythmique ; `monotone_align_by` associe les syllabes aux notes (ordre préservé, notes de mélisme laissées libres).
+   - **Scans (`src-tauri/src/lyrics_ocr.rs`)** : si le PDF ne contient aucun texte, `find_lyric_line` repère la 1re ligne de texte sous chaque portée (profil d'encre, longs traits ignorés), `LyricsOcr` la lit avec PP-OCRv5 latin (ONNX `[N,3,48,W]` → CTC `[N,T,504]`, révision Hugging Face figée + SHA-256) sur 3 variantes d'image (brute, contrastée, Otsu) et garde la plus sûre ; la position de chaque caractère vient du pas CTC. Bruit filtré (`is_lyric_char`), tirets dessinés non détectés sur scan (seuls les tirets lus comptent). Module optionnel `models/lyrics/` (~8 Mo) installé depuis la fenêtre d'import.
    - **Édition dans l'éditeur de mesure** : `EditableMeasureEvent.lyric` porte la syllabe du couplet 1 sous forme imprimée (`Glo-`, `a_`, `men.`), lue par `lyric_display_from_note_xml` et réécrite par `write_event_lyrics_into_measure` ; la syllabique est recalculée d'après les tirets et la mesure précédente (`in_word_before_measure`), puis la mesure suivante est recalée (`resync_following_syllabic`). Les couplets 2+ sont conservés (`carry_over_measure_lyrics`). Logique miroir dans `webAdapter.ts`.
 
 ## Validation
@@ -54,7 +55,8 @@ Tout le pipeline PDF → MusicXML s'exécute **100 % en local et hors ligne** en
 ```bash
 cd src-tauri
 cargo test --lib omr::tests
-cargo test --lib lyrics::tests
+cargo test --lib lyrics::tests lyrics_ocr::tests
+# Scans : ajouter LYRICS_OCR_DIR=<dossier contenant latin_rec.onnx + latin_dict.txt> au banc real_pdf_lyrics
 # Banc paroles sur vrais PDF (lent, modèles requis) :
 LYRICS_PDF_DIR=… LYRICS_MODELS_DIR=… cargo test --release --lib real_pdf_lyrics -- --ignored --nocapture
 # Banc synthétique de précision MusicXML -> PDF -> OMR (optionnel, lent) :

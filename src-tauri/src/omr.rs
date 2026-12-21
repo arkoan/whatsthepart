@@ -1077,6 +1077,9 @@ pub fn get_omr_status(data_dir: &Path) -> OmrStatus {
         settings,
         hardware,
         available_profiles,
+        lyrics_reader_ready: crate::lyrics_ocr::is_lyrics_ocr_ready(
+            &crate::lyrics_ocr::lyrics_models_dir(data_dir),
+        ),
     }
 }
 
@@ -1130,7 +1133,7 @@ where
             .clamp(hardware.planned_workers, 8),
     };
 
-    let rasterized_pages = rasterize_and_analyze_pdf_bytes_with_options(
+    let mut rasterized_pages = rasterize_and_analyze_pdf_bytes_with_options(
         &pdf_bytes,
         target_dpi,
         raster_workers,
@@ -1187,7 +1190,32 @@ where
         build_omr_measure_map_from_pages(&rasterized_pages, &parts)
     };
 
-    // Paroles lues dans la couche texte du PDF (PDF numériques) et placées sous les notes.
+    // Partition scannée (aucun texte dans le PDF) : lecture des paroles sur l'image, si le module
+    // de lecture des paroles est installé. Les mots lus rejoignent le placement commun.
+    let has_pdf_text = rasterized_pages.iter().any(|p| !p.text_tokens.is_empty());
+    let mut lyrics_source = if has_pdf_text {
+        LyricsSource::PdfText
+    } else {
+        LyricsSource::ScanWithoutReader
+    };
+    if recognition.used_onnx_recognition && !has_pdf_text {
+        let lyrics_dir = crate::lyrics_ocr::lyrics_models_dir(data_dir);
+        if let Ok(mut reader) = crate::lyrics_ocr::LyricsOcr::load(&lyrics_dir) {
+            lyrics_source = LyricsSource::ScanRead;
+            for (idx, page) in rasterized_pages.iter_mut().enumerate() {
+                on_progress(OmrProgressEvent {
+                    stage: "lyrics".to_string(),
+                    page: idx + 1,
+                    total_pages: page_count,
+                    percent: 94,
+                    message: format!("Lecture des paroles sur le scan (page {}/{page_count})…", idx + 1),
+                });
+                page.text_tokens = reader.read_page_tokens(page);
+            }
+        }
+    }
+
+    // Paroles (couche texte du PDF ou lues sur le scan) placées sous les notes.
     let (musicxml_with_lyrics, lyrics_report) = if recognition.used_onnx_recognition {
         crate::lyrics::apply_pdf_lyrics_to_musicxml(
             &recognition.musicxml,
@@ -1217,7 +1245,7 @@ where
         bpm: meta.bpm,
     };
 
-    let lyrics_summary = summarize_lyrics_import(&rasterized_pages, &lyrics_report);
+    let lyrics_summary = summarize_lyrics_import(lyrics_source, &lyrics_report);
 
     let pages_report: Vec<OmrPageAnalysis> = rasterized_pages
         .into_iter()
@@ -1281,32 +1309,53 @@ where
     })
 }
 
-/// Résume l'import des paroles pour l'affichage (distingue un scan d'un PDF sans paroles).
+/// Origine des paroles d'un import PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LyricsSource {
+    /// Texte présent dans le PDF (PDF numérique).
+    PdfText,
+    /// Scan lu par le module de lecture des paroles.
+    ScanRead,
+    /// Scan, module de lecture des paroles non installé.
+    ScanWithoutReader,
+}
+
+/// Résume l'import des paroles pour l'affichage (vocabulaire musicien).
 fn summarize_lyrics_import(
-    pages: &[RasterizedPage],
+    source: LyricsSource,
     report: &crate::lyrics::LyricsImportReport,
 ) -> crate::models::LyricsImportSummary {
-    let has_text_layer = pages.iter().any(|p| !p.text_tokens.is_empty());
-    let (status, message) = if report.syllables_placed > 0 {
-        (
+    let placed = report.syllables_placed;
+    let (status, message) = match source {
+        LyricsSource::PdfText if placed > 0 => (
             "imported",
             format!(
-                "Paroles : {} syllabe(s) placée(s) sur {} pupitre(s).",
-                report.syllables_placed, report.parts_with_lyrics
+                "Paroles : {placed} syllabe(s) placée(s) sur {} pupitre(s).",
+                report.parts_with_lyrics
             ),
-        )
-    } else if !has_text_layer {
-        (
+        ),
+        LyricsSource::ScanRead if placed > 0 => (
+            "scan_read",
+            format!(
+                "Paroles lues sur le scan : {placed} syllabe(s) sur {} pupitre(s). \
+                 Vérifiez-les dans l'éditeur de mesure (clic droit sur une mesure).",
+                report.parts_with_lyrics
+            ),
+        ),
+        LyricsSource::ScanRead => (
+            "scanned",
+            "Paroles non reconnues sur ce scan. Vous pouvez les saisir dans l'éditeur de \
+             mesure (clic droit sur une mesure)."
+                .to_string(),
+        ),
+        LyricsSource::ScanWithoutReader => (
             "scanned",
             "Paroles non lues : partition scannée (le PDF ne contient que des images). \
-             Vous pouvez les saisir dans l'éditeur de mesure (clic droit sur une mesure)."
+             Installez la lecture des paroles sur les scans, ou saisissez-les dans l'éditeur \
+             de mesure (clic droit sur une mesure)."
                 .to_string(),
-        )
-    } else {
-        (
-            "none",
-            "Aucune parole trouvée sous les portées.".to_string(),
-        )
+        ),
+        LyricsSource::PdfText => ("none", "Aucune parole trouvée sous les portées.".to_string()),
     };
     crate::models::LyricsImportSummary {
         status: status.to_string(),

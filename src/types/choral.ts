@@ -187,6 +187,8 @@ export interface OmrModelFileStatus {
 }
 
 export interface OmrStatus {
+  /** Lecture des paroles sur les partitions scannées installée. */
+  lyrics_reader_ready?: boolean;
   rasterizer: string;
   active_backend: OmrBackendKind;
   models_dir: string;
