@@ -456,7 +456,11 @@ export function ScoreViewer({
             const entry = noteIndex.get(id);
             if (!entry) return;
 
-            const noteRect = noteEl.getBoundingClientRect();
+            // Centre de la tête de note seule : altération, hampe et crochet décaleraient
+            // l'ancre et feraient reculer le curseur d'une note à l'autre.
+            const headEl = noteEl.querySelector("g.notehead") ?? noteEl;
+            const noteRect = headEl.getBoundingClientRect();
+            if (noteRect.width <= 0) return;
             const centerXPct =
               ((noteRect.left - svgRect.left + noteRect.width * 0.5) /
                 svgRect.width) *
@@ -490,19 +494,27 @@ export function ScoreViewer({
             if (!hasStartNote) {
               registerAnchor(mEntry.startBeat, leftXPct, false);
             }
-            if (mIdx === measureEls.length - 1) {
-              const hasEndAnchor = Array.from(systemAnchorsByBeat.values()).some(
-                (a) => Math.abs(a.beat - mEntry.endBeat) < 0.05,
-              );
-              if (!hasEndAnchor) {
-                registerAnchor(mEntry.endBeat, rightXPct, false);
-              }
+            // Fin de chaque mesure : avec les reprises dépliées, la mesure suivante ne commence pas
+            // forcément au temps où celle-ci finit ; sans cette ancre le curseur ralentirait puis sauterait.
+            void mIdx;
+            const hasEndAnchor = Array.from(systemAnchorsByBeat.values()).some(
+              (a) => Math.abs(a.beat - mEntry.endBeat) < 0.05,
+            );
+            if (!hasEndAnchor) {
+              registerAnchor(mEntry.endBeat, rightXPct, false);
             }
           });
 
           const sysSorted = Array.from(systemAnchorsByBeat.values()).sort(
             (a, b) => a.beat - b.beat,
           );
+          // Le curseur ne doit jamais reculer sur une ligne : ancres strictement croissantes en x
+          // (protège des ornements, notes d'agrément et décalages de voix).
+          for (let i = 1; i < sysSorted.length; i += 1) {
+            if (sysSorted[i].xPct < sysSorted[i - 1].xPct) {
+              sysSorted[i].xPct = sysSorted[i - 1].xPct;
+            }
+          }
           if (sysSorted.length > 0) {
             collectedSystems.push({
               pageIndex: pageIdx,

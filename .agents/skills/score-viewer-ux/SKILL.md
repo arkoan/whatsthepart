@@ -20,6 +20,7 @@ description: >-
 3. **Rendu de partition & curseur de lecture (`src/components/ScoreViewer.tsx`)**
    - Rendu SVG via `src/services/verovioEngine.ts` (modes *Continu* et *Paginé*).
    - **Curseur vertical rouge invariant au zoom** : positionné en pourcentages exacts dans `.verovio-svg-host` pour ne jamais se décaler ni chevaucher deux systèmes lorsqu'on zoome.
+   - **Ancres du curseur** : centre de la **tête** de note (`g.notehead`, jamais le groupe entier : altérations et crochets décaleraient l'ancre), début **et fin de chaque mesure** (les reprises dépliées créent des sauts de temps entre mesures), et abscisses forcées croissantes sur une ligne : le curseur ne recule jamais, sauf aux reprises.
    - **Interactions précises** :
      - **Simple clic** sur une note (mode *Oreille*) : joue uniquement la note. La zone cliquable est élargie (`findNoteGroupNear` : ≈ 1,6 × largeur et 1,3 × hauteur de la tête, dans le système sous le pointeur) et la note visée s'allume au survol (`choral-note-near`).
      - **Double-clic** sur la partition : déplace le curseur à cet endroit.
