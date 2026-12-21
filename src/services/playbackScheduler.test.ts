@@ -209,4 +209,47 @@ describe("séquenceur de lecture", () => {
       [7, 600],
     ]);
   });
+
+  it("joue les pistes chantées à la place des notes, en repartant à chaque reprise", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, BWD, ""], 12);
+    scheduler.setVoiceTrack({ bpm: 120, partIds: ["P1"] });
+    expect(scheduler.voiceActive).toBe(true);
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(11_000);
+    // Plus aucune note d'instrument pour le pupitre chanté.
+    expect(sink.notes()).toHaveLength(0);
+    const voices = sink.played.filter((p) => p.ev.kind === "voice").map((p) => [p.at - t0, p.ev.offset_ms, p.ev.duration_ms]);
+    // Départ : mesures 1-2 d'un seul tenant (4 s) ; reprise : de nouveau depuis 0, jusqu'à la fin (6 s).
+    expect(voices).toEqual([
+      [0, 0, 4000],
+      [4000, 0, 6000],
+    ]);
+  });
+
+  it("revient aux instruments si le tempo change, et au chant au tempo de génération", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, "", ""], 12);
+    scheduler.setVoiceTrack({ bpm: 120, partIds: ["P1"] });
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(1000);
+    scheduler.setTempoFactor(0.8);
+    expect(scheduler.voiceActive).toBe(false);
+    clock.advance(1000);
+    const stop = sink.played.find((p) => p.ev.kind === "voice" && p.ev.duration_ms === 0);
+    expect(stop).toBeDefined();
+    expect(sink.notes().length).toBeGreaterThan(0);
+    const notesBefore = sink.notes().length;
+    scheduler.setTempoFactor(1);
+    expect(scheduler.voiceActive).toBe(true);
+    const tBack = clock.t;
+    clock.advance(1000);
+    const restart = sink.played.filter((p) => p.ev.kind === "voice" && (p.ev.duration_ms ?? 0) > 0).pop()!;
+    expect(restart.at).toBeGreaterThanOrEqual(tBack);
+    // Reprend à la position courante : 2 temps à 120 + 1,6 temps à 96 = 3,6 temps → 1 800 ms.
+    expect(restart.ev.offset_ms!).toBeGreaterThan(1750);
+    expect(restart.ev.offset_ms!).toBeLessThan(1850);
+    expect(sink.notes().length).toBe(notesBefore);
+    expect(t0).toBeLessThan(tBack);
+  });
 });

@@ -121,6 +121,7 @@ whatsthepart/
 * **Séquenceur** : le frontend planifie notes et clics 150 ms à l'avance (`PlaybackScheduler`) ; le moteur natif les déclenche à l'échantillon près (file horodatée + horloge `AudioClock` sans verrou), le Web sur `AudioContext.currentTime`. Le curseur n'est qu'un affichage de la position du séquenceur.
 * **Thread dédié sans `Mutex`** : commandes non bloquantes via `mpsc`, fin de note en nombre d'échantillons restants.
 * **Synthétiseur de secours polyphonique sans clic** : enveloppes douces d'attaque/relâchement, timbres acoustiquement distincts par programme GM si aucun SoundFont `.sf2` n'est chargé.
+* **Pistes chantées** : `LoadVoices` (i16 mono 44,1 kHz) + `VoiceStart`/`VoiceStop` horodatés ; rééchantillonnage linéaire, fondus, panoramique fixe, gains temps réel = règle S/A/E/M × volume (`voice_gains`). Génération : `singing.rs` (moteur DiffSinger ONNX générique, CPU) et `singing_app.rs` (ressources, génération, réverbération, manifeste dans `<app_data_dir>/singing/`).
 * **Mixage `CC 7` + volume individuel** : `cc7 = (base_mode_level * part.volume.clamp(0.0, 1.0)).round()` avec `solo` (`127/0`), `focus` (`127/36`), `normal` (`100`), `mute` (`0`), plus `octave_offset` et transposition à la volée.
 
 ---
@@ -136,6 +137,7 @@ whatsthepart/
 * **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project`.
 * **Projets & Books** : `load_project`, `save_project`, `save_project_as`, `list_books`, `save_book`, `export_choralbook`, `import_choralbook`.
 * **Banques de sons** : `list_sound_banks`, `select_sound_bank`, `import_sound_bank`.
+* **Chant** : `singing_status`, `singing_download` (événements `singing-download`), `singing_generate` (événements `singing-progress`), `singing_load`, `singing_unload`, `singing_cancel`.
 * **Audio & Transport** : `schedule_playback_events` (séquenceur, notes et clics horodatés), `clear_scheduled_playback`, `sync_parts`, `play_single_note`, `play_starting_chord`, `stop_note`, `stop_all_notes`, `transport_control`, `set_mix` (avec `volume`), `set_bpm`, `set_transposition`.
 * **Google Drive (socle)** : `gdrive_status`, `gdrive_connect`, `gdrive_disconnect`, `gdrive_list_folder`, `gdrive_download_file`, `gdrive_push_book`, `gdrive_share_book`.
 * **Événements temps réel** : `omr-progress`, `omr-model-download`, `app-menu-action` (incluant `"preferences"`).
@@ -143,7 +145,7 @@ whatsthepart/
 ---
 
 ## 9. Validation & tests
-* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **62 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:` écrites et conservées, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons, altérations, modulations, édition ciblée), les paroles (texte PDF positionné, tirets et prolongations, placement, édition, lecture des scans) et l'audio (sans clic, planification à l'échantillon près, sons de métronome).
-* **Tests frontend** (`npm test`, Vitest) : **28 tests** sur le déroulé des reprises (voltas, D.C., D.S., Coda, Fine), la frise d'exécution, le métronome et le séquenceur de lecture (horloge simulée : tempo, boucle progressive, décompte, déplacement, pause).
+* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **77 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:` écrites et conservées, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons, altérations, modulations, édition ciblée), les paroles (texte PDF positionné, tirets et prolongations, placement, édition, lecture des scans) l'audio (sans clic, planification à l'échantillon près, sons de métronome, pistes chantées) et le chant (prononciation française/anglaise, recollage des mots, justesse, réverbération, langue, voix par pupitre).
+* **Tests frontend** (`npm test`, Vitest) : **30 tests** sur le déroulé des reprises (voltas, D.C., D.S., Coda, Fine), la frise d'exécution, le métronome et le séquenceur de lecture (horloge simulée : tempo, boucle progressive, décompte, déplacement, pause, pistes chantées et retour aux instruments).
 * **Bancs manuels** (lents, `--ignored`) : `benchmark_choral_stress_suite_clean_and_scanned` et `real_pdf_lyrics_report` (paroles sur de vrais PDF ; variables `LYRICS_PDF_DIR`, `LYRICS_MODELS_DIR`, `LYRICS_OCR_DIR`).
 * **Builds frontend** : `npm run build` (cible Tauri) et `npm run build:web` (cible PWA `dist-web/`).

@@ -3,7 +3,8 @@ name: choral-audio-engine
 description: >-
   Use this skill when modifying real-time audio synthesis, MIDI mixing, click-free
   note transitions, per-voice volume sliders, octave shifts, GM timbres, starting
-  chords, or tempo tracking in src-tauri/src/audio.rs, src/platform/webAdapter.ts,
+  chords, tempo tracking or the singing voice (DiffSinger tracks) in src-tauri/src/audio.rs,
+  src-tauri/src/singing*.rs, src/platform/webAdapter.ts, src/components/SingingModal.tsx
   or src/hooks/useTempoTap.ts.
 ---
 
@@ -49,7 +50,16 @@ L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `ru
    - Banques testées : GeneralUser GS (52 *Concert Choir*, 53 *Voice Oohs*) et FluidR3 GM (MIT, 52 *Ahh Choir*, 53 *Ohh Voices*). Banc : `SOUND_BANK=… cargo test --lib probe_sound_bank -- --ignored --nocapture`.
    - La PWA garde le synthétiseur Web Audio (`listSoundBanks()` renvoie `null`).
 
-7. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
+7. **Chant de synthèse (pistes chantées, `src-tauri/src/singing.rs` + `singing_app.rs`)**
+   - Moteur DiffSinger maison (ONNX via `ort`, **CPU forcé** : `AutoDevicePolicy::PreferCPU`, CoreML refuse des tenseurs vides) piloté par les `dsconfig.yaml` des voix OpenUtau : chaque modèle (durées, hauteur, souffle optionnel, timbre) a **son propre jeu de sons** (`PhonemeSpace`), entrées filtrées selon ce que le modèle déclare (`run_named`), vocodeur de secours `0_CORE/dsvocoder/tgm` pour le pack UTAU France.
+   - Voix : **CHiAKi** (sopranos, altos), **TIGER** `tiger_fresh` (ténors), **Canary** `canary_arc` (barytons, basses) — `voice_for_part`. Prononciation : règles françaises maison (`g2p_fr_word`, voyelles vérifiées par sons partagés : `eh`=é, `ae`=è, `oh`=o fermé, `oo`=o ouvert) ; anglais par CMUdict + règles de secours ; mots coupés par la lecture des paroles recollés (`repair_split_words`).
+   - **Justesse d'apprentissage** : `expr = 0` (expressivité de hauteur nulle, équivalent `pexp=0` d'OpenUtau), recentrage par note (`recenter_pitch`) puis `steady_pitch` (0,5). Mesure : `measure_wav_pitch` (% du temps à ±20 cents ; ≥ 96 % attendu).
+   - Génération (`generate`) : pupitre par pupitre, phrase par phrase (annulable), **réverbération de salle légère** (`add_room_reverb`, 0,18) puis mise à niveau (−20 dBFS) ; pistes WAV + `manifest.json` dans `<app_data_dir>/singing/renders/<empreinte MusicXML>/` (tempo et transposition de génération).
+   - Ressources (`download_missing`) : CHiAKi (HF, SHA-256), moteur commun UFR (Google Drive, SHA-256), pack TIGER/Canary (formulaire UTAU France, contrôle du contenu), CMUdict (GitHub, SHA-256) ; ~1,1 Go, usage privé.
+   - **Lecture** : `AudioCommand::LoadVoices` (pistes i16 mono) + `TimedAction::VoiceStart { from_frame, len_frames }` / `VoiceStop` déclenchés à l'échantillon près ; `VoicePlayer` rééchantillonne vers la fréquence du périphérique, fondus de 384 échantillons, panoramique fixe S→B, **gains en temps réel** = même règle S/A/E/M × volume que le `CC 7` (`voice_gains`, appliqués par `set_mix`).
+   - Séquenceur : `setVoiceTrack({ bpm, partIds })` ; si `|tempo effectif − tempo de génération| ≤ 0,5`, les notes des pupitres chantés ne sont plus envoyées et un événement `voice` (offset = temps partition × 60 000 / bpm) part au début, à chaque saut de reprise et à chaque passage de boucle ; sinon arrêt (`duration_ms = 0`) et retour aux instruments. PWA : non disponible (`supportsSinging = false`).
+
+8. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
    - 1er tap (ou retour en arrière, ou `Δt > 12 s`, ou BPM hors `[30, 220]`) : recalage de position seul.
    - 2e tap valide : calcul du BPM brut (en temps d'exécution, reprises comprises) puis lissage `0.65 * bpm_raw + 0.35 * bpm_current` ; le tempo de référence est déduit du tempo % courant.
 
@@ -58,5 +68,8 @@ L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `ru
 ```bash
 cd src-tauri
 cargo test --lib audio::tests
+cargo test --lib singing          # moteur de chant, ressources, réverbération
+# Bancs (lents, --ignored) : generate_like_the_app (SINGING_DATA_DIR, SINGING_XML, SINGING_BPM),
+# render_part_to_wav, measure_wav_pitch, download_missing_resources
 cd .. && npm test   # déroulé des reprises + séquenceur (horloge simulée)
 ```

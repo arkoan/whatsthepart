@@ -14,7 +14,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionInputValue, SessionInputs};
 use ort::value::Tensor;
 
-const SAMPLE_RATE: u32 = 44_100;
+pub const SAMPLE_RATE: u32 = 44_100;
 const HOP: usize = 512;
 
 fn fps() -> f64 {
@@ -42,7 +42,7 @@ fn tag_text<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
     Some(&s[i..j])
 }
 
-fn blocks<'a>(s: &'a str, tag: &str) -> Vec<&'a str> {
+pub fn blocks<'a>(s: &'a str, tag: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -804,27 +804,149 @@ pub fn repair_split_words(groups: &[(usize, usize)], texts: &[String], dict: &En
 // Voix DiffSinger
 // ---------------------------------------------------------------------------------------------
 
-pub struct Voicebank {
+/// Configuration d'un `dsconfig.yaml` / `vocoder.yaml` : clés de premier niveau et listes simples
+/// (assez pour les voix OpenUtau ; les sous-tables sont ignorées).
+#[derive(Debug, Default, Clone)]
+pub struct DsConfig {
+    pub dir: PathBuf,
+    pub values: HashMap<String, String>,
+    pub lists: HashMap<String, Vec<String>>,
+}
+
+fn yaml_unquote(v: &str) -> String {
+    v.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+impl DsConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self::parse(&text, path.parent().unwrap_or(Path::new("."))))
+    }
+
+    pub fn parse(text: &str, dir: &Path) -> Self {
+        let mut cfg = DsConfig { dir: dir.to_path_buf(), ..Default::default() };
+        let mut cur_list: Option<String> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let top = !line.starts_with(' ') && !line.starts_with('\t');
+            if let Some(item) = t.strip_prefix("- ") {
+                if let Some(k) = &cur_list {
+                    cfg.lists.entry(k.clone()).or_default().push(yaml_unquote(item));
+                }
+                continue;
+            }
+            if top {
+                if let Some((k, v)) = t.split_once(':') {
+                    let (k, v) = (k.trim().to_string(), v.trim());
+                    if v.is_empty() {
+                        cur_list = Some(k);
+                    } else {
+                        cur_list = None;
+                        cfg.values.insert(k, yaml_unquote(v));
+                    }
+                }
+            } else if !t.starts_with('-') {
+                // Sous-table : la liste en cours ne la concerne pas.
+                cur_list = None;
+            }
+        }
+        cfg
+    }
+
+    pub fn path(&self, key: &str) -> Option<PathBuf> {
+        self.values.get(key).map(|v| self.dir.join(v))
+    }
+
+    pub fn f32(&self, key: &str) -> Option<f32> {
+        self.values.get(key).and_then(|v| v.parse().ok())
+    }
+
+    /// Plongement du locuteur dont le nom se termine par `color` (premier sinon).
+    fn speaker_embedding(&self, color: Option<&str>) -> Result<Vec<f32>, String> {
+        let speakers = self.lists.get("speakers").cloned().unwrap_or_default();
+        let chosen = color
+            .and_then(|c| speakers.iter().find(|s| s.ends_with(c)))
+            .or_else(|| speakers.first())
+            .ok_or_else(|| format!("{} : aucun locuteur", self.dir.display()))?;
+        read_emb(&self.dir.join(format!("{chosen}.emb")))
+    }
+}
+
+/// Jeu de sons d'un modèle (chaque modèle d'une voix peut avoir sa propre numérotation).
+struct PhonemeSpace {
     phonemes: HashMap<String, i64>,
     languages: HashMap<String, i64>,
-    emb_acoustic: Vec<f32>,
-    emb_dur: Vec<f32>,
-    emb_pitch: Vec<f32>,
-    emb_variance: Vec<f32>,
-    linguistic_dur: Session,
-    dur: Session,
-    linguistic_pitch: Session,
-    pitch: Session,
-    linguistic_variance: Session,
-    variance: Session,
+}
+
+impl PhonemeSpace {
+    fn load(cfg: &DsConfig) -> Result<Self, String> {
+        let phonemes = read_json_map(&cfg.path("phonemes").ok_or("phonemes manquant")?)?;
+        let languages = match cfg.path("languages") {
+            Some(p) => read_json_map(&p)?,
+            None => HashMap::new(),
+        };
+        Ok(Self { phonemes, languages })
+    }
+
+    fn tokens(&self, lang: &str, phs: &[String]) -> Result<(Vec<i64>, Vec<i64>), String> {
+        let lang_id = self.languages.get(lang).copied().unwrap_or(0);
+        let mut t = Vec::with_capacity(phs.len());
+        let mut l = Vec::with_capacity(phs.len());
+        for ph in phs {
+            if let Some(&id) = self.phonemes.get(&format!("{lang}/{ph}")) {
+                t.push(id);
+                l.push(lang_id);
+            } else if let Some(&id) = self.phonemes.get(ph.as_str()) {
+                t.push(id);
+                l.push(0);
+            } else {
+                return Err(format!("son inconnu de la voix : {lang}/{ph}"));
+            }
+        }
+        Ok((t, l))
+    }
+}
+
+struct Stage {
+    space: PhonemeSpace,
+    linguistic: Session,
+    model: Session,
+    emb: Vec<f32>,
+}
+
+impl Stage {
+    fn load(cfg: &DsConfig, model_key: &str, color: Option<&str>) -> Result<Self, String> {
+        Ok(Self {
+            space: PhonemeSpace::load(cfg)?,
+            linguistic: load_session(&cfg.path("linguistic").ok_or("linguistic manquant")?)?,
+            model: load_session(&cfg.path(model_key).ok_or_else(|| format!("{model_key} manquant"))?)?,
+            emb: cfg.speaker_embedding(color)?,
+        })
+    }
+}
+
+/// Une voix DiffSinger (format OpenUtau) : CHiAKi, ou une voix du pack UTAU France (TIGER,
+/// Canary) qui partage un moteur commun `0_CORE`.
+pub struct Voicebank {
+    pub name: String,
+    dur: Stage,
+    pitch: Stage,
+    variance: Option<Stage>,
+    acoustic_space: PhonemeSpace,
     acoustic: Session,
+    emb_acoustic: Vec<f32>,
     vocoder: Session,
+    hidden: i64,
     pub max_depth: f32,
-    /// Timbre : 0 = voix de femme (naturelle), > 0 = voix d'homme (jusqu'à 1 = la plus grave).
+    /// Timbre : 0 = naturel ; > 0 = plus grave (réglage « genre » de la voix).
     pub gender: f32,
-    /// Stabilité de la hauteur : 0 = hauteur expressive du modèle, 1 = notes écrites (avec de
-    /// courts glissés entre elles). Une voix d'apprentissage doit être juste en solo.
+    /// Stabilité de la hauteur après le modèle (0 = telle quelle, 1 = notes écrites).
     pub steadiness: f32,
+    /// Expressivité demandée au modèle de hauteur (0 = chant droit et juste, 1 = expressif).
+    pub expressiveness: f32,
 }
 
 /// Timbre selon le nom du pupitre : soprano / alto → femme ; ténor, baryton, basse → homme.
@@ -884,12 +1006,6 @@ fn t_f32(shape: Vec<i64>, data: Vec<f32>) -> SessionInputValue<'static> {
 }
 fn t_bool(shape: Vec<i64>, data: Vec<bool>) -> SessionInputValue<'static> {
     SessionInputValue::from(Tensor::from_array((shape, data)).unwrap())
-}
-
-fn run_f32(s: &mut Session, inputs: Inputs, out: &str) -> Result<Vec<f32>, String> {
-    let o = s.run(SessionInputs::from(inputs)).map_err(|e| e.to_string())?;
-    let (_, d) = o[out].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-    Ok(d.to_vec())
 }
 
 fn repeat_emb(emb: &[f32], n: usize) -> Vec<f32> {
@@ -1027,37 +1143,100 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
     out
 }
 
-impl Voicebank {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let f = |p: &str| dir.join(p);
-        Ok(Self {
-            phonemes: read_json_map(&f("files/phonemes.json"))?,
-            languages: read_json_map(&f("files/languages.json"))?,
-            emb_acoustic: read_emb(&f("embeds/chiaki.emb"))?,
-            emb_dur: read_emb(&f("dsdur/embeds/chiaki.emb"))?,
-            emb_pitch: read_emb(&f("dspitch/embeds/chiaki.emb")).or_else(|_| read_emb(&f("dsdur/embeds/chiaki.emb")))?,
-            emb_variance: read_emb(&f("dsvariance/embeds/chiaki.emb"))?,
-            linguistic_dur: load_session(&f("files/linguistic-dur.onnx"))?,
-            dur: load_session(&f("files/dur.onnx"))?,
-            linguistic_pitch: load_session(&f("files/linguistic-pitch.onnx"))?,
-            pitch: load_session(&f("files/pitch.onnx"))?,
-            linguistic_variance: load_session(&f("files/linguistic-variance.onnx"))?,
-            variance: load_session(&f("files/variance.onnx"))?,
-            acoustic: load_session(&f("files/acoustic.onnx"))?,
-            vocoder: load_session(&find_vocoder(dir)?)?,
-            max_depth: 0.3,
-            gender: 0.0,
-            steadiness: 0.8,
-        })
-    }
+enum OutVal {
+    F(Vec<f32>),
+    B(Vec<bool>),
+}
 
-    fn token(&self, lang: &str, ph: &str) -> Result<(i64, i64), String> {
-        if matches!(ph, "SP" | "AP" | "cl" | "hh" | "vf" | "wh") {
-            return Ok((*self.phonemes.get(ph).ok_or(format!("son inconnu {ph}"))?, 0));
+/// Exécute un modèle en ne lui donnant que les entrées qu'il déclare.
+fn run_named(s: &mut Session, cands: Vec<(&'static str, SessionInputValue<'static>)>) -> Result<HashMap<String, OutVal>, String> {
+    let names: Vec<String> = s.inputs().iter().map(|i| i.name().to_string()).collect();
+    for n in &names {
+        if !cands.iter().any(|(c, _)| c == n) {
+            return Err(format!("entrée non fournie au modèle : {n}"));
         }
-        let key = format!("{lang}/{ph}");
-        let id = *self.phonemes.get(&key).ok_or(format!("son inconnu {key}"))?;
-        Ok((id, *self.languages.get(lang).unwrap_or(&0)))
+    }
+    let inputs: Inputs = cands.into_iter().filter(|(c, _)| names.iter().any(|n| n == c)).map(|(c, v)| (Cow::from(c), v)).collect();
+    let o = s.run(SessionInputs::from(inputs)).map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    for (name, v) in o.iter() {
+        if let Ok((_, d)) = v.try_extract_tensor::<f32>() {
+            out.insert(name.to_string(), OutVal::F(d.to_vec()));
+        } else if let Ok((_, d)) = v.try_extract_tensor::<bool>() {
+            out.insert(name.to_string(), OutVal::B(d.to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+fn take_f(m: &mut HashMap<String, OutVal>, k: &str) -> Result<Vec<f32>, String> {
+    match m.remove(k) {
+        Some(OutVal::F(v)) => Ok(v),
+        _ => Err(format!("sortie manquante : {k}")),
+    }
+}
+fn take_b(m: &mut HashMap<String, OutVal>, k: &str) -> Result<Vec<bool>, String> {
+    match m.remove(k) {
+        Some(OutVal::B(v)) => Ok(v),
+        _ => Err(format!("sortie manquante : {k}")),
+    }
+}
+
+/// Vocodeur d'une voix ; si le fichier attendu manque (pack UTAU France sans « potluck »), on
+/// prend celui du moteur commun `0_CORE/dsvocoder/tgm`, puis tout vocodeur disponible.
+fn resolve_vocoder(dir: &Path, root: &DsConfig) -> Result<PathBuf, String> {
+    let vdir = dir.join(root.values.get("vocoder").map(String::as_str).unwrap_or("dsvocoder"));
+    if let Ok(vcfg) = DsConfig::load(&vdir.join("vocoder.yaml")) {
+        if let Some(p) = vcfg.path("model").filter(|p| p.is_file()) {
+            return Ok(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(parent) = dir.parent() {
+        candidates.push(parent.join("0_CORE/dsvocoder/tgm"));
+        candidates.push(parent.join("0_CORE/dsvocoder/nsf"));
+    }
+    candidates.push(vdir);
+    for c in candidates {
+        if let Ok(rd) = fs::read_dir(&c) {
+            if let Some(p) = rd.flatten().map(|e| e.path()).find(|p| p.extension().and_then(|x| x.to_str()) == Some("onnx")) {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("{} : vocodeur introuvable", dir.display()))
+}
+
+impl Voicebank {
+    /// Charge la voix du dossier `dir` ; `color` choisit un timbre (« tiger_fresh », « canary_arc »).
+    pub fn load(dir: &Path, color: Option<&str>) -> Result<Self, String> {
+        let root = DsConfig::load(&dir.join("dsconfig.yaml"))?;
+        let dur = Stage::load(&DsConfig::load(&dir.join("dsdur/dsconfig.yaml"))?, "dur", color)?;
+        let pitch = Stage::load(&DsConfig::load(&dir.join("dspitch/dsconfig.yaml"))?, "pitch", color)?;
+        let variance = match DsConfig::load(&dir.join("dsvariance/dsconfig.yaml")) {
+            Ok(cfg) => Some(Stage::load(&cfg, "variance", color)?),
+            Err(_) => None,
+        };
+        let emb_acoustic = root.speaker_embedding(color)?;
+        let name = DsConfig::load(&dir.join("character.yaml"))
+            .ok()
+            .and_then(|c| c.values.get("name").cloned())
+            .unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        Ok(Self {
+            name,
+            hidden: emb_acoustic.len() as i64,
+            acoustic_space: PhonemeSpace::load(&root)?,
+            acoustic: load_session(&root.path("acoustic").ok_or("acoustic manquant")?)?,
+            vocoder: load_session(&resolve_vocoder(dir, &root)?)?,
+            max_depth: root.f32("max_depth").unwrap_or(1.0),
+            emb_acoustic,
+            dur,
+            pitch,
+            variance,
+            gender: 0.0,
+            steadiness: 0.5,
+            expressiveness: 0.0,
+        })
     }
 
     /// Rend une phrase ; renvoie les échantillons (44,1 kHz) à partir de `phrase.start_frame`.
@@ -1068,7 +1247,6 @@ impl Voicebank {
         let mut word_div: Vec<i64> = Vec::new();
         let mut word_dur: Vec<i64> = Vec::new();
         let first_midi = phrase.syllables[0].notes[0].0;
-        // Mot d'en-tête : SP + consonnes d'attaque de la 1re syllabe.
         let mut cur_count = 1i64;
         ph_midi.push(first_midi.round() as i64);
         let mut cur_dur = phrase.head_frames as i64;
@@ -1090,49 +1268,41 @@ impl Voicebank {
                 cur_count += 1;
             }
         }
-        // Queue : SP.
         phs.push("SP".into());
         ph_midi.push(*ph_midi.last().unwrap());
-        cur_count += 0;
         word_div.push(cur_count);
         word_dur.push(cur_dur);
         word_div.push(1);
         word_dur.push(phrase.tail_frames as i64);
 
         let n_tok = phs.len();
-        let mut tokens = Vec::with_capacity(n_tok);
-        let mut langs = Vec::with_capacity(n_tok);
-        for p in &phs {
-            let (t, l) = self.token(lang, p)?;
-            tokens.push(t);
-            langs.push(l);
-        }
         let nt = n_tok as i64;
         let nw = word_div.len() as i64;
+        let h = self.hidden;
 
         // --- durées ---
-        let o = self
-            .linguistic_dur
-            .run(SessionInputs::from(vec![
-                (Cow::from("tokens"), t_i64(vec![1, nt], tokens.clone())),
-                (Cow::from("languages"), t_i64(vec![1, nt], langs.clone())),
-                (Cow::from("word_div"), t_i64(vec![1, nw], word_div.clone())),
-                (Cow::from("word_dur"), t_i64(vec![1, nw], word_dur.clone())),
-            ] as Inputs))
-            .map_err(|e| e.to_string())?;
-        let enc = o["encoder_out"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1.to_vec();
-        let masks = o["x_masks"].try_extract_tensor::<bool>().map_err(|e| e.to_string())?.1.to_vec();
-        drop(o);
-        let pred = run_f32(
-            &mut self.dur,
+        let (tok_d, lang_d) = self.dur.space.tokens(lang, &phs)?;
+        let mut o = run_named(
+            &mut self.dur.linguistic,
             vec![
-                (Cow::from("encoder_out"), t_f32(vec![1, nt, 384], enc)),
-                (Cow::from("x_masks"), t_bool(vec![1, nt], masks)),
-                (Cow::from("ph_midi"), t_i64(vec![1, nt], ph_midi.clone())),
-                (Cow::from("spk_embed"), t_f32(vec![1, nt, 384], repeat_emb(&self.emb_dur, n_tok))),
+                ("tokens", t_i64(vec![1, nt], tok_d)),
+                ("languages", t_i64(vec![1, nt], lang_d)),
+                ("word_div", t_i64(vec![1, nw], word_div.clone())),
+                ("word_dur", t_i64(vec![1, nw], word_dur.clone())),
             ],
-            "ph_dur_pred",
         )?;
+        let enc = take_f(&mut o, "encoder_out")?;
+        let masks = take_b(&mut o, "x_masks")?;
+        let mut o = run_named(
+            &mut self.dur.model,
+            vec![
+                ("encoder_out", t_f32(vec![1, nt, h], enc)),
+                ("x_masks", t_bool(vec![1, nt], masks)),
+                ("ph_midi", t_i64(vec![1, nt], ph_midi.clone())),
+                ("spk_embed", t_f32(vec![1, nt, h], repeat_emb(&self.dur.emb, n_tok))),
+            ],
+        )?;
+        let pred = take_f(&mut o, "ph_dur_pred")?;
         // Dans chaque mot : la voyelle (1er son) commence sur la note ; les consonnes qui suivent
         // (attaque de la syllabe suivante) gardent leur durée prédite, plafonnée à 50 % du mot.
         let mut ph_dur_f: Vec<f64> = vec![0.0; n_tok];
@@ -1151,10 +1321,8 @@ impl Voicebank {
             ph_dur_f[idx] = dur - used;
             idx += cnt;
         }
-        // Arrondi en conservant les cumuls.
         let mut ph_dur: Vec<i64> = Vec::with_capacity(n_tok);
-        let mut acc = 0.0;
-        let mut prev = 0i64;
+        let (mut acc, mut prev) = (0.0, 0i64);
         for d in &ph_dur_f {
             acc += d;
             let r = acc.round() as i64;
@@ -1164,17 +1332,20 @@ impl Voicebank {
         let n_frames: usize = ph_dur.iter().sum::<i64>() as usize;
         let nf = n_frames as i64;
 
-        // --- notes pour la hauteur ---
+        // --- notes pour la hauteur (marges avant/après = silences) ---
         let mut note_midi: Vec<f32> = vec![first_midi];
         let mut note_dur: Vec<i64> = vec![phrase.head_frames as i64];
+        let mut note_rest: Vec<bool> = vec![true];
         for syl in &phrase.syllables {
             for &(m, d) in &syl.notes {
                 note_midi.push(m);
                 note_dur.push(d as i64);
+                note_rest.push(false);
             }
         }
         note_midi.push(*note_midi.last().unwrap());
         note_dur.push(phrase.tail_frames as i64);
+        note_rest.push(true);
         let nn = note_midi.len() as i64;
         let mut base_pitch = Vec::with_capacity(n_frames);
         for (&m, &d) in note_midi.iter().zip(&note_dur) {
@@ -1184,89 +1355,92 @@ impl Voicebank {
         }
         base_pitch.resize(n_frames, *note_midi.last().unwrap());
 
-        let o = self
-            .linguistic_pitch
-            .run(SessionInputs::from(vec![
-                (Cow::from("tokens"), t_i64(vec![1, nt], tokens.clone())),
-                (Cow::from("languages"), t_i64(vec![1, nt], langs.clone())),
-                (Cow::from("ph_dur"), t_i64(vec![1, nt], ph_dur.clone())),
-            ] as Inputs))
-            .map_err(|e| e.to_string())?;
-        let enc_p = o["encoder_out"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1.to_vec();
-        drop(o);
-        let pitch_midi = run_f32(
-            &mut self.pitch,
+        let (tok_p, lang_p) = self.pitch.space.tokens(lang, &phs)?;
+        let mut o = run_named(
+            &mut self.pitch.linguistic,
             vec![
-                (Cow::from("encoder_out"), t_f32(vec![1, nt, 384], enc_p)),
-                (Cow::from("ph_dur"), t_i64(vec![1, nt], ph_dur.clone())),
-                (Cow::from("note_midi"), t_f32(vec![1, nn], note_midi.clone())),
-                (Cow::from("note_dur"), t_i64(vec![1, nn], note_dur.clone())),
-                (Cow::from("pitch"), t_f32(vec![1, nf], base_pitch.clone())),
-                (Cow::from("expr"), t_f32(vec![1, nf], vec![1.0; n_frames])),
-                (Cow::from("retake"), t_bool(vec![1, nf], vec![true; n_frames])),
-                (Cow::from("spk_embed"), t_f32(vec![1, nf, 384], repeat_emb(&self.emb_pitch, n_frames))),
-                (Cow::from("steps"), t_i64(vec![], vec![steps.2])),
+                ("tokens", t_i64(vec![1, nt], tok_p)),
+                ("languages", t_i64(vec![1, nt], lang_p)),
+                ("ph_dur", t_i64(vec![1, nt], ph_dur.clone())),
             ],
-            "pitch_pred",
         )?;
-        let pitch_midi = steady_pitch(&recenter_pitch(&pitch_midi, &note_midi, &note_dur), &note_midi, &note_dur, self.steadiness);
+        let enc_p = take_f(&mut o, "encoder_out")?;
+        let mut o = run_named(
+            &mut self.pitch.model,
+            vec![
+                ("encoder_out", t_f32(vec![1, nt, h], enc_p)),
+                ("ph_dur", t_i64(vec![1, nt], ph_dur.clone())),
+                ("note_midi", t_f32(vec![1, nn], note_midi.clone())),
+                ("note_rest", t_bool(vec![1, nn], note_rest)),
+                ("note_dur", t_i64(vec![1, nn], note_dur.clone())),
+                ("pitch", t_f32(vec![1, nf], base_pitch)),
+                ("expr", t_f32(vec![1, nf], vec![self.expressiveness; n_frames])),
+                ("retake", t_bool(vec![1, nf], vec![true; n_frames])),
+                ("spk_embed", t_f32(vec![1, nf, h], repeat_emb(&self.pitch.emb, n_frames))),
+                ("steps", t_i64(vec![], vec![steps.2])),
+            ],
+        )?;
+        let pitch_pred = take_f(&mut o, "pitch_pred")?;
+        let pitch_midi = steady_pitch(&recenter_pitch(&pitch_pred, &note_midi, &note_dur), &note_midi, &note_dur, self.steadiness);
 
-        // --- souffle / tension ---
-        let o = self
-            .linguistic_variance
-            .run(SessionInputs::from(vec![
-                (Cow::from("tokens"), t_i64(vec![1, nt], tokens.clone())),
-                (Cow::from("languages"), t_i64(vec![1, nt], langs.clone())),
-                (Cow::from("ph_dur"), t_i64(vec![1, nt], ph_dur.clone())),
-            ] as Inputs))
-            .map_err(|e| e.to_string())?;
-        let enc_v = o["encoder_out"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1.to_vec();
-        drop(o);
-        let o = self
-            .variance
-            .run(SessionInputs::from(vec![
-                (Cow::from("encoder_out"), t_f32(vec![1, nt, 384], enc_v)),
-                (Cow::from("ph_dur"), t_i64(vec![1, nt], ph_dur.clone())),
-                (Cow::from("pitch"), t_f32(vec![1, nf], pitch_midi.clone())),
-                (Cow::from("breathiness"), t_f32(vec![1, nf], vec![0.0; n_frames])),
-                (Cow::from("tension"), t_f32(vec![1, nf], vec![0.0; n_frames])),
-                (Cow::from("retake"), t_bool(vec![1, nf, 2], vec![true; n_frames * 2])),
-                (Cow::from("spk_embed"), t_f32(vec![1, nf, 384], repeat_emb(&self.emb_variance, n_frames))),
-                (Cow::from("steps"), t_i64(vec![], vec![steps.1])),
-            ] as Inputs))
-            .map_err(|e| e.to_string())?;
-        let breath = o["breathiness_pred"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1.to_vec();
-        let tension = o["tension_pred"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1.to_vec();
-        drop(o);
+        // --- souffle / tension (si la voix les prédit) ---
+        let (breath, tension) = match self.variance.as_mut() {
+            Some(v) => {
+                let (tok_v, lang_v) = v.space.tokens(lang, &phs)?;
+                let mut o = run_named(
+                    &mut v.linguistic,
+                    vec![
+                        ("tokens", t_i64(vec![1, nt], tok_v)),
+                        ("languages", t_i64(vec![1, nt], lang_v)),
+                        ("ph_dur", t_i64(vec![1, nt], ph_dur.clone())),
+                    ],
+                )?;
+                let enc_v = take_f(&mut o, "encoder_out")?;
+                let mut o = run_named(
+                    &mut v.model,
+                    vec![
+                        ("encoder_out", t_f32(vec![1, nt, h], enc_v)),
+                        ("ph_dur", t_i64(vec![1, nt], ph_dur.clone())),
+                        ("pitch", t_f32(vec![1, nf], pitch_midi.clone())),
+                        ("breathiness", t_f32(vec![1, nf], vec![0.0; n_frames])),
+                        ("tension", t_f32(vec![1, nf], vec![0.0; n_frames])),
+                        ("retake", t_bool(vec![1, nf, 2], vec![true; n_frames * 2])),
+                        ("spk_embed", t_f32(vec![1, nf, h], repeat_emb(&v.emb, n_frames))),
+                        ("steps", t_i64(vec![], vec![steps.1])),
+                    ],
+                )?;
+                (take_f(&mut o, "breathiness_pred")?, take_f(&mut o, "tension_pred")?)
+            }
+            None => (vec![0.0; n_frames], vec![0.0; n_frames]),
+        };
 
         // --- spectre puis onde ---
         let f0: Vec<f32> = pitch_midi.iter().map(|m| 440.0 * 2f32.powf((m - 69.0) / 12.0)).collect();
-        let mel = run_f32(
+        let (tok_a, lang_a) = self.acoustic_space.tokens(lang, &phs)?;
+        let mut o = run_named(
             &mut self.acoustic,
             vec![
-                (Cow::from("tokens"), t_i64(vec![1, nt], tokens)),
-                (Cow::from("languages"), t_i64(vec![1, nt], langs)),
-                (Cow::from("durations"), t_i64(vec![1, nt], ph_dur)),
-                (Cow::from("f0"), t_f32(vec![1, nf], f0.clone())),
-                (Cow::from("tension"), t_f32(vec![1, nf], tension)),
-                (Cow::from("breathiness"), t_f32(vec![1, nf], breath)),
-                (Cow::from("gender"), t_f32(vec![1, nf], vec![self.gender; n_frames])),
-                (Cow::from("velocity"), t_f32(vec![1, nf], vec![1.0; n_frames])),
-                (Cow::from("spk_embed"), t_f32(vec![1, nf, 384], repeat_emb(&self.emb_acoustic, n_frames))),
-                (Cow::from("depth"), t_f32(vec![], vec![self.max_depth])),
-                (Cow::from("steps"), t_i64(vec![], vec![steps.0])),
+                ("tokens", t_i64(vec![1, nt], tok_a)),
+                ("languages", t_i64(vec![1, nt], lang_a)),
+                ("durations", t_i64(vec![1, nt], ph_dur)),
+                ("f0", t_f32(vec![1, nf], f0.clone())),
+                ("tension", t_f32(vec![1, nf], tension)),
+                ("breathiness", t_f32(vec![1, nf], breath)),
+                ("voicing", t_f32(vec![1, nf], vec![0.0; n_frames])),
+                ("energy", t_f32(vec![1, nf], vec![0.0; n_frames])),
+                ("gender", t_f32(vec![1, nf], vec![self.gender; n_frames])),
+                ("velocity", t_f32(vec![1, nf], vec![1.0; n_frames])),
+                ("spk_embed", t_f32(vec![1, nf, h], repeat_emb(&self.emb_acoustic, n_frames))),
+                ("depth", t_f32(vec![], vec![self.max_depth])),
+                ("steps", t_i64(vec![], vec![steps.0])),
             ],
-            "mel",
         )?;
-        let wave = run_f32(
+        let mel = take_f(&mut o, "mel")?;
+        let mut o = run_named(
             &mut self.vocoder,
-            vec![
-                (Cow::from("mel"), t_f32(vec![1, nf, 128], mel)),
-                (Cow::from("f0"), t_f32(vec![1, nf], f0)),
-            ],
-            "waveform",
+            vec![("mel", t_f32(vec![1, nf, 128], mel)), ("f0", t_f32(vec![1, nf], f0))],
         )?;
-        Ok(wave)
+        take_f(&mut o, "waveform")
     }
 }
 
@@ -1328,16 +1502,6 @@ pub fn steady_pitch(pred: &[f32], note_midi: &[f32], note_dur: &[i64], steadines
         .collect()
 }
 
-fn find_vocoder(dir: &Path) -> Result<PathBuf, String> {
-    let d = dir.join("dsvocoder");
-    fs::read_dir(&d)
-        .map_err(|e| format!("{}: {e}", d.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("onnx"))
-        .ok_or_else(|| "vocodeur introuvable".to_string())
-}
-
 pub fn write_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
     let mut b = Vec::with_capacity(44 + samples.len() * 2);
     let data_len = (samples.len() * 2) as u32;
@@ -1360,27 +1524,31 @@ pub fn write_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
 }
 
 /// Rend une partie entière (mesures `[0, max_measures)`) dans un tampon mono 44,1 kHz.
+/// Ajoute le rendu d'une phrase à sa place dans la piste (fondu court aux bords, sans clic).
+pub fn mix_phrase_into(out: &mut Vec<f32>, ph: &Phrase, wave: &[f32]) {
+    let start = ph.start_frame * HOP;
+    if out.len() < start + wave.len() {
+        out.resize(start + wave.len(), 0.0);
+    }
+    let fade = 256.min(wave.len() / 2);
+    for (k, s) in wave.iter().enumerate() {
+        let g = if k < fade {
+            k as f32 / fade as f32
+        } else if k + fade > wave.len() {
+            (wave.len() - k) as f32 / fade as f32
+        } else {
+            1.0
+        };
+        out[start + k] += s * g;
+    }
+}
+
+/// Rend une partie entière dans un tampon mono 44,1 kHz.
 pub fn render_part(vb: &mut Voicebank, notes: &[SungNote], lang: &str, en_dict: &EnDict, steps: (i64, i64, i64)) -> Result<Vec<f32>, String> {
-    let phrases = build_phrases(notes, lang, en_dict);
     let mut out: Vec<f32> = Vec::new();
-    for ph in &phrases {
+    for ph in &build_phrases(notes, lang, en_dict) {
         let wave = vb.render_phrase(ph, lang, steps)?;
-        let start = ph.start_frame * HOP;
-        if out.len() < start + wave.len() {
-            out.resize(start + wave.len(), 0.0);
-        }
-        // Fondu court aux bords pour éviter les clics.
-        let fade = 256.min(wave.len() / 2);
-        for (k, s) in wave.iter().enumerate() {
-            let g = if k < fade {
-                k as f32 / fade as f32
-            } else if k + fade > wave.len() {
-                (wave.len() - k) as f32 / fade as f32
-            } else {
-                1.0
-            };
-            out[start + k] += s * g;
-        }
+        mix_phrase_into(&mut out, ph, &wave);
     }
     Ok(out)
 }
@@ -1611,7 +1779,7 @@ mod tests {
             println!("[{:.2}s] {}", p.start_frame as f64 / fps(), line.join(" | "));
         }
         let t = std::time::Instant::now();
-        let mut vb = Voicebank::load(&vb_dir).unwrap();
+        let mut vb = Voicebank::load(&vb_dir, std::env::var("SINGING_COLOR").ok().as_deref()).unwrap();
         let label = part_label(&xml, &part);
         vb.gender = std::env::var("SINGING_GENDER").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| gender_for_part_label(&label));
         if let Some(k) = std::env::var("SINGING_STEADY").ok().and_then(|v| v.parse().ok()) {
@@ -1733,7 +1901,7 @@ mod choir_mix {
             Ok(p) => load_cmudict(Path::new(&p)).unwrap(),
             Err(_) => EnDict::new(),
         };
-        let mut vb = Voicebank::load(&vb_dir).unwrap();
+        let mut vb = Voicebank::load(&vb_dir, std::env::var("SINGING_COLOR").ok().as_deref()).unwrap();
         let ids: Vec<String> = blocks(&xml, "score-part")
             .iter()
             .filter_map(|b| {
@@ -1977,7 +2145,7 @@ mod vowel_probe {
     #[ignore]
     fn probe_french_vowels() {
         let vb_dir = PathBuf::from(std::env::var("SINGING_VB_DIR").expect("SINGING_VB_DIR"));
-        let mut vb = Voicebank::load(&vb_dir).unwrap();
+        let mut vb = Voicebank::load(&vb_dir, std::env::var("SINGING_COLOR").ok().as_deref()).unwrap();
         for v in FR_VOWELS {
             let phrase = Phrase {
                 start_frame: 0,
@@ -1990,6 +2158,28 @@ mod vowel_probe {
             let mid = (20 + 60) * HOP;
             let (f1, f2) = formants(&wave[mid - 2048..mid + 2048]);
             println!("{v:>3}  F1 {f1:>5.0}  F2 {f2:>5.0}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_probe {
+    use ort::session::Session;
+
+    /// `PROBE_ONNX` = liste de fichiers .onnx séparés par des virgules.
+    #[test]
+    #[ignore]
+    fn probe_any_models() {
+        let env = crate::homr_onnx::get_ort_env().unwrap();
+        for f in std::env::var("PROBE_ONNX").unwrap().split(',') {
+            let s = Session::builder(&env).unwrap().commit_from_file(f).unwrap();
+            println!("=== {f}");
+            for i in s.inputs() {
+                println!("  in  {} : {:?}", i.name(), i.dtype());
+            }
+            for o in s.outputs() {
+                println!("  out {} : {:?}", o.name(), o.dtype());
+            }
         }
     }
 }

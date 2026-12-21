@@ -20,6 +20,11 @@ import type {
   OmrStatus,
   PartConfig,
   PlaybackEvent,
+  SingingDownloadEvent,
+  SingingManifest,
+  SingingProgress,
+  SingingRequest,
+  SingingStatus,
   SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
@@ -37,6 +42,7 @@ export class TauriAdapter implements PlatformAdapter {
     supportsLocalOmr: true,
     supportsNativeAudio: true,
     supportsFileSystemPaths: true,
+    supportsSinging: true,
   };
 
   async omrGetStatus(): Promise<OmrStatus> {
@@ -222,6 +228,38 @@ export class TauriAdapter implements PlatformAdapter {
 
   async importSoundBank(path: string): Promise<SoundBankState | null> {
     return invoke<SoundBankState>("import_sound_bank", { path });
+  }
+
+  async singingStatus(): Promise<SingingStatus | null> {
+    return invoke<SingingStatus>("singing_status");
+  }
+
+  async singingDownload(): Promise<SingingStatus> {
+    return invoke<SingingStatus>("singing_download");
+  }
+
+  async onSingingDownload(listener: (event: SingingDownloadEvent) => void): Promise<() => void> {
+    return listen<SingingDownloadEvent>("singing-download", (evt) => listener(evt.payload));
+  }
+
+  async singingCancel(): Promise<void> {
+    await invoke("singing_cancel");
+  }
+
+  async singingGenerate(request: SingingRequest): Promise<SingingManifest> {
+    return invoke<SingingManifest>("singing_generate", { request });
+  }
+
+  async onSingingProgress(listener: (event: SingingProgress) => void): Promise<() => void> {
+    return listen<SingingProgress>("singing-progress", (evt) => listener(evt.payload));
+  }
+
+  async singingLoad(musicxml: string): Promise<SingingManifest | null> {
+    return invoke<SingingManifest | null>("singing_load", { musicxml });
+  }
+
+  async singingUnload(): Promise<void> {
+    await invoke("singing_unload");
   }
 
 

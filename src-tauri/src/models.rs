@@ -468,7 +468,7 @@ pub struct OmrReanalyzeMeasureResult {
 /// Événement de lecture planifié à l'avance par le séquenceur (`delay_ms` après la réception).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaybackEvent {
-    /// `"note"` (note d'un pupitre) ou `"click"` (métronome / décompte).
+    /// `"note"` (note d'un pupitre), `"click"` (métronome / décompte) ou `"voice"` (pistes chantées).
     pub kind: String,
     #[serde(default)]
     pub part_id: Option<String>,
@@ -485,4 +485,8 @@ pub struct PlaybackEvent {
     /// Son du clic : `"beep"` (défaut), `"wood"` (bloc de bois) ou `"tick"` (tic mécanique).
     #[serde(default)]
     pub sound: Option<String>,
+    /// `"voice"` : position de départ dans les pistes chantées (ms) ; `duration_ms` = durée de la
+    /// portion jouée (0 = arrêt).
+    #[serde(default)]
+    pub offset_ms: Option<f64>,
 }

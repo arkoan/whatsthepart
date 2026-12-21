@@ -64,6 +64,20 @@ pub enum AudioCommand {
     Schedule(Vec<TimedEvent>),
     /// Annule les événements planifiés non encore déclenchés (les notes qui sonnent continuent).
     ClearScheduled,
+    /// Pistes chantées (une par pupitre), prêtes à être mixées en temps réel.
+    LoadVoices(Box<VoiceSet>),
+    UnloadVoices,
+    /// Gain de chaque piste chantée (même ordre que `VoiceSet::tracks`).
+    SetVoiceGains(Vec<f32>),
+}
+
+/// Pistes chantées : échantillons mono 16 bits à `sample_rate`, panoramique fixe par piste.
+#[derive(Debug)]
+pub struct VoiceSet {
+    pub sample_rate: u32,
+    pub tracks: Vec<Vec<i16>>,
+    /// Gains gauche / droite de chaque piste (panoramique à puissance constante).
+    pub pans: Vec<(f32, f32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +100,17 @@ pub enum TimedAction {
         level: f32,
         sound: ClickSound,
     },
+    /// Lance les pistes chantées à la position `from_frame` (échantillons de la piste) pendant
+    /// `len_frames` (un saut de reprise relance une nouvelle portion).
+    VoiceStart { from_frame: u64, len_frames: u64 },
+    /// Arrête les pistes chantées (fondu court).
+    VoiceStop,
 }
+
+/// Gain global des pistes chantées dans le mixage.
+const VOICE_MASTER: f32 = 0.8;
+/// Durée des fondus d'entrée / sortie des pistes chantées (échantillons du flux).
+const VOICE_FADE_FRAMES: f32 = 384.0;
 
 /// Horloge partagée du flux audio : écrite par le callback (sans verrou), lue par les commandes
 /// pour convertir un délai en millisecondes en position d'échantillon absolue.
@@ -186,6 +210,8 @@ pub struct AudioEngine {
     tx: Sender<AudioCommand>,
     mixer_state: Mutex<MixerState>,
     clock: Arc<AudioClock>,
+    /// Pupitres des pistes chantées chargées et fréquence de ces pistes.
+    voice_parts: Mutex<(Vec<String>, u32)>,
 }
 
 impl AudioEngine {
@@ -206,7 +232,43 @@ impl AudioEngine {
             tx,
             mixer_state: Mutex::new(MixerState::default()),
             clock,
+            voice_parts: Mutex::new((Vec::new(), 44_100)),
         }
+    }
+
+    /// Charge les pistes chantées (une par pupitre, mono) et applique le mixage courant.
+    pub fn load_voices(&self, tracks: Vec<(String, Vec<f32>)>, sample_rate: u32) -> Result<(), String> {
+        let n = tracks.len();
+        let pans = (0..n)
+            .map(|k| {
+                let pan = if n > 1 { -0.5 + k as f32 / (n - 1) as f32 } else { 0.0 };
+                let a = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                (a.cos(), a.sin())
+            })
+            .collect();
+        let ids: Vec<String> = tracks.iter().map(|(id, _)| id.clone()).collect();
+        let data = tracks
+            .into_iter()
+            .map(|(_, t)| t.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect())
+            .collect();
+        *self.voice_parts.lock().map_err(|_| "Verrou voix corrompu".to_string())? = (ids, sample_rate);
+        self.send(AudioCommand::LoadVoices(Box::new(VoiceSet { sample_rate, tracks: data, pans })))?;
+        let parts = self.mixer_state.lock().map_err(|_| "Verrou mixer audio corrompu".to_string())?.parts.clone();
+        self.apply_voice_gains(&parts)
+    }
+
+    pub fn unload_voices(&self) -> Result<(), String> {
+        self.voice_parts.lock().map_err(|_| "Verrou voix corrompu".to_string())?.0.clear();
+        self.send(AudioCommand::UnloadVoices)
+    }
+
+    /// Gains des pistes chantées d'après le mixage des pupitres (même règle que les instruments).
+    fn apply_voice_gains(&self, parts: &[PartConfig]) -> Result<(), String> {
+        let ids = self.voice_parts.lock().map_err(|_| "Verrou voix corrompu".to_string())?.0.clone();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.send(AudioCommand::SetVoiceGains(voice_gains(&ids, parts)))
     }
 
     pub fn load_soundfont(&self, path: PathBuf) -> Result<(), String> {
@@ -361,6 +423,19 @@ impl AudioEngine {
         for ev in events {
             let at_frame = base + ms_to_frames(ev.delay_ms);
             match ev.kind.as_str() {
+                "voice" => {
+                    let vsr = self.voice_parts.lock().map(|v| v.1).unwrap_or(44_100) as f64;
+                    let dur = ev.duration_ms.unwrap_or(0) as f64;
+                    let action = if dur <= 0.0 {
+                        TimedAction::VoiceStop
+                    } else {
+                        TimedAction::VoiceStart {
+                            from_frame: (ev.offset_ms.unwrap_or(0.0).max(0.0) * vsr / 1000.0).round() as u64,
+                            len_frames: (dur * vsr / 1000.0).round() as u64,
+                        }
+                    };
+                    timed.push(TimedEvent { at_frame, action });
+                }
                 "click" => timed.push(TimedEvent {
                     at_frame,
                     action: TimedAction::Click {
@@ -505,7 +580,7 @@ impl AudioEngine {
                 data2: scaled,
             })?;
         }
-        Ok(())
+        self.apply_voice_gains(parts)
     }
 
     fn send(&self, cmd: AudioCommand) -> Result<(), String> {
@@ -518,6 +593,98 @@ impl AudioEngine {
 impl Default for AudioEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Gain de chaque piste chantée : même règle En avant / Solo / Égal / Muet que le volume des
+/// instruments, multipliée par le volume du pupitre.
+fn voice_gains(ids: &[String], parts: &[PartConfig]) -> Vec<f32> {
+    let has_solo = parts.iter().any(|p| p.mix_mode == MixMode::Solo);
+    let has_focus = parts.iter().any(|p| p.mix_mode == MixMode::Focus);
+    ids.iter()
+        .map(|id| match parts.iter().find(|p| &p.part_id == id) {
+            Some(p) => compute_cc7_volume(p.mix_mode, has_solo, has_focus) as f32 / 127.0 * p.volume.clamp(0.0, 1.0),
+            None => VOLUME_NORMAL as f32 / 127.0,
+        })
+        .collect()
+}
+
+/// Lecteur des pistes chantées dans le callback temps réel (rééchantillonnage linéaire vers la
+/// fréquence du périphérique, fondus d'entrée et de sortie, gains lissés).
+#[derive(Default)]
+struct VoicePlayer {
+    set: Option<Box<VoiceSet>>,
+    gains: Vec<f32>,
+    current: Vec<f32>,
+    pos: f64,
+    end: f64,
+    active: bool,
+    env: f32,
+    env_target: f32,
+}
+
+impl VoicePlayer {
+    fn start(&mut self, from: u64, len: u64) {
+        if self.set.is_none() {
+            return;
+        }
+        self.pos = from as f64;
+        self.end = (from + len) as f64;
+        if !self.active {
+            self.env = 0.0;
+        }
+        self.active = true;
+        self.env_target = 1.0;
+    }
+
+    fn stop(&mut self) {
+        self.env_target = 0.0;
+    }
+
+    fn render(&mut self, left: &mut [f32], right: &mut [f32], device_rate: u32) {
+        let Some(set) = self.set.as_ref() else { return };
+        if !self.active {
+            return;
+        }
+        let n = set.tracks.len();
+        if self.current.len() != n {
+            self.current = vec![0.0; n];
+        }
+        for k in 0..n {
+            let target = self.gains.get(k).copied().unwrap_or(0.8);
+            self.current[k] += (target - self.current[k]) * 0.3;
+        }
+        let step = set.sample_rate as f64 / device_rate.max(8000) as f64;
+        let fade = 1.0 / VOICE_FADE_FRAMES;
+        for i in 0..left.len() {
+            if self.pos >= self.end {
+                self.env_target = 0.0;
+            }
+            if self.env < self.env_target {
+                self.env = (self.env + fade).min(self.env_target);
+            } else if self.env > self.env_target {
+                self.env = (self.env - fade).max(self.env_target);
+            }
+            if self.env <= 0.0 && self.env_target <= 0.0 {
+                self.active = false;
+                break;
+            }
+            let idx = self.pos as usize;
+            let frac = (self.pos - idx as f64) as f32;
+            let (mut l, mut r) = (0.0f32, 0.0f32);
+            for (k, t) in set.tracks.iter().enumerate() {
+                if idx + 1 >= t.len() {
+                    continue;
+                }
+                let s = (t[idx] as f32 * (1.0 - frac) + t[idx + 1] as f32 * frac) / 32768.0;
+                let g = self.current[k] * VOICE_MASTER;
+                l += s * g * set.pans[k].0;
+                r += s * g * set.pans[k].1;
+            }
+            left[i] += l * self.env;
+            right[i] += r * self.env;
+            self.pos += step;
+        }
     }
 }
 
@@ -970,6 +1137,7 @@ struct AudioCallbackState {
     /// Événements planifiés, triés par `at_frame` croissant.
     pending: Vec<TimedEvent>,
     clicks: Vec<ClickVoice>,
+    voices: VoicePlayer,
     /// Position absolue (frames) du prochain échantillon rendu.
     frame_clock: u64,
     clock: Option<Arc<AudioClock>>,
@@ -988,6 +1156,7 @@ impl AudioCallbackState {
             scheduled_note_offs: Vec::with_capacity(64),
             pending: Vec::with_capacity(256),
             clicks: Vec::with_capacity(MAX_CLICK_VOICES),
+            voices: VoicePlayer::default(),
             frame_clock: 0,
             clock: None,
             left_chunk: [0.0; RENDER_CHUNK_FRAMES],
@@ -1061,6 +1230,8 @@ impl AudioCallbackState {
                     duration_frames,
                 } => self.note_on_now(channel, key, velocity, Some(duration_frames)),
                 TimedAction::Click { accent, level, sound } => self.start_click(accent, level, sound),
+                TimedAction::VoiceStart { from_frame, len_frames } => self.voices.start(from_frame, len_frames),
+                TimedAction::VoiceStop => self.voices.stop(),
             }
         }
         self.pending.drain(..due);
@@ -1153,6 +1324,18 @@ impl AudioCallbackState {
                 AudioCommand::ClearScheduled => {
                     self.pending.clear();
                 }
+                AudioCommand::LoadVoices(set) => {
+                    self.voices.active = false;
+                    self.voices.current.clear();
+                    self.voices.set = Some(set);
+                }
+                AudioCommand::UnloadVoices => {
+                    self.voices.active = false;
+                    self.voices.set = None;
+                }
+                AudioCommand::SetVoiceGains(g) => {
+                    self.voices.gains = g;
+                }
                 AudioCommand::NoteOff { channel, key } => {
                     if let Some(synth) = self.synthesizer.as_mut() {
                         synth.note_off(channel, key);
@@ -1170,6 +1353,7 @@ impl AudioCallbackState {
                     }
                     self.scheduled_note_offs.clear();
                     self.pending.clear();
+                    self.voices.stop();
                     if immediate {
                         self.clicks.clear();
                     }
@@ -1245,6 +1429,8 @@ impl AudioCallbackState {
                 );
             }
             self.render_clicks(chunk_frames);
+            let sr = self.sample_rate;
+            self.voices.render(&mut self.left_chunk[..chunk_frames], &mut self.right_chunk[..chunk_frames], sr);
 
             for frame_idx in 0..chunk_frames {
                 let left = self.left_chunk[frame_idx].clamp(-1.0, 1.0);
@@ -1358,6 +1544,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_tracks_play_from_offset_with_mixer_gains_and_fade() {
+        let mut vp = VoicePlayer::default();
+        vp.set = Some(Box::new(VoiceSet {
+            sample_rate: 48_000,
+            tracks: vec![vec![16384; 48_000], vec![0; 48_000]],
+            pans: vec![(1.0, 0.0), (0.0, 1.0)],
+        }));
+        vp.gains = vec![1.0, 1.0];
+        let (mut l, mut r) = (vec![0.0f32; 2048], vec![0.0f32; 2048]);
+        // Rien tant que la lecture n'est pas lancée.
+        vp.render(&mut l, &mut r, 48_000);
+        assert!(l.iter().all(|v| *v == 0.0));
+        vp.start(1000, 40_000);
+        // Les gains sont lissés d'un bloc à l'autre (pas de saut audible).
+        for _ in 0..15 {
+            l.iter_mut().for_each(|v| *v = 0.0);
+            vp.render(&mut l, &mut r, 48_000);
+        }
+        // Piste 1 à gauche, après le fondu d'entrée : 0,5 × gain lissé × VOICE_MASTER.
+        assert!((l[2047] - 0.5 * VOICE_MASTER).abs() < 0.02, "{}", l[2047]);
+        assert!(r.iter().all(|v| v.abs() < 1e-6));
+        // Gain du mixeur à 0 : la piste se tait progressivement.
+        vp.gains = vec![0.0, 0.0];
+        for _ in 0..20 {
+            l.iter_mut().for_each(|v| *v = 0.0);
+            vp.render(&mut l, &mut r, 48_000);
+        }
+        assert!(l[2047].abs() < 1e-3);
+        // Arrêt : fondu puis inactif.
+        vp.gains = vec![1.0, 1.0];
+        vp.stop();
+        vp.render(&mut l, &mut r, 48_000);
+        assert!(!vp.active);
+    }
+
+    #[test]
+    fn voice_gains_follow_section_mix_modes() {
+        let part = |id: &str, mode: MixMode, vol: f32| PartConfig {
+            part_id: id.into(),
+            label: id.into(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: mode,
+            volume: vol,
+        };
+        let ids = vec!["S".to_string(), "A".to_string()];
+        let g = voice_gains(&ids, &[part("S", MixMode::Solo, 1.0), part("A", MixMode::Normal, 1.0)]);
+        assert!(g[0] > 0.99 && g[1] == 0.0);
+        let g = voice_gains(&ids, &[part("S", MixMode::Normal, 0.5), part("A", MixMode::Mute, 1.0)]);
+        assert!((g[0] - 0.5 * 100.0 / 127.0).abs() < 1e-4 && g[1] == 0.0);
+    }
 
     fn render_mono(state: &mut AudioCallbackState, frames: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; frames * 2];

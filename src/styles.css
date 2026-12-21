@@ -3457,3 +3457,169 @@ select {
   flex: 1;
   line-height: 1.4;
 }
+
+/* ---------------------------------------------------------------------------------------------
+   Chant de synthèse
+   --------------------------------------------------------------------------------------------- */
+.rehearsal-toggle.singing-toggle.is-paused {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+.singing-modal {
+  width: min(620px, 96vw);
+}
+.singing-intro {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+.singing-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.85rem;
+}
+.singing-line.ok {
+  color: var(--accent-strong);
+}
+.singing-line.error {
+  color: var(--danger-text);
+}
+.singing-resources,
+.singing-parts-preview,
+.singing-tracks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.singing-resources li {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  font-size: 0.85rem;
+}
+.singing-resources li.done {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.singing-res-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.singing-res-size {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+.singing-res-progress {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.singing-res-progress progress,
+.singing-overall progress {
+  flex: 1;
+  height: 8px;
+  accent-color: var(--accent);
+}
+.singing-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 0.85rem;
+}
+.singing-options label,
+.singing-options > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.singing-options select {
+  min-width: 150px;
+}
+.singing-parts-preview li {
+  display: flex;
+  justify-content: space-between;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.85rem;
+}
+.singing-overall {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.singing-tracks li {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+}
+.singing-track-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+.singing-track-head .ok {
+  color: var(--accent-strong);
+  margin-left: auto;
+}
+.singing-phases {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.singing-phases li {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.singing-phases li.done {
+  color: var(--accent-strong);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.singing-phases li.current {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  font-weight: 600;
+  animation: rehearsal-pulse 0.8s ease-in-out infinite alternate;
+}
+.singing-footer-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.spin {
+  animation: singing-spin 1s linear infinite;
+}
+@keyframes singing-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (max-width: 480px) {
+  .singing-phases li {
+    font-size: 0.7rem;
+  }
+}

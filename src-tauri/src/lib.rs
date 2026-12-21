@@ -9,11 +9,13 @@ pub mod models;
 pub mod omr;
 pub mod omr_eval;
 pub mod singing;
+pub mod singing_app;
 pub mod sound_banks;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -33,6 +35,8 @@ pub struct AppState {
     pub sound_bank: Mutex<Option<String>>,
     pub transport: Mutex<TransportState>,
     pub gdrive: GDriveClient,
+    /// Demande d'annulation du téléchargement des voix ou de la génération du chant.
+    pub singing_cancel: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -42,6 +46,7 @@ impl AppState {
             sound_bank: Mutex::new(None),
             transport: Mutex::new(TransportState::default()),
             gdrive: GDriveClient::new(),
+            singing_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -361,6 +366,90 @@ fn select_sound_bank(
     let path = sound_banks::choose_bank(&data_dir, file_name.as_deref())?;
     apply_sound_bank(&state, file_name, path)?;
     sound_bank_state(&app, &state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chant de synthèse
+// ---------------------------------------------------------------------------------------------
+
+#[tauri::command]
+fn singing_status(app: AppHandle) -> Result<singing_app::SingingStatus, String> {
+    Ok(singing_app::status(&app_data_dir(&app)?))
+}
+
+/// Télécharge et installe les voix manquantes (événements `singing-download`).
+#[tauri::command]
+async fn singing_download(app: AppHandle, state: State<'_, AppState>) -> Result<singing_app::SingingStatus, String> {
+    let data_dir = app_data_dir(&app)?;
+    state.singing_cancel.store(false, Ordering::Relaxed);
+    let cancel = Arc::clone(&state.singing_cancel);
+    let handle = app.clone();
+    singing_app::download_missing(&data_dir, cancel, move |evt| {
+        let _ = handle.emit("singing-download", evt);
+    })
+    .await
+}
+
+#[tauri::command]
+fn singing_cancel(state: State<'_, AppState>) {
+    state.singing_cancel.store(true, Ordering::Relaxed);
+}
+
+/// Génère les pistes chantées de la partition (événements `singing-progress`) puis les charge
+/// dans le moteur audio pour le mixage en temps réel.
+#[tauri::command]
+async fn singing_generate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: singing_app::SingingRequest,
+) -> Result<singing_app::SingingManifest, String> {
+    let data_dir = app_data_dir(&app)?;
+    state.singing_cancel.store(false, Ordering::Relaxed);
+    let cancel = Arc::clone(&state.singing_cancel);
+    let handle = app.clone();
+    let dd = data_dir.clone();
+    let manifest = tokio::task::spawn_blocking(move || {
+        singing_app::generate(&dd, &request, &cancel, |p| {
+            let _ = handle.emit("singing-progress", p);
+        })
+    })
+    .await
+    .map_err(|e| format!("Génération interrompue : {e}"))??;
+    let tracks = singing_app::load_render_tracks(&data_dir, &manifest)?;
+    state.audio.load_voices(tracks, manifest.sample_rate)?;
+    Ok(manifest)
+}
+
+/// Charge la génération existante de cette partition (s'il y en a une) dans le moteur audio.
+#[tauri::command]
+async fn singing_load(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    musicxml: String,
+) -> Result<Option<singing_app::SingingManifest>, String> {
+    let data_dir = app_data_dir(&app)?;
+    let dd = data_dir.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        singing_app::find_render(&dd, &musicxml).map(|m| singing_app::load_render_tracks(&dd, &m).map(|t| (m, t)))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match found {
+        Some(Ok((manifest, tracks))) => {
+            state.audio.load_voices(tracks, manifest.sample_rate)?;
+            Ok(Some(manifest))
+        }
+        Some(Err(e)) => Err(e),
+        None => {
+            state.audio.unload_voices()?;
+            Ok(None)
+        }
+    }
+}
+
+#[tauri::command]
+fn singing_unload(state: State<'_, AppState>) -> Result<(), String> {
+    state.audio.unload_voices()
 }
 
 /// Ajoute une banque `.sf2` choisie par le musicien et l'active.
@@ -881,6 +970,12 @@ pub fn run() {
             list_sound_banks,
             select_sound_bank,
             import_sound_bank,
+            singing_status,
+            singing_download,
+            singing_cancel,
+            singing_generate,
+            singing_load,
+            singing_unload,
             transport_control,
             sync_parts,
             set_mix,

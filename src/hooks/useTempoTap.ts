@@ -4,8 +4,10 @@ import type { MeasureEntry, MetronomeSound, NoteEntry } from "../types/choral";
 import { parseMeasureStructure, type MeasureStructure } from "../services/performance";
 import {
   PlaybackScheduler,
+  VOICE_BPM_TOLERANCE,
   type LoopRange,
   type ProgressiveTempo,
+  type VoiceTrack,
 } from "../services/playbackScheduler";
 
 export const MIN_TEMPO_BPM = 30;
@@ -30,6 +32,8 @@ export interface UseTempoTapOptions {
   musicxml: string;
   /** Appelé quand le tempo de référence change (saisie, `- / +`, double-tap). */
   onBpmChange?: (bpm: number) => void;
+  /** Pistes chantées générées (`null` = instruments seuls). */
+  voiceTrack?: VoiceTrack | null;
 }
 
 export interface UseTempoTapResult {
@@ -40,6 +44,8 @@ export interface UseTempoTapResult {
   /** Tempo réellement joué = `bpm × tempoFactor`. */
   effectiveBpm: number;
   tempoFactor: number;
+  /** La lecture utilise les pistes chantées (tempo effectif = tempo de génération). */
+  voiceActive: boolean;
   isRunning: boolean;
   isCountingIn: boolean;
   lastFeedback: TempoTapFeedback | null;
@@ -134,7 +140,7 @@ function writePrefs(patch: Partial<PlaybackPrefs>): void {
  * - 2e tap : BPM brut lissé `0.65 × brut + 0.35 × actuel` (mesuré en temps d'exécution, reprises comprises).
  */
 export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
-  const { adapter, initialBpm = 90, notes, measures, musicxml, onBpmChange } = options;
+  const { adapter, initialBpm = 90, notes, measures, musicxml, onBpmChange, voiceTrack } = options;
 
   const schedulerRef = useRef<PlaybackScheduler | null>(null);
   if (schedulerRef.current === null) {
@@ -189,6 +195,12 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
   }, [scheduler, syncFromScheduler]);
 
   useEffect(() => () => scheduler.dispose(), [scheduler]);
+
+  const voiceKey = voiceTrack ? `${voiceTrack.bpm}|${voiceTrack.partIds.join(",")}` : "";
+  useEffect(() => {
+    scheduler.setVoiceTrack(voiceTrack ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scheduler, voiceKey]);
 
   useEffect(() => {
     scheduler.setScore(
@@ -422,6 +434,7 @@ export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
     bpm,
     effectiveBpm: bpm * tempoFactor,
     tempoFactor,
+    voiceActive: Boolean(voiceTrack && Math.abs(bpm * tempoFactor - voiceTrack.bpm) <= VOICE_BPM_TOLERANCE),
     isRunning,
     isCountingIn,
     lastFeedback,

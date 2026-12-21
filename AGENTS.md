@@ -21,6 +21,6 @@
 
 - **`omr-choral-pipeline`** : pipeline PDF → MusicXML 100 % local (`hayro`, redressement parabolique, détection de portées/systèmes, étiquettes et chiffrages PDF, `homr` ONNX, barres de reprise/pointillées, banc `omr_eval`).
 - **`musicxml-choral-rules`** : génération MusicXML 3.1, intégrité rythmique, mesures asymétriques (`5/4`, `7/4`, `7/8`), triolets, liaisons inter-mesures/sauts de ligne, édition ciblée d'une mesure.
-- **`choral-audio-engine`** : moteur audio `cpal` + `rustysynth` sans clic, mixage `S/A/E/M`, slider volume par voix, octaveur, timbres GM, accord de départ et parité Web Audio.
+- **`choral-audio-engine`** : moteur audio `cpal` + `rustysynth` sans clic, mixage `S/A/E/M`, slider volume par voix, octaveur, timbres GM, accord de départ, parité Web Audio et **chant de synthèse** (voix DiffSinger, pistes chantées mixées en temps réel).
 - **`score-viewer-ux`** : rendu SVG interactif, curseur rouge invariant au zoom, synchronisation côte à côte, éditeur visuel sur portée par glisser-déposer et préférences applicatives.
 - **`tauri-pwa-release`** : builds Tauri v2 + PWA, menu natif macOS, icônes multiplateformes + Dock macOS, persistance des tempos/Books et checklist de release.

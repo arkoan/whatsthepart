@@ -19,6 +19,11 @@ import type {
   PartConfig,
   PlatformCapabilities,
   PlaybackEvent,
+  SingingDownloadEvent,
+  SingingManifest,
+  SingingProgress,
+  SingingRequest,
+  SingingStatus,
   SoundBankState,
   ProjectMeta,
   ProjectPayload,
@@ -105,6 +110,20 @@ export interface PlatformAdapter {
   selectSoundBank(fileName: string | null): Promise<SoundBankState | null>;
   /** Ajoute une banque `.sf2` (chemin local) et l'active. */
   importSoundBank(path: string): Promise<SoundBankState | null>;
+
+  // Chant de synthèse (pistes chantées par pupitre, mixées en temps réel)
+  /** Voix installées / à télécharger (`null` si la plateforme ne chante pas). */
+  singingStatus(): Promise<SingingStatus | null>;
+  singingDownload(): Promise<SingingStatus>;
+  onSingingDownload(listener: (event: SingingDownloadEvent) => void): Promise<() => void>;
+  /** Annule le téléchargement ou la génération en cours. */
+  singingCancel(): Promise<void>;
+  /** Génère les pistes chantées puis les charge pour la lecture. */
+  singingGenerate(request: SingingRequest): Promise<SingingManifest>;
+  onSingingProgress(listener: (event: SingingProgress) => void): Promise<() => void>;
+  /** Charge les pistes déjà générées pour cette partition (`null` s'il n'y en a pas). */
+  singingLoad(musicxml: string): Promise<SingingManifest | null>;
+  singingUnload(): Promise<void>;
   transportControl(action: TransportAction): Promise<TransportState>;
   setMix(
     partId: string,

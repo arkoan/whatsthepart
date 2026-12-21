@@ -143,6 +143,8 @@ export interface PlatformCapabilities {
   supportsLocalOmr: boolean;
   supportsNativeAudio: boolean;
   supportsFileSystemPaths: boolean;
+  /** Chant de synthèse avec les paroles (application de bureau). */
+  supportsSinging: boolean;
 }
 
 export type OmrBackendKind = "local_onnx" | "remote_server";
@@ -362,7 +364,8 @@ export const CHORAL_TIMBRE_OPTIONS: GmTimbreOption[] = [
 
 /** Événement planifié par le séquenceur de lecture (déclenché `delay_ms` après l'envoi). */
 export interface PlaybackEvent {
-  kind: "note" | "click";
+  /** `voice` : pistes chantées (départ à `offset_ms` dans les pistes, pendant `duration_ms` ; 0 = arrêt). */
+  kind: "note" | "click" | "voice";
   part_id?: string;
   midi_pitch?: number;
   delay_ms: number;
@@ -372,6 +375,8 @@ export interface PlaybackEvent {
   level?: number;
   /** Son du clic. */
   sound?: MetronomeSound;
+  /** Position de départ dans les pistes chantées (ms). */
+  offset_ms?: number;
 }
 
 /** Banque de sons `.sf2` (vraies voix enregistrées). */
@@ -389,3 +394,67 @@ export interface SoundBankState {
 
 /** Sons de métronome : bip électronique, bloc de bois, tic mécanique. */
 export type MetronomeSound = "beep" | "wood" | "tick";
+
+/** Voix et dictionnaire nécessaires au chant de synthèse. */
+export interface SingingResource {
+  id: string;
+  label: string;
+  size_bytes: number;
+  installed: boolean;
+}
+
+export interface SingingStatus {
+  resources: SingingResource[];
+  ready: boolean;
+  missing_bytes: number;
+}
+
+export interface SingingDownloadEvent {
+  resource_id: string;
+  label: string;
+  phase: "download" | "verify" | "install" | "done";
+  downloaded_bytes: number;
+  total_bytes: number;
+}
+
+export interface SingingPartRequest {
+  part_id: string;
+  label: string;
+}
+
+export interface SingingRequest {
+  musicxml: string;
+  bpm: number;
+  transposition: number;
+  /** `auto`, `en` ou `fr`. */
+  language: string;
+  parts: SingingPartRequest[];
+}
+
+export interface SingingManifestPart {
+  part_id: string;
+  label: string;
+  voice: string;
+  file: string;
+}
+
+/** Pistes chantées générées pour une partition (tempo et transposition de génération). */
+export interface SingingManifest {
+  key: string;
+  bpm: number;
+  transposition: number;
+  language: string;
+  sample_rate: number;
+  parts: SingingManifestPart[];
+}
+
+export interface SingingProgress {
+  part_id: string;
+  part_label: string;
+  voice: string;
+  phase: "wait" | "load" | "lyrics" | "singing" | "room" | "level" | "save" | "done";
+  done: number;
+  total: number;
+  overall: number;
+  language: string;
+}

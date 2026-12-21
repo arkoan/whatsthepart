@@ -85,6 +85,12 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 * **Son des voix** (Préférences) : choix d'une **banque de vraies voix enregistrées** (`.sf2`, changement immédiat, ajout d'une banque personnelle) et d'un **timbre par défaut** pour toutes les voix (Chœur « Aah », Voix « Ooh », piano ou celui de la partition).
 * **Préférences de l'application (`⌘,`)** : choix du **pupitre par défaut** (*Aucun*, *Soprano*, *Alto*, *Ténor*, *Basse* ou personnalisé) et de son mode (*En avant (A)* / *Solo (S)*), indépendant des Books et appliqué automatiquement à chaque ouverture de morceau si *Mon pupitre* est coché.
 
+### F7 — Chant avec les paroles (application de bureau)
+* Bouton **Chant** dans les outils de répétition : une fenêtre propose d'installer les voix (une fois, ~1,1 Go : voix de femme CHiAKi, voix d'hommes TIGER et Canary, prononciation anglaise), puis de **générer le chant** au tempo effectif actuel, langue *Automatique / Anglais / Français*.
+* Avancement visible **piste par piste** (préparation de la voix, paroles et syllabes, chant phrase par phrase, effet de salle, mise à niveau, enregistrement) ; annulable.
+* Voix par pupitre : *Soprano / Alto* → CHiAKi ; *Ténor* → TIGER ; *Baryton / Basse* → Canary. Chant **juste et stable** (expressivité de hauteur neutralisée) avec une légère réverbération de salle ; un pupitre sans paroles est chanté sur « loo / lou ».
+* Lecture : les pistes chantées remplacent les instruments des pupitres concernés et sont **mixées en temps réel** (En avant, Solo, Égal, Muet, volume). Si le tempo diffère du tempo de génération, la lecture repasse aux instruments ; elle revient au chant dès que le tempo d'origine est rétabli. Une modification de la partition (notes, paroles) ou de la transposition demande une nouvelle génération.
+
 ---
 
 ## 4. Règles de gestion

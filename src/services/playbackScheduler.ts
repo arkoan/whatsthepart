@@ -66,6 +66,20 @@ interface Anchor {
   rate: number;
 }
 
+/**
+ * Pistes chantées générées pour la partition : elles remplacent les notes des pupitres concernés
+ * tant que le tempo effectif est celui de la génération (sinon, retour aux instruments).
+ */
+export interface VoiceTrack {
+  /** Tempo (noires / min) auquel les pistes ont été générées. */
+  bpm: number;
+  /** Pupitres chantés. */
+  partIds: string[];
+}
+
+/** Écart de tempo toléré pour jouer les pistes chantées (noires / min). */
+export const VOICE_BPM_TOLERANCE = 0.5;
+
 interface CountIn {
   /** Temps d'exécution du départ réel (fin du décompte). */
   startPerf: number;
@@ -97,6 +111,10 @@ export class PlaybackScheduler {
   private timer: unknown = null;
   /** Position partition à l'arrêt. */
   private restingScoreBeat = 0;
+  private voice: VoiceTrack | null = null;
+  /** Les pistes chantées doivent (re)partir à la prochaine fenêtre planifiée. */
+  private voicePending = false;
+  private voicePlaying = false;
 
   /** Appelé à la fin du morceau, à chaque passage de boucle et à chaque changement de tempo effectif. */
   onChange: (() => void) | null = null;
@@ -190,6 +208,19 @@ export class PlaybackScheduler {
     if (this.metronome || this.countIn) this.reschedule();
   }
 
+  /** Pistes chantées de la partition (`null` = instruments seuls). */
+  setVoiceTrack(track: VoiceTrack | null): void {
+    this.voice = track && track.partIds.length > 0 ? track : null;
+    this.voicePending = true;
+    this.reschedule();
+    this.onChange?.();
+  }
+
+  /** Vrai si la lecture utilise les pistes chantées (tempo effectif = tempo de génération). */
+  get voiceActive(): boolean {
+    return this.voice !== null && Math.abs(this.effectiveBpm - this.voice.bpm) <= VOICE_BPM_TOLERANCE;
+  }
+
   setMetronome(on: boolean): void {
     if (on === this.metronome) return;
     this.metronome = on;
@@ -249,6 +280,8 @@ export class PlaybackScheduler {
     }
     this.anchor = { perf: anchorPerf, timeMs: now, rate: this.rate() };
     this.scheduledUntil = anchorPerf;
+    this.voicePending = true;
+    this.voicePlaying = false;
     this.running = true;
     this.timer = this.clock.setInterval(() => this.tick(), TICK_MS);
     this.tick();
@@ -260,6 +293,7 @@ export class PlaybackScheduler {
     this.running = false;
     this.countIn = null;
     this.prevAnchor = null;
+    this.voicePlaying = false;
     this.stopTimer();
     this.sink.stopAll();
   }
@@ -342,6 +376,7 @@ export class PlaybackScheduler {
     this.prevAnchor = null;
     this.anchor = { perf, timeMs: now, rate: this.anchor.rate };
     this.scheduledUntil = perf;
+    this.voicePending = true;
     this.tick();
   }
 
@@ -357,6 +392,7 @@ export class PlaybackScheduler {
     this.prevAnchor = null;
     this.anchor = { perf, timeMs: now, rate: this.rate() };
     this.scheduledUntil = perf;
+    this.voicePending = true;
     this.tick();
   }
 
@@ -365,6 +401,11 @@ export class PlaybackScheduler {
     const now = this.clock.now();
     const horizon = now + LOOKAHEAD_MS;
     const events: PlaybackEvent[] = [];
+    if (this.voicePlaying && !this.voiceActive) {
+      // Tempo modifié : les pistes chantées se taisent, les instruments prennent le relais.
+      events.push({ kind: "voice", delay_ms: 0, offset_ms: 0, duration_ms: 0 });
+      this.voicePlaying = false;
+    }
 
     for (let guard = 0; guard < 8; guard += 1) {
       const tl = this.timeline;
@@ -399,6 +440,7 @@ export class PlaybackScheduler {
         this.anchor = { perf: 0, timeMs: endTime, rate: this.rate() };
         this.countIn = null;
         this.scheduledUntil = 0;
+        this.voicePending = true;
         this.onChange?.();
         continue;
       }
@@ -452,6 +494,7 @@ export class PlaybackScheduler {
 
     const segs = this.timeline.segments;
     const lo = Math.max(p0, this.countIn?.startPerf ?? 0, 0);
+    const voice = this.voiceActive ? this.voice : null;
     for (let si = 0; si < segs.length; si += 1) {
       const seg = segs[si];
       const segLen = seg.scoreEnd - seg.scoreStart;
@@ -468,9 +511,29 @@ export class PlaybackScheduler {
         contiguousEndPerf = segs[k].perfStart + (segs[k].scoreEnd - segs[k].scoreStart);
       }
 
+      if (voice) {
+        // Les pistes chantées démarrent au début de la lecture et à chaque saut (reprise, boucle) ;
+        // elles jouent d'un seul tenant jusqu'au prochain saut.
+        const portionStart = Math.max(lo, seg.perfStart);
+        const jump = si === 0 || Math.abs(seg.scoreStart - segs[si - 1].scoreEnd) > EPS;
+        const startsHere = seg.perfStart >= lo - EPS && seg.perfStart < p1 - EPS && jump;
+        if ((this.voicePending && portionStart < p1 - EPS) || startsHere) {
+          const scoreAt = seg.scoreStart + (portionStart - seg.perfStart);
+          out.push({
+            kind: "voice",
+            delay_ms: delayFor(portionStart),
+            offset_ms: (scoreAt * 60_000) / voice.bpm,
+            duration_ms: Math.max(1, Math.round((contiguousEndPerf - portionStart) / this.anchor.rate)),
+          });
+          this.voicePending = false;
+          this.voicePlaying = true;
+        }
+      }
+
       for (let ni = this.firstNoteIndexAtOrAfter(fromScore); ni < this.notes.length; ni += 1) {
         const note = this.notes[ni];
         if (note.beatPosition >= toScore - EPS) break;
+        if (voice && voice.partIds.includes(note.partId)) continue;
         const perf = seg.perfStart + (note.beatPosition - seg.scoreStart);
         const beats = Math.min(note.soundDurationBeats ?? note.durationBeats, contiguousEndPerf - perf);
         out.push({

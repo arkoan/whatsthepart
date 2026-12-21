@@ -1,0 +1,378 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, Download, Loader2, Mic, Square, X } from "lucide-react";
+import type { PlatformAdapter } from "../platform/PlatformAdapter";
+import type {
+  PartConfig,
+  SingingDownloadEvent,
+  SingingManifest,
+  SingingProgress,
+  SingingStatus,
+} from "../types/choral";
+
+/**
+ * Génération du chant : télécharge les voix si besoin, puis fait chanter chaque pupitre avec
+ * ses paroles et montre l'avancement piste par piste. Les pistes générées sont mixées en temps
+ * réel à la lecture (volumes du mixeur), tant que le tempo reste celui de la génération.
+ */
+export interface SingingModalProps {
+  adapter: PlatformAdapter;
+  isOpen: boolean;
+  onClose: () => void;
+  musicxml: string;
+  /** Tempo effectif actuel : le chant est généré à ce tempo. */
+  effectiveBpm: number;
+  transposition: number;
+  parts: PartConfig[];
+  manifest: SingingManifest | null;
+  onGenerated: (manifest: SingingManifest) => void;
+}
+
+type Stage = "loading" | "resources" | "downloading" | "options" | "generating" | "done" | "error";
+
+const PHASES: Array<{ id: SingingProgress["phase"]; label: string }> = [
+  { id: "load", label: "Préparation de la voix" },
+  { id: "lyrics", label: "Paroles et syllabes" },
+  { id: "singing", label: "Chant" },
+  { id: "room", label: "Effet de salle" },
+  { id: "level", label: "Mise à niveau" },
+  { id: "save", label: "Enregistrement" },
+];
+
+function voiceNameFor(label: string): string {
+  const l = label.toLowerCase();
+  if (["ténor", "tenor", "tén", "ten."].some((k) => l.includes(k))) return "TIGER";
+  if (["baryton", "bariton", "basse", "bass"].some((k) => l.includes(k))) return "Canary";
+  return "CHiAKi";
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1).replace(".", ",")} Go`;
+  return `${Math.max(1, Math.round(bytes / 1e6))} Mo`;
+}
+
+interface PartState {
+  phase: SingingProgress["phase"];
+  done: number;
+  total: number;
+}
+
+export function SingingModal({
+  adapter,
+  isOpen,
+  onClose,
+  musicxml,
+  effectiveBpm,
+  transposition,
+  parts,
+  manifest,
+  onGenerated,
+}: SingingModalProps) {
+  const [stage, setStage] = useState<Stage>("loading");
+  const [status, setStatus] = useState<SingingStatus | null>(null);
+  const [download, setDownload] = useState<Record<string, SingingDownloadEvent>>({});
+  const [language, setLanguage] = useState<string>("auto");
+  const [partStates, setPartStates] = useState<Record<string, PartState>>({});
+  const [overall, setOverall] = useState(0);
+  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+
+  const bpm = Math.round(effectiveBpm * 10) / 10;
+  const singingParts = useMemo(() => parts.filter((p) => p.part_id), [parts]);
+
+  useEffect(() => {
+    if (!isOpen || busyRef.current) return;
+    setError(null);
+    setStage("loading");
+    void adapter
+      .singingStatus()
+      .then((st) => {
+        setStatus(st);
+        setStage(st && st.ready ? "options" : "resources");
+      })
+      .catch((e) => {
+        setError(String(e));
+        setStage("error");
+      });
+  }, [isOpen, adapter]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let offDl: (() => void) | null = null;
+    let offPg: (() => void) | null = null;
+    void adapter.onSingingDownload((ev) => setDownload((d) => ({ ...d, [ev.resource_id]: ev }))).then((f) => {
+      offDl = f;
+    });
+    void adapter
+      .onSingingProgress((ev) => {
+        setOverall(ev.overall);
+        setDetectedLanguage(ev.language);
+        setPartStates((s) => ({ ...s, [ev.part_id]: { phase: ev.phase, done: ev.done, total: ev.total } }));
+      })
+      .then((f) => {
+        offPg = f;
+      });
+    return () => {
+      offDl?.();
+      offPg?.();
+    };
+  }, [isOpen, adapter]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busyRef.current) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const startDownload = async () => {
+    busyRef.current = true;
+    setStage("downloading");
+    setDownload({});
+    try {
+      const st = await adapter.singingDownload();
+      setStatus(st);
+      setStage("options");
+    } catch (e) {
+      setError(String(e));
+      setStage("error");
+    } finally {
+      busyRef.current = false;
+    }
+  };
+
+  const startGeneration = async () => {
+    busyRef.current = true;
+    setStage("generating");
+    setPartStates(Object.fromEntries(singingParts.map((p) => [p.part_id, { phase: "wait", done: 0, total: 0 }])));
+    setOverall(0);
+    try {
+      const m = await adapter.singingGenerate({
+        musicxml,
+        bpm,
+        transposition,
+        language,
+        parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label })),
+      });
+      onGenerated(m);
+      setStage("done");
+    } catch (e) {
+      setError(String(e));
+      setStage("error");
+    } finally {
+      busyRef.current = false;
+    }
+  };
+
+  const cancel = () => void adapter.singingCancel();
+  const busy = stage === "downloading" || stage === "generating";
+  const missing = status?.resources.filter((r) => !r.installed) ?? [];
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="singing-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
+      <div className="modal-panel singing-modal">
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <Mic size={16} />
+            <h2 id="singing-title">Chant avec les paroles</h2>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Fermer">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {stage === "loading" && (
+            <p className="singing-line">
+              <Loader2 size={14} className="spin" /> Vérification des voix…
+            </p>
+          )}
+
+          {(stage === "resources" || stage === "downloading") && status && (
+            <>
+              <p className="singing-intro">
+                Pour chanter la partition, l&apos;application a besoin de voix de synthèse : une voix de femme pour
+                les sopranos et altos, deux voix d&apos;hommes pour les ténors et les basses. Elles sont installées une
+                seule fois sur cet ordinateur.
+              </p>
+              <ul className="singing-resources">
+                {status.resources.map((r) => {
+                  const ev = download[r.id];
+                  const pct = ev && ev.total_bytes > 0 ? Math.min(100, (100 * ev.downloaded_bytes) / ev.total_bytes) : 0;
+                  const done = r.installed || ev?.phase === "done";
+                  return (
+                    <li key={r.id} className={done ? "done" : ""}>
+                      <span className="singing-res-label">
+                        {done ? <Check size={13} /> : <Download size={13} />} {r.label}
+                      </span>
+                      <span className="singing-res-size">{done ? "installé" : formatSize(r.size_bytes)}</span>
+                      {stage === "downloading" && !done && (
+                        <span className="singing-res-progress">
+                          <progress max={100} value={ev?.phase === "download" ? pct : ev ? 100 : 0} />
+                          <span className="muted-hint">
+                            {!ev
+                              ? "en attente"
+                              : ev.phase === "download"
+                                ? `${Math.round(pct)} %`
+                                : ev.phase === "verify"
+                                  ? "vérification…"
+                                  : "installation…"}
+                          </span>
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {stage === "resources" && (
+                <p className="muted-hint">
+                  À télécharger : {formatSize(status.missing_bytes)} ({missing.length} élément
+                  {missing.length > 1 ? "s" : ""}). Usage privé ; voix CHiAKi, TIGER et Canary, prononciation
+                  anglaise de l&apos;université Carnegie Mellon.
+                </p>
+              )}
+            </>
+          )}
+
+          {stage === "options" && (
+            <>
+              <p className="singing-intro">
+                Chaque pupitre est chanté avec ses paroles, puis légèrement réverbéré. À la lecture, les pistes sont
+                mixées en direct : le mixeur (En avant, Solo, Égal, Muet, volume) agit sur le chant.
+              </p>
+              <div className="singing-options">
+                <label>
+                  <span>Langue des paroles</span>
+                  <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+                    <option value="auto">Automatique</option>
+                    <option value="en">Anglais</option>
+                    <option value="fr">Français</option>
+                  </select>
+                </label>
+                <div>
+                  <span>Tempo du chant</span>
+                  <strong>♩ {bpm}</strong>
+                </div>
+              </div>
+              <ul className="singing-parts-preview">
+                {singingParts.map((p) => (
+                  <li key={p.part_id}>
+                    <span>{p.label}</span>
+                    <span className="muted-hint">voix {voiceNameFor(p.label)}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="muted-hint">
+                Le chant est lu tant que le tempo reste à ♩ {bpm} ; à un autre tempo, la lecture repasse aux
+                instruments, puis revient au chant dès que vous revenez à ce tempo.
+                {manifest && ` Un chant existe déjà à ♩ ${manifest.bpm} : il sera remplacé.`}
+              </p>
+            </>
+          )}
+
+          {(stage === "generating" || stage === "done") && (
+            <>
+              <div className="singing-overall">
+                <progress max={100} value={Math.round((stage === "done" ? 1 : overall) * 100)} />
+                <span>{stage === "done" ? "Chant prêt" : `${Math.round(overall * 100)} %`}</span>
+                {detectedLanguage && (
+                  <span className="muted-hint">{detectedLanguage === "en" ? "anglais" : "français"}</span>
+                )}
+              </div>
+              <ul className="singing-tracks">
+                {singingParts.map((p) => {
+                  const st = partStates[p.part_id] ?? { phase: "wait", done: 0, total: 0 };
+                  const phaseIdx = st.phase === "done" ? PHASES.length : PHASES.findIndex((x) => x.id === st.phase);
+                  return (
+                    <li key={p.part_id}>
+                      <div className="singing-track-head">
+                        <strong>{p.label}</strong>
+                        <span className="muted-hint">voix {voiceNameFor(p.label)}</span>
+                        {st.phase === "done" && <Check size={14} className="ok" />}
+                      </div>
+                      <ol className="singing-phases">
+                        {PHASES.map((ph, i) => (
+                          <li
+                            key={ph.id}
+                            className={i < phaseIdx ? "done" : i === phaseIdx ? "current" : ""}
+                          >
+                            {ph.label}
+                            {ph.id === "singing" && i === phaseIdx && st.total > 0 && (
+                              <span className="muted-hint">
+                                {" "}
+                                · phrase {Math.min(st.done + 1, st.total)}/{st.total}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                    </li>
+                  );
+                })}
+              </ul>
+              {stage === "done" && (
+                <p className="singing-line ok">
+                  <Check size={14} /> Mixage en temps réel prêt : lancez la lecture au tempo ♩ {bpm}.
+                </p>
+              )}
+            </>
+          )}
+
+          {stage === "error" && (
+            <p className="singing-line error">
+              <AlertTriangle size={14} /> {error}
+            </p>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          {busy ? (
+            <button type="button" className="secondary-btn" onClick={cancel}>
+              <Square size={13} />
+              <span>Annuler</span>
+            </button>
+          ) : (
+            <button type="button" className="secondary-btn" onClick={onClose}>
+              {stage === "done" ? "Fermer" : "Annuler"}
+            </button>
+          )}
+          {stage === "resources" && (
+            <button type="button" className="primary-btn" onClick={() => void startDownload()}>
+              <Download size={14} />
+              <span>Télécharger ({status ? formatSize(status.missing_bytes) : ""})</span>
+            </button>
+          )}
+          {(stage === "options" || stage === "error") && status?.ready && (
+            <button type="button" className="primary-btn" onClick={() => void startGeneration()} disabled={!musicxml}>
+              <Mic size={14} />
+              <span>Générer le chant</span>
+            </button>
+          )}
+          {stage === "error" && status && !status.ready && (
+            <button type="button" className="primary-btn" onClick={() => void startDownload()}>
+              <Download size={14} />
+              <span>Réessayer</span>
+            </button>
+          )}
+          {stage === "downloading" && (
+            <span className="muted-hint singing-footer-note">
+              <Loader2 size={13} className="spin" /> Téléchargement…
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -22,6 +22,7 @@ import { TransportBar } from "./components/TransportBar";
 import { loadSession, saveSession } from "./services/session";
 import { useTempoTap } from "./hooks/useTempoTap";
 import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
+import { SingingModal } from "./components/SingingModal";
 import { WhatsThePartLogo } from "./components/WhatsThePartLogo";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
@@ -41,6 +42,7 @@ import type {
   PartConfig,
   ProjectMeta,
   ProjectPayload,
+  SingingManifest,
   SourcePdfPagePreview,
   StartingChordNote,
   TouchMode,
@@ -125,6 +127,9 @@ export default function App() {
     loadAppPreferences(),
   );
   const [isAppPrefsOpen, setIsAppPrefsOpen] = useState<boolean>(false);
+  const [isSingingOpen, setIsSingingOpen] = useState<boolean>(false);
+  /** Pistes chantées générées pour la partition ouverte (`null` = aucune). */
+  const [singingManifest, setSingingManifest] = useState<SingingManifest | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
 
@@ -236,12 +241,44 @@ export default function App() {
     };
   }, [flushPendingBpmSave]);
 
+  // Chant : recharge les pistes déjà générées pour cette partition (même contenu exact).
+  useEffect(() => {
+    if (!adapter.capabilities.supportsSinging || !musicxml) {
+      setSingingManifest(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void adapter
+        .singingLoad(musicxml)
+        .then((m) => {
+          if (!cancelled) setSingingManifest(m);
+        })
+        .catch(() => {
+          if (!cancelled) setSingingManifest(null);
+        });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [adapter, musicxml]);
+
+  const voiceTrack = useMemo(
+    () =>
+      singingManifest && singingManifest.transposition === meta.transposition_semitones
+        ? { bpm: singingManifest.bpm, partIds: singingManifest.parts.map((p) => p.part_id) }
+        : null,
+    [singingManifest, meta.transposition_semitones],
+  );
+
   const tempo = useTempoTap({
     adapter,
     initialBpm: meta.bpm,
     notes,
     measures,
     musicxml,
+    voiceTrack,
     onBpmChange: (nextBpm) => {
       void adapter.setBpm(nextBpm);
       schedulePersistBpmForCurrentScore(nextBpm);
@@ -1608,6 +1645,12 @@ export default function App() {
               onChangeMetronomeLevel={tempo.setMetronomeLevel}
               onChangeMetronomeSound={tempo.setMetronomeSound}
               onTestMetronome={tempo.playTestClick}
+              singing={
+                adapter.capabilities.supportsSinging && musicxml
+                  ? { generatedBpm: voiceTrack ? voiceTrack.bpm : null, active: tempo.voiceActive }
+                  : null
+              }
+              onOpenSinging={() => setIsSingingOpen(true)}
               onToggleCountIn={() => tempo.setCountIn(!tempo.countIn)}
               onSetLoop={(range, progressive) => {
                 tempo.setLoop(range, progressive);
@@ -1727,6 +1770,21 @@ export default function App() {
         onClose={() => setBookPropsModalMode(null)}
         onSave={(values) => handleSaveBookProperties(values)}
         onExportBook={(bookId) => void handleExportBook(bookId)}
+      />
+
+      <SingingModal
+        adapter={adapter}
+        isOpen={isSingingOpen}
+        onClose={() => setIsSingingOpen(false)}
+        musicxml={musicxml}
+        effectiveBpm={tempo.effectiveBpm}
+        transposition={meta.transposition_semitones}
+        parts={meta.parts}
+        manifest={singingManifest}
+        onGenerated={(m) => {
+          setSingingManifest(m);
+          setStatusMessage(`Chant prêt à ♩ ${m.bpm} : ${m.parts.length} pupitres mixés en temps réel.`);
+        }}
       />
 
       <AppPreferencesModal

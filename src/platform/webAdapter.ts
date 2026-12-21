@@ -20,6 +20,8 @@ import type {
   MetronomeSound,
   PartConfig,
   PlaybackEvent,
+  SingingManifest,
+  SingingStatus,
   SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
@@ -179,6 +181,7 @@ export class WebAdapter implements PlatformAdapter {
     supportsLocalOmr: false,
     supportsNativeAudio: false,
     supportsFileSystemPaths: false,
+    supportsSinging: false,
   };
 
   private audioCtx: AudioContext | null = null;
@@ -764,6 +767,35 @@ export class WebAdapter implements PlatformAdapter {
   async importSoundBank(): Promise<SoundBankState | null> {
     return null;
   }
+
+  // Chant de synthèse : application de bureau uniquement (modèles trop lourds pour le navigateur).
+  async singingStatus(): Promise<SingingStatus | null> {
+    return null;
+  }
+
+  async singingDownload(): Promise<SingingStatus> {
+    throw new Error("Le chant de synthèse est disponible dans l'application de bureau.");
+  }
+
+  async onSingingDownload(): Promise<() => void> {
+    return () => {};
+  }
+
+  async singingCancel(): Promise<void> {}
+
+  async singingGenerate(): Promise<SingingManifest> {
+    throw new Error("Le chant de synthèse est disponible dans l'application de bureau.");
+  }
+
+  async onSingingProgress(): Promise<() => void> {
+    return () => {};
+  }
+
+  async singingLoad(): Promise<SingingManifest | null> {
+    return null;
+  }
+
+  async singingUnload(): Promise<void> {}
 
 
   /** Annule les voix planifiées non encore commencées (et, si `all`, éteint aussi celles qui sonnent). */

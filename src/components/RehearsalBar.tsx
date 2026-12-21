@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Flag, Hourglass, Repeat, Trash2, Volume2, VolumeX, X } from "lucide-react";
+import { ChevronDown, Flag, Hourglass, Mic, Repeat, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { MetronomeIcon } from "./MetronomeIcon";
 import type { LoopRange, ProgressiveTempo } from "../services/playbackScheduler";
 import type { MetronomeSound } from "../types/choral";
@@ -44,6 +44,12 @@ export interface RehearsalBarProps {
   onJumpToMeasure: (measureIndex: number) => void;
   onAddMarker: (label: string, measureIndex: number) => void;
   onDeleteMarker: (marker: RehearsalMarker) => void;
+  /**
+   * Chant de synthèse : `null` si la plateforme ne chante pas ; sinon le tempo du chant généré
+   * (`null` = pas encore généré) et s'il est utilisé par la lecture en cours.
+   */
+  singing?: { generatedBpm: number | null; active: boolean } | null;
+  onOpenSinging?: () => void;
 }
 
 const TEMPO_PERCENTS = [50, 60, 70, 75, 80, 85, 90, 100, 110, 120];
@@ -130,6 +136,8 @@ export function RehearsalBar({
   onJumpToMeasure,
   onAddMarker,
   onDeleteMarker,
+  singing = null,
+  onOpenSinging,
 }: RehearsalBarProps) {
   const [openMenu, setOpenMenu] = useState<"loop" | "markers" | "metronome" | null>(null);
   const loopBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -252,6 +260,28 @@ export function RehearsalBar({
             : "Boucle"}
         </span>
       </button>
+
+      {singing && (
+        <button
+          type="button"
+          className={`rehearsal-toggle singing-toggle ${
+            singing.generatedBpm === null ? "" : singing.active ? "active" : "is-paused"
+          }`}
+          onClick={onOpenSinging}
+          title={
+            singing.generatedBpm === null
+              ? "Chant : faire chanter chaque pupitre avec ses paroles"
+              : singing.active
+                ? `Lecture avec le chant (généré à ♩ ${singing.generatedBpm}). Cliquer pour le régénérer.`
+                : `Tempo différent du chant (♩ ${singing.generatedBpm}) : lecture avec les instruments. Revenez à ♩ ${singing.generatedBpm} pour entendre le chant.`
+          }
+        >
+          <Mic size={13} />
+          <span>
+            {singing.generatedBpm === null ? "Chant" : singing.active ? "Chant" : `Chant ♩${singing.generatedBpm}`}
+          </span>
+        </button>
+      )}
 
       <button
         ref={markersBtnRef}
