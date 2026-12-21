@@ -82,6 +82,7 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 * **Reprise de session** : à la réouverture, même Book, même morceau, même mesure, même affichage (Continu/Paginé, côte à côte, zooms, vitesse). Aucune partition de démonstration : sans morceau ouvert, un écran d'accueil propose d'importer un PDF ou d'ouvrir une partition.
 * **Gestion complète des Books** : création, fenêtre *Propriétés du Book* (nom, chorale, saison, notes), filtre par titre, réordonnancement, suppression, import/export `.choralbook`.
 * **Menu natif complet** (macOS/bureau) : *Préférences…* (`⌘,`), *Fichier* (*Ouvrir*, *Importer un PDF*, *Sauvegarder*, *Sauvegarder sous…*), *Book*, *Lecture*.
+* **Son des voix** (Préférences) : choix d'une **banque de vraies voix enregistrées** (`.sf2`, changement immédiat, ajout d'une banque personnelle) et d'un **timbre par défaut** pour toutes les voix (Chœur « Aah », Voix « Ooh », piano ou celui de la partition).
 * **Préférences de l'application (`⌘,`)** : choix du **pupitre par défaut** (*Aucun*, *Soprano*, *Alto*, *Ténor*, *Basse* ou personnalisé) et de son mode (*En avant (A)* / *Solo (S)*), indépendant des Books et appliqué automatiquement à chaque ouverture de morceau si *Mon pupitre* est coché.
 
 ---

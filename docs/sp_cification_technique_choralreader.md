@@ -76,6 +76,7 @@ whatsthepart/
         ├── homr_onnx.rs                 # Session `ort` 2.0 encodeur/décodeur `homr` + vocabulaire
         ├── homr_musicxml.rs             # Génération MusicXML 3.1, intégrité 48 div, édition ciblée
         ├── lyrics.rs                    # Paroles PDF vectoriel → `<lyric>` (placement géométrique, sans dictionnaire)
+        ├── sound_banks.rs               # Banques de sons .sf2 : liste, choix mémorisé, import vérifié
         ├── lyrics_ocr.rs                # Paroles des scans : PP-OCRv5 latin (ONNX), téléchargement vérifié SHA-256
         ├── omr_eval.rs                  # Banc de test synthétique MusicXML → PDF → OMR
         └── gdrive.rs                    # Socle Google Drive API v3 + OAuth 2.0 PKCE
@@ -134,6 +135,7 @@ whatsthepart/
 ## 8. Commandes IPC Tauri (`src-tauri/src/lib.rs`)
 * **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project`.
 * **Projets & Books** : `load_project`, `save_project`, `save_project_as`, `list_books`, `save_book`, `export_choralbook`, `import_choralbook`.
+* **Banques de sons** : `list_sound_banks`, `select_sound_bank`, `import_sound_bank`.
 * **Audio & Transport** : `schedule_playback_events` (séquenceur, notes et clics horodatés), `clear_scheduled_playback`, `sync_parts`, `play_single_note`, `play_starting_chord`, `stop_note`, `stop_all_notes`, `transport_control`, `set_mix` (avec `volume`), `set_bpm`, `set_transposition`.
 * **Google Drive (socle)** : `gdrive_status`, `gdrive_connect`, `gdrive_disconnect`, `gdrive_list_folder`, `gdrive_download_file`, `gdrive_push_book`, `gdrive_share_book`.
 * **Événements temps réel** : `omr-progress`, `omr-model-download`, `app-menu-action` (incluant `"preferences"`).

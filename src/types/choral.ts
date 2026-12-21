@@ -374,5 +374,18 @@ export interface PlaybackEvent {
   sound?: MetronomeSound;
 }
 
+/** Banque de sons `.sf2` (vraies voix enregistrées). */
+export interface SoundBankInfo {
+  file_name: string;
+  display_name: string;
+  size_bytes: number;
+}
+
+export interface SoundBankState {
+  banks: SoundBankInfo[];
+  /** Banque utilisée (`null` = synthétiseur intégré). */
+  active: string | null;
+}
+
 /** Sons de métronome : bip électronique, bloc de bois, tic mécanique. */
 export type MetronomeSound = "beep" | "wood" | "tick";

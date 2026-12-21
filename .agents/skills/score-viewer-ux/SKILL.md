@@ -53,7 +53,7 @@ description: >-
 
 9. **Session & accueil** : `src/services/session.ts` (`localStorage`, clé `whatsthepart_session_v1`) mémorise Book, morceau, position du curseur, Continu/Paginé, panneau latéral, mixeur, vitesse et réglages d'affichage de `ScoreViewer` ; l'application se rouvre dans cet état. Aucune partition de démonstration : sans morceau, écran d'accueil (*Importer un PDF* / *Ouvrir*).
 
-10. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)**
+10. **Préférences applicatives (`src/components/AppPreferencesModal.tsx`)** — section *Son des voix* : timbre par défaut (`defaultVoiceProgram` : partition / Chœur « Aah » 52 / Voix « Ooh » 53 / Piano 0, appliqué par `applyVoicePreference`) et *Banque de sons* (changement immédiat, *Ajouter une banque de sons…*).
    - Le pupitre par défaut (`Aucun`, `Soprano`, `Alto`, `Ténor`, `Basse` ou personnalisé) et son mode (`En avant (A)` / `Solo (S)`) sont stockés au niveau de l'application (`localStorage`, clé `whatsthepart_app_prefs_v1`), indépendants des Books, et accessibles depuis la sidebar ou `⌘,`.
 
 ## Validation

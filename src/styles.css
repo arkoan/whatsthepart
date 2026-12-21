@@ -3445,3 +3445,15 @@ select {
   color: var(--text-muted);
   margin-bottom: 4px;
 }
+
+/* Préférences : banque de sons */
+.prefs-bank-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 6px;
+}
+.prefs-bank-row .muted-hint {
+  flex: 1;
+  line-height: 1.4;
+}

@@ -20,6 +20,7 @@ import type {
   MetronomeSound,
   PartConfig,
   PlaybackEvent,
+  SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
@@ -751,6 +752,19 @@ export class WebAdapter implements PlatformAdapter {
   async clearScheduledPlayback(): Promise<void> {
     this.cancelScheduledVoices(false);
   }
+  // Banques de sons : application de bureau uniquement (la PWA garde le synthétiseur intégré).
+  async listSoundBanks(): Promise<SoundBankState | null> {
+    return null;
+  }
+
+  async selectSoundBank(): Promise<SoundBankState | null> {
+    return null;
+  }
+
+  async importSoundBank(): Promise<SoundBankState | null> {
+    return null;
+  }
+
 
   /** Annule les voix planifiées non encore commencées (et, si `all`, éteint aussi celles qui sonnent). */
   private cancelScheduledVoices(all: boolean): void {

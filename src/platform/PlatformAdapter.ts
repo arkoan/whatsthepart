@@ -19,6 +19,7 @@ import type {
   PartConfig,
   PlatformCapabilities,
   PlaybackEvent,
+  SoundBankState,
   ProjectMeta,
   ProjectPayload,
   SourcePdfPagePreview,
@@ -98,6 +99,12 @@ export interface PlatformAdapter {
   schedulePlaybackEvents(events: PlaybackEvent[]): Promise<void>;
   /** Annule les événements planifiés non encore joués (les notes en cours continuent). */
   clearScheduledPlayback(): Promise<void>;
+  /** Banques de sons disponibles (`null` si la plateforme ne les prend pas en charge). */
+  listSoundBanks(): Promise<SoundBankState | null>;
+  /** Choisit la banque de sons (`null` = synthétiseur intégré). */
+  selectSoundBank(fileName: string | null): Promise<SoundBankState | null>;
+  /** Ajoute une banque `.sf2` (chemin local) et l'active. */
+  importSoundBank(path: string): Promise<SoundBankState | null>;
   transportControl(action: TransportAction): Promise<TransportState>;
   setMix(
     partId: string,

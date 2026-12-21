@@ -1,17 +1,31 @@
 import { useEffect, useState } from "react";
-import { Check, SlidersHorizontal, X } from "lucide-react";
+import { Check, Plus, SlidersHorizontal, X } from "lucide-react";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
+import type { PlatformAdapter } from "../platform/PlatformAdapter";
+import type { SoundBankState } from "../types/choral";
 
 export interface AppPreferences {
   defaultVoiceLabel: string;
   defaultVoiceMode: "focus" | "solo";
   keepMyVoice: boolean;
+  /** Timbre appliqué à toutes les voix à l'ouverture d'un morceau (`null` = celui de la partition). */
+  defaultVoiceProgram: number | null;
 }
 
 export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   defaultVoiceLabel: "",
   defaultVoiceMode: "focus",
   keepMyVoice: true,
+  defaultVoiceProgram: null,
 };
+
+/** Timbres proposés pour les voix (programmes General MIDI). */
+const VOICE_TIMBRES: Array<{ program: number | null; label: string; hint: string }> = [
+  { program: null, label: "Celui de la partition", hint: "Garde le timbre enregistré dans chaque morceau" },
+  { program: 52, label: "Chœur « Aah »", hint: "Voix de chœur sur la voyelle « a »" },
+  { program: 53, label: "Voix « Ooh »", hint: "Voix douces sur la voyelle « ou »" },
+  { program: 0, label: "Piano", hint: "Piano acoustique, idéal pour repérer les hauteurs" },
+];
 
 const STORAGE_KEY = "whatsthepart_app_prefs_v1";
 
@@ -28,6 +42,8 @@ export function loadAppPreferences(): AppPreferences {
       defaultVoiceMode: parsed.defaultVoiceMode === "solo" ? "solo" : "focus",
       keepMyVoice:
         typeof parsed.keepMyVoice === "boolean" ? parsed.keepMyVoice : true,
+      defaultVoiceProgram:
+        typeof parsed.defaultVoiceProgram === "number" ? parsed.defaultVoiceProgram : null,
     };
   } catch {
     return { ...DEFAULT_APP_PREFERENCES };
@@ -52,6 +68,7 @@ const PRESET_VOICES = [
 
 export interface AppPreferencesModalProps {
   isOpen: boolean;
+  adapter: PlatformAdapter;
   preferences: AppPreferences;
   availableVoiceLabels: string[];
   onClose: () => void;
@@ -60,6 +77,7 @@ export interface AppPreferencesModalProps {
 
 export function AppPreferencesModal({
   isOpen,
+  adapter,
   preferences,
   availableVoiceLabels,
   onClose,
@@ -70,13 +88,57 @@ export function AppPreferencesModal({
     preferences.defaultVoiceMode,
   );
   const [keepMyVoice, setKeepMyVoice] = useState(preferences.keepMyVoice);
+  const [voiceProgram, setVoiceProgram] = useState<number | null>(preferences.defaultVoiceProgram);
+  const [banks, setBanks] = useState<SoundBankState | null>(null);
+  const [bankBusy, setBankBusy] = useState(false);
+  const [bankError, setBankError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setVoiceLabel(preferences.defaultVoiceLabel);
     setVoiceMode(preferences.defaultVoiceMode);
     setKeepMyVoice(preferences.keepMyVoice);
+    setVoiceProgram(preferences.defaultVoiceProgram);
   }, [isOpen, preferences]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setBankError(null);
+    void adapter
+      .listSoundBanks()
+      .then(setBanks)
+      .catch((err) => setBankError(err instanceof Error ? err.message : String(err)));
+  }, [isOpen, adapter]);
+
+  // La banque change immédiatement, pour comparer à l'oreille sans fermer la fenêtre.
+  const chooseBank = async (fileName: string | null) => {
+    setBankBusy(true);
+    setBankError(null);
+    try {
+      setBanks(await adapter.selectSoundBank(fileName));
+    } catch (err) {
+      setBankError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBankBusy(false);
+    }
+  };
+
+  const addBank = async () => {
+    setBankError(null);
+    try {
+      const selected = await openNativeDialog({
+        multiple: false,
+        filters: [{ name: "Banque de sons (.sf2)", extensions: ["sf2"] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+      setBankBusy(true);
+      setBanks(await adapter.importSoundBank(selected));
+    } catch (err) {
+      setBankError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBankBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -103,6 +165,7 @@ export function AppPreferencesModal({
       defaultVoiceLabel: voiceLabel.trim(),
       defaultVoiceMode: voiceMode,
       keepMyVoice,
+      defaultVoiceProgram: voiceProgram,
     });
     onClose();
   };
@@ -215,6 +278,68 @@ export function AppPreferencesModal({
                 </div>
               </div>
             )}
+
+            <div className="prefs-section">
+              <div className="prefs-label-row">
+                <strong>Son des voix</strong>
+                <span className="muted-hint">Timbre appliqué à chaque ouverture de morceau</span>
+              </div>
+              <div className="prefs-voice-chips" role="radiogroup" aria-label="Timbre des voix">
+                {VOICE_TIMBRES.map((t) => (
+                  <button
+                    key={t.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={voiceProgram === t.program}
+                    className={`chip-toggle ${voiceProgram === t.program ? "active" : ""}`}
+                    onClick={() => setVoiceProgram(t.program)}
+                    title={t.hint}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {banks ? (
+                <>
+                  <label className="form-field compact">
+                    <span>Banque de sons</span>
+                    <select
+                      value={banks.active ?? ""}
+                      disabled={bankBusy}
+                      onChange={(e) => void chooseBank(e.target.value || null)}
+                    >
+                      <option value="">Synthétiseur intégré (léger)</option>
+                      {banks.banks.map((b) => (
+                        <option key={b.file_name} value={b.file_name}>
+                          {b.display_name} ({Math.round(b.size_bytes / 1_048_576)} Mo)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="prefs-bank-row">
+                    <span className="muted-hint">
+                      Les vraies voix enregistrées s&apos;entendent avec les timbres Chœur « Aah »
+                      ou Voix « Ooh ». Le changement est immédiat : lancez la lecture pour comparer.
+                    </span>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={bankBusy}
+                      onClick={() => void addBank()}
+                    >
+                      <Plus size={13} />
+                      <span>Ajouter une banque de sons…</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <span className="muted-hint">
+                  Les banques de vraies voix sont disponibles dans l&apos;application de bureau.
+                </span>
+              )}
+              {bankError && <div className="omr-warning-box error">{bankError}</div>}
+            </div>
 
             <label className="keep-voice-toggle">
               <input

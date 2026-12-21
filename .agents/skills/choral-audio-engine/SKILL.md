@@ -43,7 +43,13 @@ L'audio fonctionne avec la même API logique sur natif (**Rust `cpal 0.15` + `ru
    - **Frise d'exécution (`src/services/performance.ts`)** : reprises, voltas, D.C./D.S./Coda/Fine dépliés ; *temps partition* (curseur) ≠ *temps d'exécution*. Verovio déplie déjà les reprises dans `renderToTimemap` : la durée d'une mesure vient de sa 1re occurrence (`measureDurationById`), jamais du début de la mesure suivante.
    - **Boucle A–B** (`buildLoopTimeline`) avec tempo progressif, **vitesse en %** (`tempoFactor`, sans toucher au tempo enregistré).
 
-6. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
+6. **Banques de sons `.sf2` (vraies voix enregistrées, `src-tauri/src/sound_banks.rs`)**
+   - Rangées dans `<app_data_dir>/soundfont/`, choix mémorisé dans `audio_settings.json` (`""` = synthétiseur intégré, absent = 1re banque trouvée) et réappliqué au lancement.
+   - Commandes `list_sound_banks`, `select_sound_bank` (changement immédiat, `UnloadSoundFont` pour revenir au synthé), `import_sound_bank` (refuse `.sf3` et fichiers illisibles).
+   - Banques testées : GeneralUser GS (52 *Concert Choir*, 53 *Voice Oohs*) et FluidR3 GM (MIT, 52 *Ahh Choir*, 53 *Ohh Voices*). Banc : `SOUND_BANK=… cargo test --lib probe_sound_bank -- --ignored --nocapture`.
+   - La PWA garde le synthétiseur Web Audio (`listSoundBanks()` renvoie `null`).
+
+7. **Suivi de tempo par double tap (`src/hooks/useTempoTap.ts`)**
    - 1er tap (ou retour en arrière, ou `Δt > 12 s`, ou BPM hors `[30, 220]`) : recalage de position seul.
    - 2e tap valide : calcul du BPM brut (en temps d'exécution, reprises comprises) puis lissage `0.65 * bpm_raw + 0.35 * bpm_current` ; le tempo de référence est déduit du tempo % courant.
 

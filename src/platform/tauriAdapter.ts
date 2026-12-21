@@ -20,6 +20,7 @@ import type {
   OmrStatus,
   PartConfig,
   PlaybackEvent,
+  SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
@@ -211,6 +212,18 @@ export class TauriAdapter implements PlatformAdapter {
   async clearScheduledPlayback(): Promise<void> {
     await invoke("clear_scheduled_playback");
   }
+  async listSoundBanks(): Promise<SoundBankState | null> {
+    return invoke<SoundBankState>("list_sound_banks");
+  }
+
+  async selectSoundBank(fileName: string | null): Promise<SoundBankState | null> {
+    return invoke<SoundBankState>("select_sound_bank", { fileName });
+  }
+
+  async importSoundBank(path: string): Promise<SoundBankState | null> {
+    return invoke<SoundBankState>("import_sound_bank", { path });
+  }
+
 
 
   async transportControl(action: TransportAction): Promise<TransportState> {

@@ -447,6 +447,11 @@ export default function App() {
       parts: PartConfig[],
       prefs: AppPreferences = appPreferences,
     ): PartConfig[] => {
+      // Timbre par défaut des voix (ex. Chœur « Aah » avec une banque de vraies voix).
+      if (prefs.defaultVoiceProgram !== null) {
+        const program = prefs.defaultVoiceProgram;
+        parts = parts.map((p) => ({ ...p, gm_program: program }));
+      }
       if (!prefs.keepMyVoice || !prefs.defaultVoiceLabel.trim()) return parts;
       const normalize = (s: string) =>
         s
@@ -485,7 +490,10 @@ export default function App() {
 
       const updatedParts = next.keepMyVoice && next.defaultVoiceLabel.trim()
         ? applyVoicePreference(metaRef.current.parts, next)
-        : metaRef.current.parts.map((p) => ({ ...p, mix_mode: "normal" as MixMode }));
+        : applyVoicePreference(
+            metaRef.current.parts.map((p) => ({ ...p, mix_mode: "normal" as MixMode })),
+            next,
+          );
       const nextMeta: ProjectMeta = { ...metaRef.current, parts: updatedParts };
       setMeta(nextMeta);
       void adapter.syncParts(updatedParts, nextMeta.transposition_semitones);
@@ -1723,6 +1731,7 @@ export default function App() {
 
       <AppPreferencesModal
         isOpen={isAppPrefsOpen}
+        adapter={adapter}
         preferences={appPreferences}
         availableVoiceLabels={meta.parts.map((p) => p.label)}
         onClose={() => setIsAppPrefsOpen(false)}
