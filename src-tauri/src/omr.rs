@@ -1217,6 +1217,8 @@ where
         bpm: meta.bpm,
     };
 
+    let lyrics_summary = summarize_lyrics_import(&rasterized_pages, &lyrics_report);
+
     let pages_report: Vec<OmrPageAnalysis> = rasterized_pages
         .into_iter()
         .map(|p| OmrPageAnalysis {
@@ -1275,7 +1277,43 @@ where
         elapsed_ms,
         workers_used: hardware.planned_workers,
         profile_used: settings.model_profile,
+        lyrics: lyrics_summary,
     })
+}
+
+/// Résume l'import des paroles pour l'affichage (distingue un scan d'un PDF sans paroles).
+fn summarize_lyrics_import(
+    pages: &[RasterizedPage],
+    report: &crate::lyrics::LyricsImportReport,
+) -> crate::models::LyricsImportSummary {
+    let has_text_layer = pages.iter().any(|p| !p.text_tokens.is_empty());
+    let (status, message) = if report.syllables_placed > 0 {
+        (
+            "imported",
+            format!(
+                "Paroles : {} syllabe(s) placée(s) sur {} pupitre(s).",
+                report.syllables_placed, report.parts_with_lyrics
+            ),
+        )
+    } else if !has_text_layer {
+        (
+            "scanned",
+            "Paroles non lues : partition scannée (le PDF ne contient que des images). \
+             Vous pouvez les saisir dans l'éditeur de mesure (clic droit sur une mesure)."
+                .to_string(),
+        )
+    } else {
+        (
+            "none",
+            "Aucune parole trouvée sous les portées.".to_string(),
+        )
+    };
+    crate::models::LyricsImportSummary {
+        status: status.to_string(),
+        syllables: report.syllables_placed,
+        parts: report.parts_with_lyrics,
+        message,
+    }
 }
 
 // ============================================================================

@@ -314,6 +314,21 @@ pub struct OmrImportResult {
     pub workers_used: usize,
     #[serde(default)]
     pub profile_used: OmrModelProfile,
+    /// Bilan des paroles importées, affiché dans le résumé de l'import.
+    #[serde(default)]
+    pub lyrics: LyricsImportSummary,
+}
+
+/// Bilan des paroles d'un import PDF.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LyricsImportSummary {
+    /// `"imported"` (paroles placées), `"scanned"` (aucun texte dans le PDF : scan ou photo),
+    /// `"none"` (texte présent mais aucune parole sous les portées).
+    pub status: String,
+    pub syllables: usize,
+    pub parts: usize,
+    /// Phrase prête à afficher (vocabulaire musicien).
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

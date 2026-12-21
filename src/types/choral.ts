@@ -238,6 +238,14 @@ export interface OmrImportResult {
   elapsed_ms?: number;
   workers_used?: number;
   profile_used?: OmrModelProfile;
+  lyrics?: LyricsImportSummary;
+}
+
+export interface LyricsImportSummary {
+  status: "imported" | "scanned" | "none" | string;
+  syllables: number;
+  parts: number;
+  message: string;
 }
 
 export interface SourcePdfPagePreview {

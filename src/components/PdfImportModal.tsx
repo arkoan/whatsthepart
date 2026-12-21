@@ -472,6 +472,15 @@ export function PdfImportModal({
                     </div>
                   </div>
 
+                  {result.lyrics?.message && (
+                    <div
+                      className={`omr-lyrics-note ${result.lyrics.status === "imported" ? "ok" : "info"}`}
+                      role="status"
+                    >
+                      <span>{result.lyrics.message}</span>
+                    </div>
+                  )}
+
                   {result.warnings.map((w, idx) => (
                     <div key={idx} className="omr-warning-box">
                       <AlertTriangle size={14} />
