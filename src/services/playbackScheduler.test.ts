@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+import type { NoteEntry, PlaybackEvent } from "../types/choral";
+import { parseMeasureStructure } from "./performance";
+import { PlaybackScheduler, type SchedulerClock, type SchedulerSink } from "./playbackScheduler";
+
+/** Horloge manuelle : `advance(ms)` exécute les ticks du séquenceur comme le ferait `setInterval`. */
+class FakeClock implements SchedulerClock {
+  t = 1000;
+  private fn: (() => void) | null = null;
+  private every = 25;
+  now() {
+    return this.t;
+  }
+  setInterval(fn: () => void, ms: number) {
+    this.fn = fn;
+    this.every = ms;
+    return 1;
+  }
+  clearInterval() {
+    this.fn = null;
+  }
+  advance(ms: number) {
+    const end = this.t + ms;
+    while (this.t + this.every <= end) {
+      this.t += this.every;
+      this.fn?.();
+    }
+    this.t = end;
+  }
+}
+
+interface Played {
+  at: number;
+  ev: PlaybackEvent;
+}
+
+class RecordingSink implements SchedulerSink {
+  played: Played[] = [];
+  clears = 0;
+  constructor(private clock: FakeClock) {}
+  schedule(events: PlaybackEvent[]) {
+    for (const ev of events) this.played.push({ at: this.clock.t + ev.delay_ms, ev });
+  }
+  clearScheduled() {
+    this.clears += 1;
+    // Comme le moteur audio : les événements futurs sont annulés.
+    this.played = this.played.filter((p) => p.at < this.clock.t);
+  }
+  stopAll() {
+    this.clearScheduled();
+  }
+  notes() {
+    return this.played.filter((p) => p.ev.kind === "note");
+  }
+  clicks() {
+    return this.played.filter((p) => p.ev.kind === "click");
+  }
+}
+
+function quarterNotes(count: number, partId = "P1"): NoteEntry[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `n${i}`,
+    partId,
+    measureNumber: Math.floor(i / 4) + 1,
+    beatPosition: i,
+    durationBeats: 1,
+    midiPitch: 60 + i,
+  }));
+}
+
+const BWD = '<barline location="right"><repeat direction="backward"/></barline>';
+const musicxml = (bodies: string[]) =>
+  `<score-partwise><part id="P1">${bodies.map((b, i) => `<measure number="${i + 1}">${b}</measure>`).join("")}</part></score-partwise>`;
+const TIME_44 = "<attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes>";
+
+function setup(bodies: string[], notesCount: number) {
+  const clock = new FakeClock();
+  const sink = new RecordingSink(clock);
+  const scheduler = new PlaybackScheduler(sink, clock);
+  const measures = bodies.map((_, i) => ({ startBeat: i * 4, endBeat: i * 4 + 4 }));
+  scheduler.setScore(quarterNotes(notesCount), measures, parseMeasureStructure(musicxml(bodies)));
+  scheduler.setBpm(120); // 500 ms par noire
+  return { clock, sink, scheduler };
+}
+
+describe("séquenceur de lecture", () => {
+  it("planifie chaque note à son instant exact, indépendamment du rendu", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(5000);
+    const times = sink.notes().map((p) => p.at - t0);
+    expect(times).toEqual([0, 500, 1000, 1500, 2000, 2500, 3000, 3500]);
+    // Durée tenue = 92 % de la noire.
+    expect(sink.notes()[0].ev.duration_ms).toBe(460);
+    expect(scheduler.isRunning).toBe(false);
+    expect(scheduler.currentScoreBeat()).toBe(8);
+  });
+
+  it("joue les reprises dans l'ordre d'exécution", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, BWD, ""], 12);
+    scheduler.start(0);
+    clock.advance(11_000);
+    const pitches = sink.notes().map((p) => p.ev.midi_pitch! - 60);
+    expect(pitches).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  it("décompte une mesure avant la première note, curseur immobile pendant le décompte", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    const t0 = clock.t;
+    scheduler.start(0, { countIn: true });
+    expect(scheduler.isCountingIn).toBe(true);
+    clock.advance(1000);
+    expect(scheduler.currentScoreBeat()).toBe(0);
+    clock.advance(1500);
+    const clicks = sink.clicks().map((p) => [p.at - t0, p.ev.accent]);
+    expect(clicks).toEqual([
+      [0, true],
+      [500, false],
+      [1000, false],
+      [1500, false],
+    ]);
+    expect(sink.notes()[0].at - t0).toBe(2000);
+    expect(scheduler.isCountingIn).toBe(false);
+  });
+
+  it("bat la mesure avec le métronome, accent sur le 1er temps", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    scheduler.setMetronome(true);
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(4200);
+    const accents = sink.clicks().map((p) => [p.at - t0, p.ev.accent]);
+    expect(accents.length).toBe(8);
+    expect(accents[0]).toEqual([0, true]);
+    expect(accents[4]).toEqual([2000, true]);
+    expect(accents[5]).toEqual([2500, false]);
+  });
+
+  it("change de tempo en cours de lecture sans décalage", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(1000); // 2 noires jouées à 120
+    scheduler.setTempoFactor(0.5); // 60 BPM effectifs : 1000 ms par noire
+    clock.advance(8000);
+    const times = sink.notes().map((p) => p.at - t0);
+    expect(times).toEqual([0, 500, 1000, 2000, 3000, 4000, 5000, 6000]);
+    expect(scheduler.effectiveBpm).toBe(60);
+  });
+
+  it("boucle A–B avec tempo progressif", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, "", ""], 12);
+    scheduler.setLoop({ fromMeasure: 1, toMeasure: 1 }, { startFactor: 0.5, step: 0.25, targetFactor: 1 });
+    const t0 = clock.t;
+    scheduler.start(0); // hors boucle : rejoint le début de la boucle
+    clock.advance(4000 + 2667 + 2000 + 2000 + 100);
+    const notes = sink.notes();
+    // Toujours la mesure 2 (notes 4..7).
+    expect(new Set(notes.map((p) => p.ev.midi_pitch! - 60))).toEqual(new Set([4, 5, 6, 7]));
+    // Passage 1 à 50 % (1000 ms/noire), passage 2 à 75 % (≈667 ms), passages 3+ à 100 % (500 ms).
+    expect(notes[1].at - notes[0].at).toBe(1000);
+    expect(Math.round(notes[5].at - notes[4].at)).toBe(667);
+    expect(notes[9].at - notes[8].at).toBe(500);
+    // Enchaînement exact au point de bouclage.
+    expect(notes[4].at - t0).toBe(4000);
+    expect(scheduler.loopPass).toBeGreaterThanOrEqual(3);
+    expect(scheduler.tempoFactor).toBe(1);
+  });
+
+  it("annule les notes planifiées à la pause", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    scheduler.start(0);
+    clock.advance(600);
+    scheduler.pause();
+    clock.advance(3000);
+    expect(sink.notes().length).toBe(2);
+    expect(scheduler.currentScoreBeat()).toBeCloseTo(1.2, 5);
+  });
+
+  it("se déplace pendant la lecture (double-clic sur la partition)", () => {
+    const { clock, sink, scheduler } = setup([TIME_44, ""], 8);
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(100);
+    scheduler.seek(6);
+    clock.advance(1200);
+    expect(sink.notes().map((p) => [p.ev.midi_pitch! - 60, p.at - t0])).toEqual([
+      [0, 0],
+      [6, 100],
+      [7, 600],
+    ]);
+  });
+});

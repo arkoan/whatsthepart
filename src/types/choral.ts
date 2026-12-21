@@ -68,6 +68,14 @@ export interface BookItem {
   note?: string | null;
   override_bpm?: number | null;
   override_transposition?: number | null;
+  /** Repères nommés ajoutés par le musicien. */
+  markers?: ScoreMarker[];
+}
+
+export interface ScoreMarker {
+  label: string;
+  /** Numéro de mesure (1-based, ordre d'affichage de la partition). */
+  measure: number;
 }
 
 export interface BookPayload {
@@ -341,3 +349,13 @@ export const CHORAL_TIMBRE_OPTIONS: GmTimbreOption[] = [
   { program: 53, label: "Voix Ooh" },
   { program: 48, label: "Cordes" },
 ];
+
+/** Événement planifié par le séquenceur de lecture (déclenché `delay_ms` après l'envoi). */
+export interface PlaybackEvent {
+  kind: "note" | "click";
+  part_id?: string;
+  midi_pitch?: number;
+  delay_ms: number;
+  duration_ms?: number;
+  accent?: boolean;
+}

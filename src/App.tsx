@@ -21,6 +21,7 @@ import { ScoreViewer } from "./components/ScoreViewer";
 import { TransportBar } from "./components/TransportBar";
 import { BUILTIN_DEMO_SCORES } from "./data/demoScores";
 import { useTempoTap } from "./hooks/useTempoTap";
+import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
   buildProjectMetaFromMusicXml,
@@ -126,8 +127,6 @@ export default function App() {
   const [isAppPrefsOpen, setIsAppPrefsOpen] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const lastScheduledBeatRef = useRef<number>(-1);
-  const isScrubbingCursorRef = useRef<boolean>(false);
 
   // Références à jour pour la persistance automatique du tempo par morceau (sans boucle de rendu).
   const metaRef = useRef<ProjectMeta>(meta);
@@ -238,8 +237,11 @@ export default function App() {
   }, [flushPendingBpmSave]);
 
   const tempo = useTempoTap({
+    adapter,
     initialBpm: meta.bpm,
-    totalBeats,
+    notes,
+    measures,
+    musicxml,
     onBpmChange: (nextBpm) => {
       void adapter.setBpm(nextBpm);
       schedulePersistBpmForCurrentScore(nextBpm);
@@ -328,54 +330,8 @@ export default function App() {
     };
   }, [musicxml, continuousMode]);
 
-  // Déclenchement audio synchronisé des notes franchies par le curseur pendant la lecture.
-  useEffect(() => {
-    if (!tempo.isRunning || isScrubbingCursorRef.current) {
-      lastScheduledBeatRef.current = -1;
-      return;
-    }
-
-    const prevBeat = lastScheduledBeatRef.current;
-    const nowBeat = tempo.currentBeat;
-
-    if (prevBeat < 0 || nowBeat < prevBeat) {
-      // Premier frame après démarrage ou recalage : déclenche les notes exactement au point de départ.
-      const windowEnd = nowBeat + 0.08;
-      for (const note of notes) {
-        if (note.isTiedContinuation) continue;
-        if (note.beatPosition >= nowBeat - 0.04 && note.beatPosition <= windowEnd) {
-          const playBeats = note.soundDurationBeats ?? note.durationBeats;
-          const durationMs = Math.max(
-            60,
-            Math.round(((playBeats * 60_000) / tempo.bpm) * 0.92),
-          );
-          void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
-        }
-      }
-      lastScheduledBeatRef.current = nowBeat;
-      return;
-    }
-
-    // Ignore les grands sauts (recalage tactile loin devant) pour éviter une rafale audio.
-    if (nowBeat - prevBeat > 1.5) {
-      lastScheduledBeatRef.current = nowBeat;
-      return;
-    }
-
-    for (const note of notes) {
-      if (note.isTiedContinuation) continue;
-      if (note.beatPosition > prevBeat && note.beatPosition <= nowBeat) {
-        const playBeats = note.soundDurationBeats ?? note.durationBeats;
-        const durationMs = Math.max(
-          60,
-          Math.round(((playBeats * 60_000) / tempo.bpm) * 0.92),
-        );
-        void adapter.playSingleNote(note.partId, note.midiPitch, durationMs);
-      }
-    }
-
-    lastScheduledBeatRef.current = nowBeat;
-  }, [tempo.currentBeat, tempo.isRunning, tempo.bpm, notes, adapter]);
+  // La lecture audio est planifiée par le séquenceur (`useTempoTap` → `PlaybackScheduler`),
+  // indépendamment du rendu : aucune note n'est déclenchée depuis ce composant.
 
   // Chargement initial des Books locaux et synchronisation du mixeur audio.
   useEffect(() => {
@@ -534,7 +490,6 @@ export default function App() {
     ) => {
       flushPendingBpmSave();
       tempo.stop();
-      lastScheduledBeatRef.current = -1;
       setTouchMode("ear");
 
       const enrichedMeta = buildProjectMetaFromMusicXml(
@@ -608,7 +563,6 @@ export default function App() {
     async (item: BookItem) => {
       flushPendingBpmSave();
       tempo.stop();
-      lastScheduledBeatRef.current = -1;
       setTouchMode("ear");
       setActiveScoreId(item.score_id);
 
@@ -927,10 +881,131 @@ export default function App() {
   const currentMeasureNumber =
     measures[currentMeasureIndex]?.measureNumber ?? 1;
 
+  // ---------------------------------------------------------------------------
+  // Outils de répétition : repères (imprimés + ajoutés), boucle A–B
+  // ---------------------------------------------------------------------------
+
+  const isCurrentScoreItem = useCallback(
+    (item: BookItem) =>
+      item.score_id === activeScoreIdRef.current ||
+      (activeProjectPathRef.current !== null &&
+        item.file_path === activeProjectPathRef.current),
+    [],
+  );
+
+  const currentBookItem = useMemo(
+    () => books.find((b) => b.book_id === activeBookId)?.items.find(isCurrentScoreItem) ?? null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [books, activeBookId, activeScoreId, activeProjectPath, isCurrentScoreItem],
+  );
+
+  const rehearsalMarkers = useMemo<RehearsalMarker[]>(() => {
+    const out: RehearsalMarker[] = [];
+    if (tempo.structure.length === measures.length) {
+      tempo.structure.forEach((m, idx) => {
+        if (m.rehearsal) out.push({ label: m.rehearsal, measureIndex: idx, source: "printed" });
+      });
+    }
+    for (const mk of currentBookItem?.markers ?? []) {
+      const idx = Math.max(0, Math.min(measures.length - 1, mk.measure - 1));
+      out.push({ label: mk.label, measureIndex: idx, source: "user" });
+    }
+    return out;
+  }, [currentBookItem, measures.length, tempo.structure]);
+
+  /** Modifie l'entrée du morceau courant dans tous les Books qui le contiennent, puis enregistre. */
+  const patchCurrentBookItems = useCallback(
+    (patch: (item: BookItem) => BookItem) => {
+      const nowIso = new Date().toISOString();
+      const toSave: BookPayload[] = [];
+      const updated = booksRef.current.map((book) => {
+        if (!book.items.some(isCurrentScoreItem)) return book;
+        const next: BookPayload = {
+          ...book,
+          updated_at: nowIso,
+          items: book.items.map((item) => (isCurrentScoreItem(item) ? patch(item) : item)),
+        };
+        toSave.push(next);
+        return next;
+      });
+      if (toSave.length === 0) {
+        setStatusMessage("Ajoutez ce morceau à un Book pour y enregistrer des repères.");
+        return false;
+      }
+      booksRef.current = updated;
+      setBooks(updated);
+      for (const book of toSave) {
+        void adapter.saveBook(book).catch((err) => {
+          setStatusMessage(err instanceof Error ? err.message : String(err));
+        });
+      }
+      return true;
+    },
+    [adapter, isCurrentScoreItem],
+  );
+
+  const handleAddMarker = useCallback(
+    (label: string, measureIndex: number) => {
+      const measure = measureIndex + 1;
+      const saved = patchCurrentBookItems((item) => ({
+        ...item,
+        markers: [
+          ...(item.markers ?? []).filter((m) => !(m.measure === measure && m.label === label)),
+          { label, measure },
+        ].sort((a, b) => a.measure - b.measure),
+      }));
+      if (saved) setStatusMessage(`Repère « ${label} » ajouté à la mesure ${measure}.`);
+    },
+    [patchCurrentBookItems],
+  );
+
+  const handleDeleteMarker = useCallback(
+    (marker: RehearsalMarker) => {
+      const measure = marker.measureIndex + 1;
+      patchCurrentBookItems((item) => ({
+        ...item,
+        markers: (item.markers ?? []).filter(
+          (m) => !(m.measure === measure && m.label === marker.label),
+        ),
+      }));
+    },
+    [patchCurrentBookItems],
+  );
+
+  const loopAnchorRef = useRef<number | null>(null);
+
+  // La boucle ne survit pas à un changement de morceau.
+  useEffect(() => {
+    tempo.setLoop(null);
+    loopAnchorRef.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeScoreId, activeProjectPath]);
+
+  /** Touche L : 1er appui = début de boucle, 2e = fin (boucle active), 3e = arrêt. */
+  const handleLoopKey = useCallback(() => {
+    if (tempo.loop) {
+      tempo.setLoop(null);
+      loopAnchorRef.current = null;
+      setStatusMessage("Boucle arrêtée.");
+      return;
+    }
+    if (loopAnchorRef.current === null) {
+      loopAnchorRef.current = currentMeasureIndex;
+      setStatusMessage(
+        `Début de boucle : mesure ${currentMeasureIndex + 1}. Appuyez à nouveau sur L à la mesure de fin.`,
+      );
+      return;
+    }
+    const a = loopAnchorRef.current;
+    const b = currentMeasureIndex;
+    loopAnchorRef.current = null;
+    tempo.setLoop({ fromMeasure: Math.min(a, b), toMeasure: Math.max(a, b) });
+    setStatusMessage(`Boucle mesures ${Math.min(a, b) + 1} à ${Math.max(a, b) + 1}.`);
+  }, [currentMeasureIndex, tempo]);
+
   const handleSeekBeat = useCallback(
     async (rawBeat: number) => {
       const clampedBeat = Math.max(0, Math.min(totalBeats, rawBeat));
-      lastScheduledBeatRef.current = -1;
       tempo.seekToBeat(clampedBeat);
       await adapter.transportControl({
         type: "seek_beat",
@@ -946,11 +1021,8 @@ export default function App() {
       setTouchMode("ear");
       await adapter.transportControl({ type: "pause" });
     } else {
-      lastScheduledBeatRef.current = -1;
-      const startFrom =
-        totalBeats > 0 && tempo.currentBeat >= totalBeats - 0.05
-          ? 0
-          : tempo.currentBeat;
+      // Le séquenceur relance depuis le début si le curseur est en fin de morceau.
+      const startFrom = tempo.currentBeat;
       tempo.start(startFrom);
       setTouchMode("follow");
       await adapter.transportControl({ type: "seek_beat", beat: startFrom });
@@ -991,12 +1063,12 @@ export default function App() {
     totalBeats,
   ]);
 
-  const handleCursorDragStateChange = useCallback((isDragging: boolean) => {
-    isScrubbingCursorRef.current = isDragging;
-    if (!isDragging) {
-      lastScheduledBeatRef.current = -1;
-    }
-  }, []);
+  const handleCursorDragStateChange = useCallback(
+    (isDragging: boolean) => {
+      tempo.setScrubbing(isDragging);
+    },
+    [tempo],
+  );
 
   // Raccourcis clavier de transport (Espace = Lecture/Pause, ←/→ = −1/+1 mesure, Début = mesure 1).
   useEffect(() => {
@@ -1031,6 +1103,14 @@ export default function App() {
       } else if (event.key === "Home") {
         event.preventDefault();
         void handleRestart();
+      } else if (
+        (event.key === "l" || event.key === "L") &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        handleLoopKey();
       }
     };
 
@@ -1041,6 +1121,7 @@ export default function App() {
     handlePlayPause,
     handlePrevMeasure,
     handleRestart,
+    handleLoopKey,
     isPdfModalOpen,
     repairTarget,
     bookPropsModalMode,
@@ -1050,7 +1131,6 @@ export default function App() {
   const handleNoteTap = useCallback(
     async (note: NoteEntry) => {
       if (touchMode === "follow") {
-        lastScheduledBeatRef.current = note.beatPosition;
         const feedback = tempo.handleNoteTap(note.beatPosition);
         await adapter.transportControl({
           type: "seek_beat",
@@ -1425,6 +1505,41 @@ export default function App() {
           onChangeTouchMode={setTouchMode}
           onChangeBpm={(nextBpm) => tempo.setManualBpm(nextBpm)}
           onChangeTransposition={(st) => void handleChangeTransposition(st)}
+          rehearsalTools={
+            <RehearsalBar
+              tempoFactor={tempo.tempoFactor}
+              effectiveBpm={tempo.effectiveBpm}
+              metronome={tempo.metronome}
+              countIn={tempo.countIn}
+              isCountingIn={tempo.isCountingIn}
+              loop={tempo.loop}
+              loopProgressive={tempo.loopProgressive}
+              loopPass={tempo.loopPass}
+              currentMeasureIndex={currentMeasureIndex}
+              totalMeasures={measures.length}
+              markers={rehearsalMarkers}
+              onChangeTempoFactor={tempo.setTempoFactor}
+              onToggleMetronome={() => tempo.setMetronome(!tempo.metronome)}
+              onToggleCountIn={() => tempo.setCountIn(!tempo.countIn)}
+              onSetLoop={(range, progressive) => {
+                tempo.setLoop(range, progressive);
+                loopAnchorRef.current = null;
+                if (range) {
+                  setStatusMessage(
+                    `Boucle mesures ${range.fromMeasure + 1} à ${range.toMeasure + 1}${
+                      progressive ? `, de ${Math.round(progressive.startFactor * 100)} % à 100 %` : ""
+                    }.`,
+                  );
+                }
+              }}
+              onJumpToMeasure={(idx) => {
+                const target = measures[idx];
+                if (target) void handleSeekBeat(target.startBeat);
+              }}
+              onAddMarker={handleAddMarker}
+              onDeleteMarker={handleDeleteMarker}
+            />
+          }
         />
 
         <ScoreViewer

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   ChevronLeft,
@@ -50,6 +50,8 @@ export interface TransportBarProps {
   onChangeTouchMode: (mode: TouchMode) => void;
   onChangeBpm: (bpm: number) => void;
   onChangeTransposition: (semitones: number) => void;
+  /** Outils de répétition (vitesse, métronome, décompte, boucle, repères). */
+  rehearsalTools?: ReactNode;
 }
 
 export function TransportBar({
@@ -84,6 +86,7 @@ export function TransportBar({
   onChangeTouchMode,
   onChangeBpm,
   onChangeTransposition,
+  rehearsalTools,
 }: TransportBarProps) {
   const [isScrubbingBpm, setIsScrubbingBpm] = useState(false);
   const [bpmDraftText, setBpmDraftText] = useState<string | null>(null);
@@ -334,6 +337,8 @@ export function TransportBar({
           <span>Accord</span>
         </button>
       </div>
+
+      {rehearsalTools && <div className="transport-group">{rehearsalTools}</div>}
 
       <div className="transport-group">
         <div

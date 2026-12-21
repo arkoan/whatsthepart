@@ -1,15 +1,17 @@
 use std::f32::consts::TAU;
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
-use crate::models::{MixMode, PartConfig, StartingChordNote};
+use crate::models::{MixMode, PartConfig, PlaybackEvent, StartingChordNote};
 
 const MIDI_CC_COMMAND: i32 = 0xB0;
 const MIDI_CC_VOLUME: i32 = 7;
@@ -25,6 +27,10 @@ const VELOCITY_CHORD_PRIMARY: i32 = 104;
 const VELOCITY_CHORD_BACKGROUND: i32 = 74;
 
 const DEFAULT_CHORD_DURATION_MS: u32 = 1800;
+/// Marge de sécurité ajoutée à chaque événement planifié (absorbe la latence IPC + tampon).
+const SCHEDULE_SAFETY_MS: f64 = 12.0;
+const CLICK_LEVEL: f32 = 0.32;
+const MAX_CLICK_VOICES: usize = 8;
 const RENDER_CHUNK_FRAMES: usize = 256;
 const MAX_FALLBACK_VOICES: usize = 64;
 
@@ -51,6 +57,79 @@ pub enum AudioCommand {
         data1: i32,
         data2: i32,
     },
+    /// Événements horodatés (échantillon absolu du flux audio) déclenchés par le callback.
+    Schedule(Vec<TimedEvent>),
+    /// Annule les événements planifiés non encore déclenchés (les notes qui sonnent continuent).
+    ClearScheduled,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TimedEvent {
+    pub at_frame: u64,
+    pub action: TimedAction,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TimedAction {
+    NoteOn {
+        channel: i32,
+        key: i32,
+        velocity: i32,
+        duration_frames: u64,
+    },
+    Click {
+        accent: bool,
+    },
+}
+
+/// Horloge partagée du flux audio : écrite par le callback (sans verrou), lue par les commandes
+/// pour convertir un délai en millisecondes en position d'échantillon absolue.
+#[derive(Debug)]
+struct AudioClock {
+    epoch: Instant,
+    /// Nombre d'échantillons (frames) rendus au début du dernier tampon.
+    frames: AtomicU64,
+    /// Instant (ns depuis `epoch`) du début du dernier tampon.
+    nanos: AtomicU64,
+    /// 0 tant qu'aucun flux n'est ouvert (mode silencieux).
+    sample_rate: AtomicU32,
+}
+
+impl AudioClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            frames: AtomicU64::new(0),
+            nanos: AtomicU64::new(0),
+            sample_rate: AtomicU32::new(0),
+        }
+    }
+
+    fn now_nanos(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
+    }
+
+    /// Position d'échantillon estimée « maintenant » (dernier tampon + temps écoulé depuis).
+    fn estimated_frame_now(&self) -> Option<(u64, u32)> {
+        let sr = self.sample_rate.load(Ordering::Acquire);
+        if sr == 0 {
+            return None;
+        }
+        let frames = self.frames.load(Ordering::Acquire);
+        let at = self.nanos.load(Ordering::Acquire);
+        let elapsed_ns = self.now_nanos().saturating_sub(at);
+        Some((frames + elapsed_ns * sr as u64 / 1_000_000_000, sr))
+    }
+}
+
+/// Clic de métronome synthétisé (indépendant du SoundFont) : sinusoïde brève à décroissance rapide.
+#[derive(Debug, Clone, Copy)]
+struct ClickVoice {
+    phase: f32,
+    phase_inc: f32,
+    amp: f32,
+    decay: f32,
+    remaining: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +150,7 @@ struct MixerState {
 pub struct AudioEngine {
     tx: Sender<AudioCommand>,
     mixer_state: Mutex<MixerState>,
+    clock: Arc<AudioClock>,
 }
 
 impl AudioEngine {
@@ -78,16 +158,19 @@ impl AudioEngine {
     /// (ex. environnement CI sans carte son), le moteur reste opérationnel en mode silencieux.
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<AudioCommand>();
+        let clock = Arc::new(AudioClock::new());
+        let thread_clock = Arc::clone(&clock);
 
         let _ = thread::Builder::new()
             .name("choral-audio-thread".to_string())
             .spawn(move || {
-                run_audio_thread(rx);
+                run_audio_thread(rx, thread_clock);
             });
 
         Self {
             tx,
             mixer_state: Mutex::new(MixerState::default()),
+            clock,
         }
     }
 
@@ -225,6 +308,51 @@ impl AudioEngine {
 
     pub fn stop_all_notes(&self, immediate: bool) -> Result<(), String> {
         self.send(AudioCommand::NoteOffAll { immediate })
+    }
+
+    /// Planifie des notes / clics `delay_ms` après maintenant, à l'échantillon près, sur l'horloge
+    /// du flux audio (indépendant du rendu de l'interface).
+    pub fn schedule_events(&self, events: &[PlaybackEvent]) -> Result<(), String> {
+        let Some((now_frame, sr)) = self.clock.estimated_frame_now() else {
+            return Ok(()); // Aucun périphérique audio : mode silencieux.
+        };
+        let ms_to_frames = |ms: f64| -> u64 { (ms.max(0.0) * sr as f64 / 1000.0).round() as u64 };
+        let base = now_frame + ms_to_frames(SCHEDULE_SAFETY_MS);
+        let mut timed = Vec::with_capacity(events.len());
+        for ev in events {
+            let at_frame = base + ms_to_frames(ev.delay_ms);
+            match ev.kind.as_str() {
+                "click" => timed.push(TimedEvent {
+                    at_frame,
+                    action: TimedAction::Click { accent: ev.accent },
+                }),
+                _ => {
+                    let (Some(part_id), Some(pitch)) = (ev.part_id.as_deref(), ev.midi_pitch) else {
+                        continue;
+                    };
+                    let Ok((channel, key)) = self.resolve_part_note(part_id, pitch) else {
+                        continue;
+                    };
+                    timed.push(TimedEvent {
+                        at_frame,
+                        action: TimedAction::NoteOn {
+                            channel,
+                            key,
+                            velocity: VELOCITY_DEFAULT,
+                            duration_frames: ms_to_frames(ev.duration_ms.unwrap_or(500) as f64).max(1),
+                        },
+                    });
+                }
+            }
+        }
+        if timed.is_empty() {
+            return Ok(());
+        }
+        self.send(AudioCommand::Schedule(timed))
+    }
+
+    pub fn clear_scheduled(&self) -> Result<(), String> {
+        self.send(AudioCommand::ClearScheduled)
     }
 
     /// Joue simultanément l'accord de départ des voix actives sur la mesure sélectionnée :
@@ -796,6 +924,12 @@ struct AudioCallbackState {
     synthesizer: Option<Synthesizer>,
     fallback: FallbackSynth,
     scheduled_note_offs: Vec<ScheduledNoteOff>,
+    /// Événements planifiés, triés par `at_frame` croissant.
+    pending: Vec<TimedEvent>,
+    clicks: Vec<ClickVoice>,
+    /// Position absolue (frames) du prochain échantillon rendu.
+    frame_clock: u64,
+    clock: Option<Arc<AudioClock>>,
     left_chunk: [f32; RENDER_CHUNK_FRAMES],
     right_chunk: [f32; RENDER_CHUNK_FRAMES],
 }
@@ -809,9 +943,92 @@ impl AudioCallbackState {
             synthesizer: None,
             fallback: FallbackSynth::new(sample_rate),
             scheduled_note_offs: Vec::with_capacity(64),
+            pending: Vec::with_capacity(256),
+            clicks: Vec::with_capacity(MAX_CLICK_VOICES),
+            frame_clock: 0,
+            clock: None,
             left_chunk: [0.0; RENDER_CHUNK_FRAMES],
             right_chunk: [0.0; RENDER_CHUNK_FRAMES],
         }
+    }
+
+    fn note_on_now(&mut self, channel: i32, key: i32, velocity: i32, duration_frames: Option<u64>) {
+        if let Some(synth) = self.synthesizer.as_mut() {
+            synth.note_on(channel, key, velocity);
+        } else {
+            self.fallback.note_on(channel, key, velocity);
+        }
+        self.scheduled_note_offs
+            .retain(|entry| !(entry.channel == channel && entry.key == key));
+        if let Some(remaining_samples) = duration_frames {
+            self.scheduled_note_offs.push(ScheduledNoteOff {
+                channel,
+                key,
+                remaining_samples: remaining_samples.max(1),
+            });
+        }
+    }
+
+    fn start_click(&mut self, accent: bool) {
+        let sr = self.sample_rate.max(8000) as f32;
+        let freq = if accent { 2093.0 } else { 1568.0 }; // Do7 / Sol6
+        let voice = ClickVoice {
+            phase: 0.0,
+            phase_inc: TAU * freq / sr,
+            amp: CLICK_LEVEL * if accent { 1.0 } else { 0.72 },
+            decay: (-1.0 / (0.012 * sr)).exp(),
+            remaining: (0.06 * sr) as u32,
+        };
+        if self.clicks.len() >= MAX_CLICK_VOICES {
+            self.clicks.remove(0);
+        }
+        self.clicks.push(voice);
+    }
+
+    /// Déclenche les événements planifiés dont l'échéance est atteinte.
+    fn fire_due_events(&mut self) {
+        let mut due = 0usize;
+        while due < self.pending.len() && self.pending[due].at_frame <= self.frame_clock {
+            due += 1;
+        }
+        if due == 0 {
+            return;
+        }
+        // Parcours en place (aucune allocation dans le callback temps réel).
+        for k in 0..due {
+            let ev = self.pending[k];
+            match ev.action {
+                TimedAction::NoteOn {
+                    channel,
+                    key,
+                    velocity,
+                    duration_frames,
+                } => self.note_on_now(channel, key, velocity, Some(duration_frames)),
+                TimedAction::Click { accent } => self.start_click(accent),
+            }
+        }
+        self.pending.drain(..due);
+    }
+
+    fn render_clicks(&mut self, frames: usize) {
+        if self.clicks.is_empty() {
+            return;
+        }
+        for click in &mut self.clicks {
+            let n = frames.min(click.remaining as usize);
+            for i in 0..n {
+                let v = click.phase.sin() * click.amp;
+                self.left_chunk[i] += v;
+                self.right_chunk[i] += v;
+                click.phase += click.phase_inc;
+                if click.phase > TAU {
+                    click.phase -= TAU;
+                }
+                click.amp *= click.decay;
+            }
+            click.remaining -= n as u32;
+        }
+        self.clicks.retain(|c| c.remaining > 0 && c.amp > 1e-4);
     }
 
     fn drain_commands(&mut self) {
@@ -851,24 +1068,16 @@ impl AudioCallbackState {
                     velocity,
                     duration_ms,
                 } => {
-                    if let Some(synth) = self.synthesizer.as_mut() {
-                        synth.note_on(channel, key, velocity);
-                    } else {
-                        self.fallback.note_on(channel, key, velocity);
-                    }
-
-                    self.scheduled_note_offs
-                        .retain(|entry| !(entry.channel == channel && entry.key == key));
-
-                    if let Some(ms) = duration_ms {
-                        let remaining_samples =
-                            ((ms as u64).saturating_mul(self.sample_rate as u64) / 1000).max(1);
-                        self.scheduled_note_offs.push(ScheduledNoteOff {
-                            channel,
-                            key,
-                            remaining_samples,
-                        });
-                    }
+                    let frames = duration_ms
+                        .map(|ms| (ms as u64).saturating_mul(self.sample_rate as u64) / 1000);
+                    self.note_on_now(channel, key, velocity, frames);
+                }
+                AudioCommand::Schedule(events) => {
+                    self.pending.extend(events);
+                    self.pending.sort_unstable_by_key(|e| e.at_frame);
+                }
+                AudioCommand::ClearScheduled => {
+                    self.pending.clear();
                 }
                 AudioCommand::NoteOff { channel, key } => {
                     if let Some(synth) = self.synthesizer.as_mut() {
@@ -886,6 +1095,10 @@ impl AudioCallbackState {
                         self.fallback.note_off_all(immediate);
                     }
                     self.scheduled_note_offs.clear();
+                    self.pending.clear();
+                    if immediate {
+                        self.clicks.clear();
+                    }
                 }
                 AudioCommand::MidiMessage {
                     channel,
@@ -926,13 +1139,25 @@ impl AudioCallbackState {
     where
         T: SizedSample + FromSample<f32>,
     {
+        if let Some(clock) = self.clock.as_ref() {
+            clock.nanos.store(clock.now_nanos(), Ordering::Release);
+            clock.frames.store(self.frame_clock, Ordering::Release);
+        }
         self.drain_commands();
 
         let total_frames = output.len() / self.channels;
         let mut frame_offset = 0;
 
         while frame_offset < total_frames {
-            let chunk_frames = (total_frames - frame_offset).min(RENDER_CHUNK_FRAMES);
+            self.fire_due_events();
+            let mut chunk_frames = (total_frames - frame_offset).min(RENDER_CHUNK_FRAMES);
+            // Découpe le rendu à l'échantillon exact du prochain événement planifié.
+            if let Some(next) = self.pending.first() {
+                let until_next = next.at_frame.saturating_sub(self.frame_clock) as usize;
+                if until_next > 0 {
+                    chunk_frames = chunk_frames.min(until_next);
+                }
+            }
 
             if let Some(synth) = self.synthesizer.as_mut() {
                 synth.render(
@@ -945,6 +1170,7 @@ impl AudioCallbackState {
                     &mut self.right_chunk[..chunk_frames],
                 );
             }
+            self.render_clicks(chunk_frames);
 
             for frame_idx in 0..chunk_frames {
                 let left = self.left_chunk[frame_idx].clamp(-1.0, 1.0);
@@ -964,6 +1190,7 @@ impl AudioCallbackState {
             }
 
             self.advance_scheduled_note_offs(chunk_frames);
+            self.frame_clock += chunk_frames as u64;
             frame_offset += chunk_frames;
         }
     }
@@ -978,7 +1205,7 @@ fn load_synthesizer(path: &PathBuf, sample_rate: u32) -> Result<Synthesizer, Str
         .map_err(|err| format!("Initialisation rustysynth : {err}"))
 }
 
-fn run_audio_thread(rx: Receiver<AudioCommand>) {
+fn run_audio_thread(rx: Receiver<AudioCommand>, clock: Arc<AudioClock>) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         log::warn!("Aucun périphérique de sortie audio disponible ; moteur en mode silencieux.");
@@ -1004,7 +1231,10 @@ fn run_audio_thread(rx: Receiver<AudioCommand>) {
         log::error!("Erreur du flux audio cpal : {err}");
     };
 
-    let state = AudioCallbackState::new(rx, sample_rate, channels);
+    let mut state = AudioCallbackState::new(rx, sample_rate, channels);
+    clock.nanos.store(clock.now_nanos(), Ordering::Release);
+    clock.sample_rate.store(sample_rate, Ordering::Release);
+    state.clock = Some(clock);
 
     let stream = match sample_format {
         SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, state, err_fn),
@@ -1054,6 +1284,58 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_mono(state: &mut AudioCallbackState, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; frames * 2];
+        state.render_buffer(&mut out);
+        out.chunks(2).map(|c| c[0]).collect()
+    }
+
+    #[test]
+    fn scheduled_events_fire_at_the_exact_sample_across_buffers() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = AudioCallbackState::new(rx, 48_000, 2);
+        // Clic à l'échantillon 1000, note à l'échantillon 1700 (au milieu du 4e tampon de 512).
+        tx.send(AudioCommand::Schedule(vec![
+            TimedEvent { at_frame: 1700, action: TimedAction::NoteOn { channel: 0, key: 69, velocity: 100, duration_frames: 4800 } },
+            TimedEvent { at_frame: 1000, action: TimedAction::Click { accent: true } },
+        ]))
+        .unwrap();
+        let mut signal = Vec::new();
+        for _ in 0..6 {
+            signal.extend(render_mono(&mut state, 512));
+        }
+        assert!(signal[..1000].iter().all(|v| v.abs() < 1e-6), "silence avant le clic");
+        // Le clic démarre exactement à l'échantillon 1000 (sin(0) = 0, puis non nul).
+        assert!(signal[1001].abs() > 1e-3, "clic attendu à l'échantillon 1000");
+        assert_eq!(state.pending.len(), 0);
+        assert_eq!(state.frame_clock, 6 * 512);
+
+        // Annulation : un événement planifié loin dans le futur ne sonne jamais.
+        let (tx2, rx2) = mpsc::channel();
+        let mut quiet = AudioCallbackState::new(rx2, 48_000, 2);
+        tx2.send(AudioCommand::Schedule(vec![TimedEvent {
+            at_frame: 2000,
+            action: TimedAction::Click { accent: false },
+        }]))
+        .unwrap();
+        render_mono(&mut quiet, 512);
+        tx2.send(AudioCommand::ClearScheduled).unwrap();
+        let rest: Vec<f32> = (0..6).flat_map(|_| render_mono(&mut quiet, 512)).collect();
+        assert!(rest.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn audio_clock_converts_delays_to_future_frames() {
+        let clock = AudioClock::new();
+        assert!(clock.estimated_frame_now().is_none(), "mode silencieux sans flux");
+        clock.sample_rate.store(48_000, Ordering::Release);
+        clock.frames.store(96_000, Ordering::Release);
+        clock.nanos.store(clock.now_nanos(), Ordering::Release);
+        let (frame, sr) = clock.estimated_frame_now().unwrap();
+        assert_eq!(sr, 48_000);
+        assert!((96_000..96_000 + 480).contains(&frame), "{frame}");
+    }
 
     #[test]
     fn fallback_synth_generates_audio_and_respects_cc7_mute() {

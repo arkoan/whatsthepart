@@ -81,6 +81,16 @@ pub struct BookItem {
     pub override_bpm: Option<f32>,
     #[serde(default)]
     pub override_transposition: Option<i8>,
+    /// Repères nommés ajoutés par le musicien (« Refrain », « Coda »…).
+    #[serde(default)]
+    pub markers: Vec<ScoreMarker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScoreMarker {
+    pub label: String,
+    /// Numéro de mesure (1-based, ordre d'affichage de la partition).
+    pub measure: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -435,4 +445,20 @@ pub struct OmrReanalyzeMeasureResult {
     pub candidates: Vec<OmrReanalyzeCandidate>,
     pub elapsed_ms: u64,
     pub warnings: Vec<String>,
+}
+
+/// Événement de lecture planifié à l'avance par le séquenceur (`delay_ms` après la réception).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlaybackEvent {
+    /// `"note"` (note d'un pupitre) ou `"click"` (métronome / décompte).
+    pub kind: String,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub midi_pitch: Option<u8>,
+    pub delay_ms: f64,
+    #[serde(default)]
+    pub duration_ms: Option<u32>,
+    #[serde(default)]
+    pub accent: bool,
 }

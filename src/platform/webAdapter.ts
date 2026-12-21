@@ -18,6 +18,7 @@ import type {
   OmrReanalyzeOptions,
   OmrStatus,
   PartConfig,
+  PlaybackEvent,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
@@ -36,6 +37,13 @@ interface ActiveVoice {
   gain: GainNode;
   releaseSec: number;
   timeoutId?: number;
+}
+
+interface ScheduledWebVoice {
+  oscillators: OscillatorNode[];
+  gain: GainNode;
+  /** Instant de départ sur l'horloge `AudioContext`. */
+  startAt: number;
 }
 
 function midiToFrequency(midi: number): number {
@@ -174,6 +182,8 @@ export class WebAdapter implements PlatformAdapter {
   private audioCtx: AudioContext | null = null;
   private partGainNodes = new Map<string, GainNode>();
   private activeVoices = new Map<string, ActiveVoice>();
+  /** Voix et clics planifiés par le séquenceur (annulables avant leur départ). */
+  private scheduledVoices = new Set<ScheduledWebVoice>();
   private parts: PartConfig[] = [];
   private transpositionSemitones = 0;
   private transport: TransportState = {
@@ -242,9 +252,39 @@ export class WebAdapter implements PlatformAdapter {
     const voiceKey = `${partId}:${shifted}`;
     this.releaseVoiceKey(voiceKey, true);
 
+    const { oscillators, envGain, profile } = this.buildVoiceNodes(
+      partId,
+      shifted,
+      gmProgram,
+      velocityScale,
+      ctx.currentTime,
+    );
+
+    const voice: ActiveVoice = {
+      oscillators,
+      gain: envGain,
+      releaseSec: profile.releaseSec,
+    };
+    if (durationMs && durationMs > 0) {
+      voice.timeoutId = window.setTimeout(() => {
+        this.releaseVoiceKey(voiceKey, false);
+      }, durationMs);
+    }
+
+    this.activeVoices.set(voiceKey, voice);
+  }
+
+  /** Construit une voix (oscillateurs + filtre + enveloppe d'attaque/décroissance) démarrant à `now`. */
+  private buildVoiceNodes(
+    partId: string,
+    shifted: number,
+    gmProgram: number,
+    velocityScale: number,
+    now: number,
+  ): { oscillators: OscillatorNode[]; envGain: GainNode; profile: WebTimbreProfile } {
+    const ctx = this.ensureAudioContext();
     const profile = getWebTimbreProfile(gmProgram);
     const baseFreq = midiToFrequency(shifted);
-    const now = ctx.currentTime;
 
     const filter = ctx.createBiquadFilter();
     filter.type = profile.filterType;
@@ -311,18 +351,51 @@ export class WebAdapter implements PlatformAdapter {
     filter.connect(envGain);
     envGain.connect(partGain);
 
-    const voice: ActiveVoice = {
-      oscillators,
-      gain: envGain,
-      releaseSec: profile.releaseSec,
-    };
-    if (durationMs && durationMs > 0) {
-      voice.timeoutId = window.setTimeout(() => {
-        this.releaseVoiceKey(voiceKey, false);
-      }, durationMs);
-    }
+    return { oscillators, envGain, profile };
+  }
 
-    this.activeVoices.set(voiceKey, voice);
+  /** Voix planifiée sur l'horloge audio : attaque à `startAt`, relâchement à `startAt + durSec`. */
+  private scheduleVoiceAt(partId: string, midiPitch: number, startAt: number, durSec: number): void {
+    const part = this.parts.find((p) => p.part_id === partId);
+    const shifted = clampMidi(
+      midiPitch + (part?.octave_offset ?? 0) * 12 + this.transpositionSemitones,
+    );
+    const { oscillators, envGain, profile } = this.buildVoiceNodes(
+      partId,
+      shifted,
+      part?.gm_program ?? 0,
+      1.0,
+      startAt,
+    );
+    const releaseAt = startAt + Math.max(0.03, durSec);
+    envGain.gain.setTargetAtTime(0.0001, releaseAt, Math.max(0.01, profile.releaseSec / 3));
+    const stopAt = releaseAt + profile.releaseSec + 0.08;
+    const voice: ScheduledWebVoice = { oscillators, gain: envGain, startAt };
+    for (const osc of oscillators) {
+      osc.stop(stopAt);
+    }
+    oscillators[0]?.addEventListener("ended", () => this.scheduledVoices.delete(voice));
+    this.scheduledVoices.add(voice);
+  }
+
+  /** Clic de métronome : sinusoïde brève à décroissance rapide (Do7 accentué / Sol6). */
+  private scheduleClickAt(startAt: number, accent: boolean): void {
+    const ctx = this.ensureAudioContext();
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(accent ? 2093 : 1568, startAt);
+    const gain = ctx.createGain();
+    const peak = accent ? 0.32 : 0.23;
+    gain.gain.setValueAtTime(0.0001, startAt);
+    gain.gain.linearRampToValueAtTime(peak, startAt + 0.001);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.06);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(startAt);
+    osc.stop(startAt + 0.07);
+    const voice: ScheduledWebVoice = { oscillators: [osc], gain, startAt };
+    osc.addEventListener("ended", () => this.scheduledVoices.delete(voice));
+    this.scheduledVoices.add(voice);
   }
 
   private releaseVoiceKey(voiceKey: string, immediate: boolean): void {
@@ -618,6 +691,47 @@ export class WebAdapter implements PlatformAdapter {
   async stopAllNotes(immediate = false): Promise<void> {
     for (const key of Array.from(this.activeVoices.keys())) {
       this.releaseVoiceKey(key, immediate);
+    }
+    this.cancelScheduledVoices(true);
+  }
+
+  async schedulePlaybackEvents(events: PlaybackEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    const ctx = this.ensureAudioContext();
+    // Même marge de sécurité que le moteur natif (absorbe la latence de l'appel).
+    const base = ctx.currentTime + 0.012;
+    for (const ev of events) {
+      const at = base + Math.max(0, ev.delay_ms) / 1000;
+      if (ev.kind === "click") {
+        this.scheduleClickAt(at, Boolean(ev.accent));
+      } else if (ev.part_id && typeof ev.midi_pitch === "number") {
+        this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000);
+      }
+    }
+  }
+
+  async clearScheduledPlayback(): Promise<void> {
+    this.cancelScheduledVoices(false);
+  }
+
+  /** Annule les voix planifiées non encore commencées (et, si `all`, éteint aussi celles qui sonnent). */
+  private cancelScheduledVoices(all: boolean): void {
+    const ctx = this.audioCtx;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    for (const voice of Array.from(this.scheduledVoices)) {
+      if (!all && voice.startAt <= now) continue;
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(voice.startAt > now ? 0 : Math.max(voice.gain.gain.value, 0.0001), now);
+      voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.02);
+      for (const osc of voice.oscillators) {
+        try {
+          osc.stop(now + 0.03);
+        } catch {
+          // Déjà arrêté
+        }
+      }
+      this.scheduledVoices.delete(voice);
     }
   }
 
@@ -1178,7 +1292,10 @@ function replaceWebMeasureInXml(
     idx = runEnd;
   }
 
-  const barline = targetMeasure.querySelector(":scope > barline");
+  // Les notes s'insèrent avant la barre de droite ; une barre de gauche (reprise `||:`) reste en tête.
+  const barline = Array.from(targetMeasure.querySelectorAll(":scope > barline")).find(
+    (b) => b.getAttribute("location") !== "left",
+  );
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
     const noteEl = doc.createElement("note");

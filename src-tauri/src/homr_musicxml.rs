@@ -62,6 +62,10 @@ struct ParsedMeasure {
     new_system: bool,
     events: Vec<MeasureEvent>,
     right_barline: Option<&'static str>,
+    /// Barre de reprise ouvrante `||:` au début de la mesure.
+    repeat_forward: bool,
+    /// Barre de reprise fermante `:||` à la fin de la mesure.
+    repeat_backward: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +121,8 @@ pub fn build_musicxml_from_homr_parts(
             }
         }
     }
+
+    synchronize_repeats_across_parts(&mut parsed_parts, max_measures);
 
     // Synchronise les changements d'armure et de signature rythmique entre toutes les voix
     // (toutes les voix d'une même mesure partagent toujours la même armure et le même chiffrage).
@@ -214,6 +220,12 @@ pub fn build_musicxml_from_homr_parts(
                 ));
             }
 
+            if measure.map(|m| m.repeat_forward).unwrap_or(false) {
+                xml.push_str(
+                    "      <barline location=\"left\"><bar-style>heavy-light</bar-style><repeat direction=\"forward\"/></barline>\n",
+                );
+            }
+
             let has_events = measure.map(|m| !m.events.is_empty()).unwrap_or(false);
             if let Some(m) = measure {
                 let tuplet_flags = compute_tuplet_boundaries(&m.events);
@@ -227,7 +239,11 @@ pub fn build_musicxml_from_homr_parts(
                 ));
             }
 
-            if let Some(bar_style) = measure.and_then(|m| m.right_barline) {
+            if measure.map(|m| m.repeat_backward).unwrap_or(false) {
+                xml.push_str(
+                    "      <barline location=\"right\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"/></barline>\n",
+                );
+            } else if let Some(bar_style) = measure.and_then(|m| m.right_barline) {
                 xml.push_str(&format!(
                     "      <barline location=\"right\"><bar-style>{bar_style}</bar-style></barline>\n"
                 ));
@@ -341,6 +357,20 @@ fn parse_voice_symbols(
                 | "repeatEnd"
                 | "repeatEndStart"
         ) {
+            let closes_repeat = matches!(tok, "repeatEnd" | "repeatEndStart");
+            let opens_repeat = matches!(tok, "repeatStart" | "repeatEndStart");
+            if current.events.is_empty() {
+                // Barre de reprise en début de portée (`||:` après la clef) ou juste après un saut
+                // de système : la reprise fermante appartient à la mesure précédente.
+                if closes_repeat {
+                    if let Some(prev) = measures.last_mut() {
+                        prev.repeat_backward = true;
+                    }
+                }
+                if opens_repeat {
+                    current.repeat_forward = true;
+                }
+            }
             if !current.events.is_empty() {
                 if let Some(denom) = pending_beat_type.take() {
                     if let Some(inferred_beats) = infer_beats_from_measure(&current, denom) {
@@ -353,8 +383,12 @@ fn parse_voice_symbols(
                 } else if tok == "bolddoublebarline" {
                     current.right_barline = Some("light-heavy");
                 }
+                current.repeat_backward |= closes_repeat;
                 measures.push(current);
-                current = ParsedMeasure::default();
+                current = ParsedMeasure {
+                    repeat_forward: opens_repeat,
+                    ..ParsedMeasure::default()
+                };
                 measure_accidentals.clear();
                 pending_chord = false;
             }
@@ -614,6 +648,38 @@ fn enforce_time_signature_integrity(
 /// Harmonise les changements d'armure entre toutes les voix : dans une partition chorale,
 /// toutes les voix modulent ensemble à la même mesure. Supprime les modulations parasites
 /// isolées sur 1 seule voix (>= 3 voix) et propage toute vraie modulation consensuelle.
+/// Les barres de reprise sont imprimées sur toutes les portées d'un système : une reprise est
+/// retenue si au moins la moitié des voix qui chantent dans la mesure (ou la signalent) la voient,
+/// puis appliquée à toutes les voix (évite qu'une barre hallucinée sur une seule portée ne
+/// fasse rejouer un passage).
+fn synchronize_repeats_across_parts(parsed_parts: &mut [Vec<ParsedMeasure>], max_measures: usize) {
+    for m_idx in 0..max_measures {
+        let mut eligible = 0usize;
+        let mut votes_fwd = 0usize;
+        let mut votes_bwd = 0usize;
+        for voice in parsed_parts.iter() {
+            let Some(m) = voice.get(m_idx) else { continue };
+            let sings = m
+                .events
+                .iter()
+                .any(|e| matches!(e, MeasureEvent::Note { .. }));
+            if sings || m.repeat_forward || m.repeat_backward {
+                eligible += 1;
+            }
+            votes_fwd += m.repeat_forward as usize;
+            votes_bwd += m.repeat_backward as usize;
+        }
+        let keep_fwd = votes_fwd > 0 && votes_fwd * 2 >= eligible;
+        let keep_bwd = votes_bwd > 0 && votes_bwd * 2 >= eligible;
+        for voice in parsed_parts.iter_mut() {
+            if let Some(m) = voice.get_mut(m_idx) {
+                m.repeat_forward = keep_fwd;
+                m.repeat_backward = keep_bwd;
+            }
+        }
+    }
+}
+
 fn synchronize_key_signatures_across_parts(
     parsed_parts: &mut [Vec<ParsedMeasure>],
     max_measures: usize,
@@ -3340,6 +3406,15 @@ fn replace_measure_in_musicxml_inner(
         rebuilt.push_str(extra_attr.trim());
         rebuilt.push('\n');
     }
+    // Les barres de gauche (reprise ouvrante `||:`) restent avant les notes.
+    let (left_barlines, right_barlines): (Vec<String>, Vec<String>) = preserved_barlines
+        .into_iter()
+        .partition(|bl| bl.contains("location=\"left\""));
+    for bl in &left_barlines {
+        rebuilt.push_str("      ");
+        rebuilt.push_str(bl.trim());
+        rebuilt.push('\n');
+    }
 
     let target_ticks = measure_duration_ticks((eff_time_beats, eff_time_beat_type));
     let mut measure_accidentals: HashMap<(char, i8), i8> = HashMap::new();
@@ -3505,7 +3580,7 @@ fn replace_measure_in_musicxml_inner(
         }
     }
 
-    for bl in preserved_barlines {
+    for bl in right_barlines {
         rebuilt.push_str("      ");
         rebuilt.push_str(bl.trim());
         rebuilt.push('\n');
@@ -4166,6 +4241,70 @@ mod tests {
                 .expect("strip spurious key change on all parts");
         assert!(!updated.contains("<fifths>4</fifths>"), "l'armure 4# parasite doit être supprimée sur toutes les voix: {updated}");
         assert_eq!(updated.matches("<fifths>1</fifths>").count(), 2);
+    }
+
+    #[test]
+    fn repeat_barlines_from_omr_are_written_and_kept_by_measure_editor() {
+        let part = |id: &str| PartConfig {
+            part_id: id.to_string(),
+            label: id.to_string(),
+            midi_channel: 0,
+            gm_program: 0,
+            octave_offset: 0,
+            mix_mode: MixMode::Normal,
+            volume: 1.0,
+        };
+        let parts = vec![part("P1"), part("P2")];
+        let mk = |rhythm: &str, pitch: &str| DecodedSymbol {
+            rhythm: rhythm.to_string(),
+            pitch: pitch.to_string(),
+            lift: "_".to_string(),
+            position: "upper".to_string(),
+            articulation: "_".to_string(),
+            slur: "_".to_string(),
+            attention: None,
+        };
+        // M1 | ||: M2 :|| M3 — la reprise ouvrante est lue en début de mesure (portée vide).
+        let voice = |with_repeats: bool| {
+            let mut v = vec![mk("clef_G2", "."), mk("timeSignature/4", ".")];
+            v.push(mk("note_1", "C4"));
+            v.push(mk(if with_repeats { "repeatStart" } else { "barline" }, "."));
+            v.push(mk("note_1", "D4"));
+            v.push(mk(if with_repeats { "repeatEnd" } else { "barline" }, "."));
+            v.push(mk("note_1", "E4"));
+            v.push(mk("barline", "."));
+            v
+        };
+        let (xml, _) = build_musicxml_from_homr_parts("Reprise", &parts, &[voice(true), voice(true)], 90);
+        assert_eq!(xml.matches("<repeat direction=\"forward\"/>").count(), 2, "{xml}");
+        assert_eq!(xml.matches("<repeat direction=\"backward\"/>").count(), 2, "{xml}");
+        let m2 = xml.split("<measure number=\"2\">").nth(1).unwrap().split("</measure>").next().unwrap();
+        assert!(m2.find("forward").unwrap() < m2.find("<note>").unwrap());
+        assert!(m2.find("backward").unwrap() > m2.find("<note>").unwrap());
+
+        // Une reprise vue sur une seule des deux voix chantantes est retenue (1 vote sur 2)…
+        let (xml_half, _) = build_musicxml_from_homr_parts("Reprise", &parts, &[voice(true), voice(false)], 90);
+        assert_eq!(xml_half.matches("direction=\"backward\"").count(), 2);
+        // …mais pas sur une voix seule parmi trois.
+        let parts3 = vec![part("P1"), part("P2"), part("P3")];
+        let (xml_third, _) = build_musicxml_from_homr_parts(
+            "Reprise",
+            &parts3,
+            &[voice(true), voice(false), voice(false)],
+            90,
+        );
+        assert!(!xml_third.contains("<repeat"));
+
+        // L'éditeur de mesure garde la reprise ouvrante avant les notes.
+        let ctx = extract_editable_measure_from_musicxml(&xml, "P1", 2).unwrap();
+        let mut events = ctx.events.clone();
+        events[0].step = "F".into();
+        let edited = replace_measure_in_musicxml(&xml, "P1", 2, &events).unwrap();
+        let p1 = edited.split("<part id=\"P1\">").nth(1).unwrap();
+        let m2 = p1.split("<measure number=\"2\">").nth(1).unwrap().split("</measure>").next().unwrap();
+        assert!(m2.contains("<step>F</step>"));
+        assert!(m2.find("forward").unwrap() < m2.find("<note>").unwrap(), "{m2}");
+        assert!(m2.find("backward").unwrap() > m2.find("<note>").unwrap(), "{m2}");
     }
 
     #[test]

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PlatformAdapter } from "../platform/PlatformAdapter";
+import type { MeasureEntry, NoteEntry } from "../types/choral";
+import { parseMeasureStructure, type MeasureStructure } from "../services/performance";
+import {
+  PlaybackScheduler,
+  type LoopRange,
+  type ProgressiveTempo,
+} from "../services/playbackScheduler";
 
 export const MIN_TEMPO_BPM = 30;
 export const MAX_TEMPO_BPM = 220;
@@ -15,27 +23,49 @@ export interface TempoTapFeedback {
 }
 
 export interface UseTempoTapOptions {
+  adapter: PlatformAdapter;
   initialBpm?: number;
-  totalBeats?: number;
+  notes: NoteEntry[];
+  measures: MeasureEntry[];
+  musicxml: string;
+  /** Appelé quand le tempo de référence change (saisie, `- / +`, double-tap). */
   onBpmChange?: (bpm: number) => void;
 }
 
 export interface UseTempoTapResult {
+  /** Position du curseur rouge (noires, partition gravée). */
   currentBeat: number;
+  /** Tempo de référence du morceau (enregistré). */
   bpm: number;
+  /** Tempo réellement joué = `bpm × tempoFactor`. */
+  effectiveBpm: number;
+  tempoFactor: number;
   isRunning: boolean;
+  isCountingIn: boolean;
   lastFeedback: TempoTapFeedback | null;
+  metronome: boolean;
+  countIn: boolean;
+  loop: LoopRange | null;
+  loopProgressive: ProgressiveTempo | null;
+  loopPass: number;
+  structure: MeasureStructure[];
   start: (fromBeat?: number) => void;
   pause: () => void;
   stop: () => void;
   seekToBeat: (beat: number) => void;
   setManualBpm: (bpm: number, silent?: boolean) => void;
+  setTempoFactor: (factor: number) => void;
+  setMetronome: (on: boolean) => void;
+  setCountIn: (on: boolean) => void;
+  setLoop: (range: LoopRange | null, progressive?: ProgressiveTempo | null) => void;
+  /** Glisser-déposer du curseur en cours : la lecture se tait puis reprend au relâchement. */
+  setScrubbing: (scrubbing: boolean) => void;
   resetTapAnchor: () => void;
   handleNoteTap: (beatPosition: number, nowMs?: number) => TempoTapFeedback;
 }
 
-interface AnchorState {
-  beat: number;
+interface TapAnchor {
+  perf: number;
   timeMs: number;
 }
 
@@ -43,143 +73,216 @@ function clampBpm(value: number): number {
   return Math.max(MIN_TEMPO_BPM, Math.min(MAX_TEMPO_BPM, value));
 }
 
+const PREFS_KEY = "whatsthepart_playback_prefs_v1";
+
+function readPrefs(): { metronome: boolean; countIn: boolean } {
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as { metronome?: boolean; countIn?: boolean };
+      return { metronome: Boolean(p.metronome), countIn: Boolean(p.countIn) };
+    }
+  } catch {
+    // Stockage indisponible : valeurs par défaut.
+  }
+  return { metronome: false, countIn: false };
+}
+
+function writePrefs(prefs: { metronome: boolean; countIn: boolean }): void {
+  try {
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Stockage indisponible : préférence non mémorisée.
+  }
+}
+
 /**
- * Hook de suivi de tempo temps réel (60 fps via `requestAnimationFrame`)
- * avec recalage tactile au 1er tap et déduction automatique du BPM au 2e tap :
- * - b(t) = b_anchor + (t - t_anchor) * (BPM / 60)
- * - Garde-fou : BPM brut hors [30, 220], delta > 12 s ou retour en arrière -> recalage simple
- * - Lissage pondéré : 0.65 * BPM_raw + 0.35 * BPM_current
+ * Lecture de la partition : séquenceur audio indépendant du rendu (`PlaybackScheduler`),
+ * reprises dépliées, tempo en %, métronome, décompte, boucle A–B (progressive) et suivi au toucher :
+ * - 1er tap (ou retour en arrière, > 12 s, BPM hors [30, 220]) : simple recalage ;
+ * - 2e tap : BPM brut lissé `0.65 × brut + 0.35 × actuel` (mesuré en temps d'exécution, reprises comprises).
  */
-export function useTempoTap(
-  options: UseTempoTapOptions = {},
-): UseTempoTapResult {
-  const { initialBpm = 90, totalBeats, onBpmChange } = options;
+export function useTempoTap(options: UseTempoTapOptions): UseTempoTapResult {
+  const { adapter, initialBpm = 90, notes, measures, musicxml, onBpmChange } = options;
+
+  const schedulerRef = useRef<PlaybackScheduler | null>(null);
+  if (schedulerRef.current === null) {
+    schedulerRef.current = new PlaybackScheduler({
+      schedule: (events) => void adapter.schedulePlaybackEvents(events),
+      clearScheduled: () => void adapter.clearScheduledPlayback(),
+      stopAll: () => void adapter.stopAllNotes(false),
+    });
+  }
+  const scheduler = schedulerRef.current;
 
   const [bpm, setBpm] = useState<number>(() => clampBpm(initialBpm));
+  const [tempoFactor, setTempoFactorState] = useState<number>(1);
   const [currentBeat, setCurrentBeat] = useState<number>(0);
   const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [lastFeedback, setLastFeedback] = useState<TempoTapFeedback | null>(
-    null,
-  );
+  const [isCountingIn, setIsCountingIn] = useState<boolean>(false);
+  const [lastFeedback, setLastFeedback] = useState<TempoTapFeedback | null>(null);
+  const initialPrefs = useMemo(readPrefs, []);
+  const [metronome, setMetronomeState] = useState<boolean>(initialPrefs.metronome);
+  const [countIn, setCountInState] = useState<boolean>(initialPrefs.countIn);
+  const [loop, setLoopState] = useState<LoopRange | null>(null);
+  const [loopProgressive, setLoopProgressive] = useState<ProgressiveTempo | null>(null);
+  const [loopPass, setLoopPass] = useState<number>(0);
 
   const bpmRef = useRef<number>(clampBpm(initialBpm));
-  const currentBeatRef = useRef<number>(0);
-  const isRunningRef = useRef<boolean>(false);
-  const playbackAnchorRef = useRef<AnchorState>({
-    beat: 0,
-    timeMs: performance.now(),
-  });
-  const lastTapRef = useRef<AnchorState | null>(null);
-  const rafIdRef = useRef<number | null>(null);
+  const countInRef = useRef<boolean>(initialPrefs.countIn);
+  const lastTapRef = useRef<TapAnchor | null>(null);
+  const scrubResumeRef = useRef<boolean>(false);
   const onBpmChangeRef = useRef(onBpmChange);
   onBpmChangeRef.current = onBpmChange;
+
+  const structure = useMemo(() => parseMeasureStructure(musicxml), [musicxml]);
+
+  // Synchronise l'état React avec le séquenceur (fin du morceau, passage de boucle, tempo progressif).
+  const syncFromScheduler = useCallback(() => {
+    setIsRunning(scheduler.isRunning);
+    setIsCountingIn(scheduler.isCountingIn);
+    setTempoFactorState(scheduler.tempoFactor);
+    setLoopPass(scheduler.loopPass);
+    setCurrentBeat(scheduler.currentScoreBeat());
+  }, [scheduler]);
+
+  useEffect(() => {
+    scheduler.onChange = syncFromScheduler;
+    return () => {
+      scheduler.onChange = null;
+    };
+  }, [scheduler, syncFromScheduler]);
+
+  useEffect(() => () => scheduler.dispose(), [scheduler]);
+
+  useEffect(() => {
+    scheduler.setScore(
+      notes,
+      measures.map((m) => ({ startBeat: m.startBeat, endBeat: m.endBeat })),
+      structure,
+    );
+  }, [scheduler, notes, measures, structure]);
 
   useEffect(() => {
     const clamped = clampBpm(initialBpm);
     bpmRef.current = clamped;
     setBpm(clamped);
-    if (isRunningRef.current) {
-      playbackAnchorRef.current = {
-        beat: currentBeatRef.current,
-        timeMs: performance.now(),
-      };
-    }
-  }, [initialBpm]);
+    scheduler.setBpm(clamped);
+  }, [initialBpm, scheduler]);
 
   useEffect(() => {
-    if (!isRunning) {
-      if (rafIdRef.current !== null) {
-        cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
-      return;
-    }
+    scheduler.setMetronome(metronome);
+  }, [metronome, scheduler]);
 
-    const tick = (nowMs: number) => {
-      const elapsedSec = Math.max(
-        0,
-        (nowMs - playbackAnchorRef.current.timeMs) / 1000,
-      );
-      let nextBeat =
-        playbackAnchorRef.current.beat + elapsedSec * (bpmRef.current / 60);
-
-      if (totalBeats !== undefined && totalBeats > 0 && nextBeat >= totalBeats) {
-        nextBeat = totalBeats;
-        currentBeatRef.current = nextBeat;
-        setCurrentBeat(nextBeat);
-        isRunningRef.current = false;
-        setIsRunning(false);
-        return;
-      }
-
-      currentBeatRef.current = nextBeat;
-      setCurrentBeat(nextBeat);
-      rafIdRef.current = requestAnimationFrame(tick);
-    };
-
-    rafIdRef.current = requestAnimationFrame(tick);
-
-    return () => {
-      if (rafIdRef.current !== null) {
-        cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
+  // Affichage du curseur (60 fps) : simple lecture de l'horloge du séquenceur.
+  useEffect(() => {
+    if (!isRunning) return;
+    let raf = 0;
+    const frame = () => {
+      setCurrentBeat(scheduler.currentScoreBeat());
+      setIsCountingIn(scheduler.isCountingIn);
+      if (scheduler.isRunning) {
+        raf = requestAnimationFrame(frame);
+      } else {
+        syncFromScheduler();
       }
     };
-  }, [isRunning, totalBeats]);
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [isRunning, scheduler, syncFromScheduler]);
 
-  const start = useCallback((fromBeat?: number) => {
-    const startBeat = Math.max(0, fromBeat ?? currentBeatRef.current);
-    const now = performance.now();
-    currentBeatRef.current = startBeat;
-    playbackAnchorRef.current = { beat: startBeat, timeMs: now };
-    setCurrentBeat(startBeat);
-    isRunningRef.current = true;
-    setIsRunning(true);
-  }, []);
+  const start = useCallback(
+    (fromBeat?: number) => {
+      scheduler.start(Math.max(0, fromBeat ?? scheduler.currentScoreBeat()), {
+        countIn: countInRef.current,
+      });
+      lastTapRef.current = null;
+      syncFromScheduler();
+    },
+    [scheduler, syncFromScheduler],
+  );
 
   const pause = useCallback(() => {
-    isRunningRef.current = false;
-    setIsRunning(false);
+    scheduler.pause();
     lastTapRef.current = null;
-  }, []);
+    syncFromScheduler();
+  }, [scheduler, syncFromScheduler]);
 
   const stop = useCallback(() => {
-    isRunningRef.current = false;
-    setIsRunning(false);
-    currentBeatRef.current = 0;
-    playbackAnchorRef.current = { beat: 0, timeMs: performance.now() };
+    scheduler.pause();
+    scheduler.seek(0);
     lastTapRef.current = null;
-    setCurrentBeat(0);
-  }, []);
+    syncFromScheduler();
+  }, [scheduler, syncFromScheduler]);
 
-  const seekToBeat = useCallback((beat: number) => {
-    const clampedBeat = Math.max(0, beat);
-    const now = performance.now();
-    currentBeatRef.current = clampedBeat;
-    playbackAnchorRef.current = { beat: clampedBeat, timeMs: now };
-    lastTapRef.current = null;
-    setCurrentBeat(clampedBeat);
-  }, []);
+  const seekToBeat = useCallback(
+    (beat: number) => {
+      scheduler.seek(Math.max(0, beat));
+      lastTapRef.current = null;
+      setCurrentBeat(scheduler.currentScoreBeat());
+    },
+    [scheduler],
+  );
 
-  const setManualBpm = useCallback((nextBpm: number, silent = false) => {
-    const clamped = Math.round(clampBpm(nextBpm) * 10) / 10;
-    const now = performance.now();
-    if (isRunningRef.current) {
-      const elapsedSec = Math.max(
-        0,
-        (now - playbackAnchorRef.current.timeMs) / 1000,
-      );
-      const exactBeat =
-        playbackAnchorRef.current.beat + elapsedSec * (bpmRef.current / 60);
-      currentBeatRef.current = exactBeat;
-      playbackAnchorRef.current = { beat: exactBeat, timeMs: now };
-    }
-    bpmRef.current = clamped;
-    setBpm(clamped);
-    if (!silent) {
-      onBpmChangeRef.current?.(clamped);
-    }
-  }, []);
+  const setManualBpm = useCallback(
+    (nextBpm: number, silent = false) => {
+      const clamped = Math.round(clampBpm(nextBpm) * 10) / 10;
+      bpmRef.current = clamped;
+      setBpm(clamped);
+      scheduler.setBpm(clamped);
+      if (!silent) onBpmChangeRef.current?.(clamped);
+    },
+    [scheduler],
+  );
+
+  const setTempoFactor = useCallback(
+    (factor: number) => {
+      scheduler.setTempoFactor(factor);
+      setTempoFactorState(scheduler.tempoFactor);
+    },
+    [scheduler],
+  );
+
+  const setMetronome = useCallback(
+    (on: boolean) => {
+      setMetronomeState(on);
+      writePrefs({ metronome: on, countIn: countInRef.current });
+    },
+    [],
+  );
+
+  const setCountIn = useCallback(
+    (on: boolean) => {
+      countInRef.current = on;
+      setCountInState(on);
+      writePrefs({ metronome, countIn: on });
+    },
+    [metronome],
+  );
+
+  const setLoop = useCallback(
+    (range: LoopRange | null, progressive: ProgressiveTempo | null = null) => {
+      scheduler.setLoop(range, progressive);
+      setLoopState(range);
+      setLoopProgressive(range ? progressive : null);
+      syncFromScheduler();
+    },
+    [scheduler, syncFromScheduler],
+  );
+
+  const setScrubbing = useCallback(
+    (scrubbing: boolean) => {
+      if (scrubbing) {
+        scrubResumeRef.current = scheduler.isRunning;
+        if (scheduler.isRunning) scheduler.pause();
+      } else if (scrubResumeRef.current) {
+        scrubResumeRef.current = false;
+        scheduler.start(scheduler.currentScoreBeat());
+      }
+      syncFromScheduler();
+    },
+    [scheduler, syncFromScheduler],
+  );
 
   const resetTapAnchor = useCallback(() => {
     lastTapRef.current = null;
@@ -189,37 +292,13 @@ export function useTempoTap(
     (beatPosition: number, nowMs: number = performance.now()): TempoTapFeedback => {
       const prevTap = lastTapRef.current;
       const targetBeat = Math.max(0, beatPosition);
+      // Position d'exécution de la note touchée (occurrence la plus proche, reprises comprises).
+      const targetPerf = scheduler.perfForScore(targetBeat);
+      scheduler.seek(targetBeat);
+      setCurrentBeat(scheduler.currentScoreBeat());
 
-      // Mise à jour immédiate de la position du curseur sur la note touchée.
-      currentBeatRef.current = targetBeat;
-      playbackAnchorRef.current = { beat: targetBeat, timeMs: nowMs };
-      setCurrentBeat(targetBeat);
-
-      const isFirstOrExpired =
-        prevTap === null ||
-        nowMs - prevTap.timeMs <= 0 ||
-        nowMs - prevTap.timeMs > TAP_TIMEOUT_MS ||
-        targetBeat <= prevTap.beat;
-
-      if (isFirstOrExpired) {
-        lastTapRef.current = { beat: targetBeat, timeMs: nowMs };
-        const feedback: TempoTapFeedback = {
-          kind: "reanchor",
-          bpm: bpmRef.current,
-          beatPosition: targetBeat,
-          timestampMs: nowMs,
-        };
-        setLastFeedback(feedback);
-        return feedback;
-      }
-
-      const deltaBeats = targetBeat - prevTap.beat;
-      const deltaSec = (nowMs - prevTap.timeMs) / 1000;
-      const rawBpm = (deltaBeats / deltaSec) * 60;
-
-      // Garde-fou [30, 220] BPM : hors plage -> simple recalage sans modifier le BPM.
-      if (rawBpm < MIN_TEMPO_BPM || rawBpm > MAX_TEMPO_BPM) {
-        lastTapRef.current = { beat: targetBeat, timeMs: nowMs };
+      const reanchor = (rawBpm?: number): TempoTapFeedback => {
+        lastTapRef.current = { perf: targetPerf, timeMs: nowMs };
         const feedback: TempoTapFeedback = {
           kind: "reanchor",
           bpm: bpmRef.current,
@@ -229,21 +308,36 @@ export function useTempoTap(
         };
         setLastFeedback(feedback);
         return feedback;
+      };
+
+      if (
+        prevTap === null ||
+        nowMs - prevTap.timeMs <= 0 ||
+        nowMs - prevTap.timeMs > TAP_TIMEOUT_MS ||
+        targetPerf <= prevTap.perf
+      ) {
+        return reanchor();
       }
 
-      const smoothedBpm =
-        Math.round(
-          (BPM_RAW_WEIGHT * rawBpm + BPM_CURRENT_WEIGHT * bpmRef.current) * 10,
-        ) / 10;
+      const rawBpm = ((targetPerf - prevTap.perf) / ((nowMs - prevTap.timeMs) / 1000)) * 60;
+      if (rawBpm < MIN_TEMPO_BPM || rawBpm > MAX_TEMPO_BPM) {
+        return reanchor(rawBpm);
+      }
 
-      bpmRef.current = smoothedBpm;
-      lastTapRef.current = { beat: targetBeat, timeMs: nowMs };
-      setBpm(smoothedBpm);
-      onBpmChangeRef.current?.(smoothedBpm);
+      // Le BPM mesuré est le tempo réellement chanté : le tempo de référence en est déduit (÷ tempo %).
+      const factor = scheduler.tempoFactor;
+      const smoothedEffective =
+        BPM_RAW_WEIGHT * rawBpm + BPM_CURRENT_WEIGHT * bpmRef.current * factor;
+      const nextBpm = Math.round(clampBpm(smoothedEffective / factor) * 10) / 10;
+      bpmRef.current = nextBpm;
+      setBpm(nextBpm);
+      scheduler.setBpm(nextBpm);
+      onBpmChangeRef.current?.(nextBpm);
+      lastTapRef.current = { perf: targetPerf, timeMs: nowMs };
 
       const feedback: TempoTapFeedback = {
         kind: "tempo_updated",
-        bpm: smoothedBpm,
+        bpm: nextBpm,
         rawBpm: Math.round(rawBpm * 10) / 10,
         beatPosition: targetBeat,
         timestampMs: nowMs,
@@ -251,19 +345,33 @@ export function useTempoTap(
       setLastFeedback(feedback);
       return feedback;
     },
-    [],
+    [scheduler],
   );
 
   return {
     currentBeat,
     bpm,
+    effectiveBpm: bpm * tempoFactor,
+    tempoFactor,
     isRunning,
+    isCountingIn,
     lastFeedback,
+    metronome,
+    countIn,
+    loop,
+    loopProgressive,
+    loopPass,
+    structure,
     start,
     pause,
     stop,
     seekToBeat,
     setManualBpm,
+    setTempoFactor,
+    setMetronome,
+    setCountIn,
+    setLoop,
+    setScrubbing,
     resetTapAnchor,
     handleNoteTap,
   };

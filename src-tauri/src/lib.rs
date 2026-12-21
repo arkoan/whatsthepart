@@ -20,7 +20,7 @@ use crate::models::{
     BookPayload, BookSummary, DriveFileItem, DriveRole, EditableMeasureEvent,
     MeasureAttributeOverride, MixMode, OmrHardwareMode, OmrImportResult, OmrMeasureMap,
     OmrModelProfile, OmrReanalyzeMeasureResult, OmrReanalyzeOptions, OmrSettings, OmrStatus,
-    PartConfig, ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote,
+    PartConfig, PlaybackEvent, ProjectMeta, ProjectPayload, SourcePdfPagePreview, StartingChordNote,
     TransportAction, TransportState,
 };
 
@@ -301,6 +301,20 @@ fn play_single_note(
     state
         .audio
         .play_single_note(&part_id, midi_pitch, duration_ms)
+}
+
+/// Séquenceur : notes et clics planifiés à l'avance, déclenchés à l'échantillon près par le moteur audio.
+#[tauri::command]
+fn schedule_playback_events(
+    state: State<'_, AppState>,
+    events: Vec<PlaybackEvent>,
+) -> Result<(), String> {
+    state.audio.schedule_events(&events)
+}
+
+#[tauri::command]
+fn clear_scheduled_playback(state: State<'_, AppState>) -> Result<(), String> {
+    state.audio.clear_scheduled()
 }
 
 #[tauri::command]
@@ -783,6 +797,8 @@ pub fn run() {
             play_starting_chord,
             stop_note,
             stop_all_notes,
+            schedule_playback_events,
+            clear_scheduled_playback,
             transport_control,
             sync_parts,
             set_mix,

@@ -18,6 +18,7 @@ import type {
   OmrStatus,
   PartConfig,
   PlatformCapabilities,
+  PlaybackEvent,
   ProjectMeta,
   ProjectPayload,
   SourcePdfPagePreview,
@@ -93,6 +94,10 @@ export interface PlatformAdapter {
   ): Promise<void>;
   stopNote(partId: string, midiPitch: number): Promise<void>;
   stopAllNotes(immediate?: boolean): Promise<void>;
+  /** Planifie des notes / clics à l'avance sur l'horloge audio (séquenceur, métronome, décompte). */
+  schedulePlaybackEvents(events: PlaybackEvent[]): Promise<void>;
+  /** Annule les événements planifiés non encore joués (les notes en cours continuent). */
+  clearScheduledPlayback(): Promise<void>;
   transportControl(action: TransportAction): Promise<TransportState>;
   setMix(
     partId: string,

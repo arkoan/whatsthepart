@@ -19,6 +19,7 @@ import type {
   OmrReanalyzeOptions,
   OmrStatus,
   PartConfig,
+  PlaybackEvent,
   PlatformCapabilities,
   ProjectMeta,
   ProjectPayload,
@@ -202,6 +203,15 @@ export class TauriAdapter implements PlatformAdapter {
   async stopAllNotes(immediate = false): Promise<void> {
     await invoke<void>("stop_all_notes", { immediate });
   }
+  async schedulePlaybackEvents(events: PlaybackEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    await invoke("schedule_playback_events", { events });
+  }
+
+  async clearScheduledPlayback(): Promise<void> {
+    await invoke("clear_scheduled_playback");
+  }
+
 
   async transportControl(action: TransportAction): Promise<TransportState> {
     return invoke<TransportState>("transport_control", { action });

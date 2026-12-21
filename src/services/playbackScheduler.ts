@@ -1,0 +1,466 @@
+import type { NoteEntry, PlaybackEvent } from "../types/choral";
+import {
+  buildLoopTimeline,
+  buildPerformanceTimeline,
+  countInClicks,
+  measureClicks,
+  perfToScore,
+  scoreToPerf,
+  type ClickPosition,
+  type MeasureStructure,
+  type PerformanceTimeline,
+  type TimedMeasure,
+} from "./performance";
+
+/**
+ * Séquenceur de lecture indépendant du rendu React.
+ *
+ * Toutes les 25 ms, il envoie au moteur audio (natif ou Web Audio) les notes et clics des
+ * 150 prochaines millisecondes, horodatés en délai relatif : c'est l'horloge audio qui les
+ * déclenche, à l'échantillon près, même si l'interface est momentanément occupée.
+ * Le curseur rouge n'est plus qu'un affichage de `currentScoreBeat()`.
+ */
+
+export const LOOKAHEAD_MS = 150;
+export const TICK_MS = 25;
+/** Proportion de la durée écrite réellement tenue (léger détaché entre notes répétées). */
+const ARTICULATION = 0.92;
+const MIN_NOTE_MS = 60;
+const EPS = 1e-6;
+
+export interface SchedulerSink {
+  schedule(events: PlaybackEvent[]): void;
+  clearScheduled(): void;
+  stopAll(): void;
+}
+
+export interface SchedulerClock {
+  now(): number;
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(id: unknown): void;
+}
+
+export const browserClock: SchedulerClock = {
+  now: () => performance.now(),
+  setInterval: (fn, ms) => window.setInterval(fn, ms),
+  clearInterval: (id) => window.clearInterval(id as number),
+};
+
+/** Boucle A–B sur des mesures (indices 0-based, bornes incluses). */
+export interface LoopRange {
+  fromMeasure: number;
+  toMeasure: number;
+}
+
+/** Tempo progressif d'une boucle : `startFactor` puis `+step` à chaque passage, jusqu'à `targetFactor`. */
+export interface ProgressiveTempo {
+  startFactor: number;
+  step: number;
+  targetFactor: number;
+}
+
+interface Anchor {
+  perf: number;
+  timeMs: number;
+  /** Noires par milliseconde. */
+  rate: number;
+}
+
+interface CountIn {
+  /** Temps d'exécution du départ réel (fin du décompte). */
+  startPerf: number;
+  clicks: Array<{ perf: number; accent: boolean }>;
+}
+
+export class PlaybackScheduler {
+  private notes: NoteEntry[] = [];
+  private measures: TimedMeasure[] = [];
+  private structure: MeasureStructure[] = [];
+  private fullTimeline: PerformanceTimeline = { segments: [], totalPerfBeats: 0 };
+  private loopTimeline: PerformanceTimeline | null = null;
+  private loopRange: LoopRange | null = null;
+  private progressive: ProgressiveTempo | null = null;
+  private passCount = 0;
+
+  private bpm = 90;
+  private factor = 1;
+  private metronome = false;
+  private running = false;
+  private anchor: Anchor = { perf: 0, timeMs: 0, rate: 90 / 60_000 };
+  /** Ancre du passage précédent d'une boucle (affichage du curseur jusqu'au point de bouclage). */
+  private prevAnchor: (Anchor & { endPerf: number; timeline: PerformanceTimeline }) | null = null;
+  private scheduledUntil = 0;
+  private countIn: CountIn | null = null;
+  private timer: unknown = null;
+  /** Position partition à l'arrêt. */
+  private restingScoreBeat = 0;
+
+  /** Appelé à la fin du morceau, à chaque passage de boucle et à chaque changement de tempo effectif. */
+  onChange: (() => void) | null = null;
+
+  constructor(
+    private readonly sink: SchedulerSink,
+    private readonly clock: SchedulerClock = browserClock,
+  ) {}
+
+  // ---------------------------------------------------------------------------
+  // Configuration
+  // ---------------------------------------------------------------------------
+
+  setScore(notes: NoteEntry[], measures: TimedMeasure[], structure: MeasureStructure[]): void {
+    const score = this.currentScoreBeat();
+    this.notes = notes
+      .filter((n) => !n.isTiedContinuation)
+      .slice()
+      .sort((a, b) => a.beatPosition - b.beatPosition);
+    this.measures = measures;
+    this.structure = structure;
+    this.fullTimeline = buildPerformanceTimeline(measures, structure);
+    this.loopTimeline = this.loopRange
+      ? buildLoopTimeline(measures, this.loopRange.fromMeasure, this.loopRange.toMeasure)
+      : null;
+    this.resyncAtScore(score);
+  }
+
+  get timeline(): PerformanceTimeline {
+    return this.loopTimeline ?? this.fullTimeline;
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  get isCountingIn(): boolean {
+    return this.running && this.countIn !== null && this.currentPerfBeat() < this.countIn.startPerf;
+  }
+
+  get tempoFactor(): number {
+    return this.factor;
+  }
+
+  get effectiveBpm(): number {
+    return this.bpm * this.factor;
+  }
+
+  get loopPass(): number {
+    return this.passCount;
+  }
+
+  get activeLoop(): LoopRange | null {
+    return this.loopRange;
+  }
+
+  setBpm(bpm: number): void {
+    if (Math.abs(bpm - this.bpm) < EPS) return;
+    this.retime(() => {
+      this.bpm = bpm;
+    });
+  }
+
+  setTempoFactor(factor: number): void {
+    const f = Math.max(0.25, Math.min(2, factor));
+    if (Math.abs(f - this.factor) < EPS) return;
+    this.retime(() => {
+      this.factor = f;
+    });
+  }
+
+  setMetronome(on: boolean): void {
+    if (on === this.metronome) return;
+    this.metronome = on;
+    this.reschedule();
+  }
+
+  /** Active / désactive la boucle A–B. La lecture en cours rejoint la boucle sans s'arrêter. */
+  setLoop(range: LoopRange | null, progressive: ProgressiveTempo | null = null): void {
+    const score = this.currentScoreBeat();
+    this.loopRange = range;
+    this.progressive = range ? progressive : null;
+    this.passCount = 0;
+    this.prevAnchor = null;
+    this.loopTimeline = range
+      ? buildLoopTimeline(this.measures, range.fromMeasure, range.toMeasure)
+      : null;
+    if (range && progressive) {
+      this.factor = Math.max(0.25, Math.min(2, progressive.startFactor));
+    }
+    const tl = this.timeline;
+    const inLoop =
+      !range ||
+      tl.segments.some((s) => score >= s.scoreStart - EPS && score < s.scoreEnd - EPS);
+    this.resyncAtScore(inLoop ? score : (tl.segments[0]?.scoreStart ?? 0));
+    this.onChange?.();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Transport
+  // ---------------------------------------------------------------------------
+
+  start(fromScoreBeat: number, options: { countIn?: boolean } = {}): void {
+    this.stopTimer();
+    this.sink.clearScheduled();
+    const tl = this.timeline;
+    let score = fromScoreBeat;
+    if (this.loopRange && !tl.segments.some((s) => score >= s.scoreStart - EPS && score < s.scoreEnd - EPS)) {
+      score = tl.segments[0]?.scoreStart ?? score;
+    }
+    if (tl.totalPerfBeats > 0 && scoreToPerf(tl, score) >= tl.totalPerfBeats - EPS) {
+      score = tl.segments[0]?.scoreStart ?? 0; // Relance depuis le début en fin de morceau.
+    }
+    const startPerf = scoreToPerf(tl, score);
+    const now = this.clock.now();
+    this.prevAnchor = null;
+    this.countIn = null;
+    let anchorPerf = startPerf;
+    if (options.countIn) {
+      const seg = tl.segments.find((s) => startPerf >= s.perfStart - EPS) ?? tl.segments[0];
+      const ms = seg ? this.structure[seg.measureIndex] : undefined;
+      const clicks = countInClicks(ms?.timeBeats ?? 4, ms?.timeBeatType ?? 4);
+      this.countIn = {
+        startPerf,
+        clicks: clicks.map((c) => ({ perf: startPerf + c.offset, accent: c.accent })),
+      };
+      anchorPerf = startPerf + (clicks[0]?.offset ?? 0);
+    }
+    this.anchor = { perf: anchorPerf, timeMs: now, rate: this.rate() };
+    this.scheduledUntil = anchorPerf;
+    this.running = true;
+    this.timer = this.clock.setInterval(() => this.tick(), TICK_MS);
+    this.tick();
+  }
+
+  pause(): void {
+    if (!this.running) return;
+    this.restingScoreBeat = this.currentScoreBeat();
+    this.running = false;
+    this.countIn = null;
+    this.prevAnchor = null;
+    this.stopTimer();
+    this.sink.stopAll();
+  }
+
+  /** Déplace la lecture (ou la position de départ à l'arrêt) sur une position de la partition. */
+  seek(scoreBeat: number): void {
+    this.resyncAtScore(scoreBeat);
+  }
+
+  /** Temps d'exécution correspondant à une position partition, au plus près de la position actuelle. */
+  perfForScore(scoreBeat: number): number {
+    return scoreToPerf(this.timeline, scoreBeat, this.currentPerfBeat());
+  }
+
+  currentPerfBeat(nowMs: number = this.clock.now()): number {
+    if (!this.running) return scoreToPerf(this.timeline, this.restingScoreBeat);
+    if (this.prevAnchor && nowMs < this.anchor.timeMs) {
+      const p = this.prevAnchor.perf + (nowMs - this.prevAnchor.timeMs) * this.prevAnchor.rate;
+      return Math.min(p, this.prevAnchor.endPerf - EPS);
+    }
+    return this.anchor.perf + (nowMs - this.anchor.timeMs) * this.anchor.rate;
+  }
+
+  /** Position du curseur rouge (temps partition). */
+  currentScoreBeat(nowMs: number = this.clock.now()): number {
+    if (!this.running) return this.restingScoreBeat;
+    if (this.prevAnchor && nowMs < this.anchor.timeMs) {
+      return perfToScore(this.prevAnchor.timeline, this.currentPerfBeat(nowMs));
+    }
+    let perf = this.currentPerfBeat(nowMs);
+    if (this.countIn && perf < this.countIn.startPerf) perf = this.countIn.startPerf;
+    return perfToScore(this.timeline, perf);
+  }
+
+  dispose(): void {
+    this.stopTimer();
+    this.running = false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Interne
+  // ---------------------------------------------------------------------------
+
+  private rate(): number {
+    return (this.bpm * this.factor) / 60_000;
+  }
+
+  private stopTimer(): void {
+    if (this.timer !== null) {
+      this.clock.clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private timeAtPerf(perf: number, anchor: Anchor = this.anchor): number {
+    return anchor.timeMs + (perf - anchor.perf) / anchor.rate;
+  }
+
+  /** Change le tempo en conservant la position exacte, puis replanifie. */
+  private retime(mutate: () => void): void {
+    if (!this.running) {
+      mutate();
+      return;
+    }
+    const now = this.clock.now();
+    const perf = this.currentPerfBeat(now);
+    mutate();
+    this.prevAnchor = null;
+    this.anchor = { perf, timeMs: now, rate: this.rate() };
+    this.reschedule();
+    this.onChange?.();
+  }
+
+  /** Annule ce qui était planifié et repart de la position courante. */
+  private reschedule(): void {
+    if (!this.running) return;
+    this.sink.clearScheduled();
+    const now = this.clock.now();
+    const perf = this.currentPerfBeat(now);
+    this.prevAnchor = null;
+    this.anchor = { perf, timeMs: now, rate: this.anchor.rate };
+    this.scheduledUntil = perf;
+    this.tick();
+  }
+
+  private resyncAtScore(scoreBeat: number): void {
+    if (!this.running) {
+      this.restingScoreBeat = Math.max(0, scoreBeat);
+      return;
+    }
+    const now = this.clock.now();
+    const perf = scoreToPerf(this.timeline, scoreBeat, this.currentPerfBeat(now));
+    this.sink.clearScheduled();
+    this.countIn = null;
+    this.prevAnchor = null;
+    this.anchor = { perf, timeMs: now, rate: this.rate() };
+    this.scheduledUntil = perf;
+    this.tick();
+  }
+
+  private tick(): void {
+    if (!this.running) return;
+    const now = this.clock.now();
+    const horizon = now + LOOKAHEAD_MS;
+    const events: PlaybackEvent[] = [];
+
+    for (let guard = 0; guard < 8; guard += 1) {
+      const tl = this.timeline;
+      const total = tl.totalPerfBeats;
+      const horizonPerf = this.anchor.perf + (horizon - this.anchor.timeMs) * this.anchor.rate;
+
+      if (total <= EPS) {
+        this.finish();
+        return;
+      }
+
+      if (horizonPerf < total) {
+        this.collect(this.scheduledUntil, horizonPerf, now, events);
+        this.scheduledUntil = Math.max(this.scheduledUntil, horizonPerf);
+        break;
+      }
+
+      // La fenêtre atteint la fin de la frise.
+      this.collect(this.scheduledUntil, total, now, events);
+      this.scheduledUntil = total;
+      const endTime = this.timeAtPerf(total);
+
+      if (this.loopRange) {
+        // Bouclage : nouveau passage (tempo progressif éventuel) ancré à l'instant exact de fin.
+        this.passCount += 1;
+        if (this.progressive) {
+          const p = this.progressive;
+          const next = Math.min(p.targetFactor, this.factor + p.step);
+          if (next > this.factor + EPS) this.factor = next;
+        }
+        this.prevAnchor = { ...this.anchor, endPerf: total, timeline: tl };
+        this.anchor = { perf: 0, timeMs: endTime, rate: this.rate() };
+        this.countIn = null;
+        this.scheduledUntil = 0;
+        this.onChange?.();
+        continue;
+      }
+
+      if (now >= endTime) this.finish();
+      break;
+    }
+
+    if (events.length > 0) this.sink.schedule(events);
+  }
+
+  private finish(): void {
+    const tl = this.timeline;
+    this.restingScoreBeat = tl.segments.length > 0 ? tl.segments[tl.segments.length - 1].scoreEnd : 0;
+    this.running = false;
+    this.countIn = null;
+    this.prevAnchor = null;
+    this.stopTimer();
+    this.onChange?.();
+  }
+
+  private firstNoteIndexAtOrAfter(beat: number): number {
+    let lo = 0;
+    let hi = this.notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.notes[mid].beatPosition < beat - EPS) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** Ajoute à `out` les événements dont le temps d'exécution est dans `[p0, p1)`. */
+  private collect(p0: number, p1: number, now: number, out: PlaybackEvent[]): void {
+    if (p1 <= p0 + EPS) return;
+    const delayFor = (perf: number) => Math.max(0, this.timeAtPerf(perf) - now);
+
+    if (this.countIn) {
+      for (const c of this.countIn.clicks) {
+        if (c.perf >= p0 - EPS && c.perf < p1 - EPS) {
+          out.push({ kind: "click", delay_ms: delayFor(c.perf), accent: c.accent });
+        }
+      }
+    }
+
+    const segs = this.timeline.segments;
+    const lo = Math.max(p0, this.countIn?.startPerf ?? 0, 0);
+    for (let si = 0; si < segs.length; si += 1) {
+      const seg = segs[si];
+      const segLen = seg.scoreEnd - seg.scoreStart;
+      const segEndPerf = seg.perfStart + segLen;
+      if (segEndPerf <= lo + EPS || seg.perfStart >= p1 - EPS) continue;
+
+      const fromScore = seg.scoreStart + Math.max(0, lo - seg.perfStart);
+      const toScore = seg.scoreStart + Math.min(segLen, p1 - seg.perfStart);
+
+      // Fin de la portion jouée d'un seul tenant (une note liée ne déborde pas sur un saut de reprise).
+      let contiguousEndPerf = segEndPerf;
+      for (let k = si + 1; k < segs.length; k += 1) {
+        if (Math.abs(segs[k].scoreStart - segs[k - 1].scoreEnd) > EPS) break;
+        contiguousEndPerf = segs[k].perfStart + (segs[k].scoreEnd - segs[k].scoreStart);
+      }
+
+      for (let ni = this.firstNoteIndexAtOrAfter(fromScore); ni < this.notes.length; ni += 1) {
+        const note = this.notes[ni];
+        if (note.beatPosition >= toScore - EPS) break;
+        const perf = seg.perfStart + (note.beatPosition - seg.scoreStart);
+        const beats = Math.min(note.soundDurationBeats ?? note.durationBeats, contiguousEndPerf - perf);
+        out.push({
+          kind: "note",
+          part_id: note.partId,
+          midi_pitch: note.midiPitch,
+          delay_ms: delayFor(perf),
+          duration_ms: Math.max(MIN_NOTE_MS, Math.round((beats / this.anchor.rate) * ARTICULATION)),
+        });
+      }
+
+      if (this.metronome) {
+        const ms = this.structure[seg.measureIndex];
+        const clicks: ClickPosition[] = measureClicks(segLen, ms?.timeBeats ?? 4, ms?.timeBeatType ?? 4);
+        for (const c of clicks) {
+          const perf = seg.perfStart + c.offset;
+          if (perf >= lo - EPS && perf < p1 - EPS) {
+            out.push({ kind: "click", delay_ms: delayFor(perf), accent: c.accent });
+          }
+        }
+      }
+    }
+  }
+}

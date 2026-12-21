@@ -1,0 +1,380 @@
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { Flag, Hourglass, Repeat, Timer, Trash2, X } from "lucide-react";
+import type { LoopRange, ProgressiveTempo } from "../services/playbackScheduler";
+
+export interface RehearsalMarker {
+  label: string;
+  /** Index (0-based) de la mesure. */
+  measureIndex: number;
+  /** `printed` : repère imprimé sur la partition ; `user` : ajouté par le musicien. */
+  source: "printed" | "user";
+}
+
+export interface RehearsalBarProps {
+  tempoFactor: number;
+  effectiveBpm: number;
+  metronome: boolean;
+  countIn: boolean;
+  isCountingIn: boolean;
+  loop: LoopRange | null;
+  loopProgressive: ProgressiveTempo | null;
+  loopPass: number;
+  currentMeasureIndex: number;
+  totalMeasures: number;
+  markers: RehearsalMarker[];
+  onChangeTempoFactor: (factor: number) => void;
+  onToggleMetronome: () => void;
+  onToggleCountIn: () => void;
+  onSetLoop: (range: LoopRange | null, progressive: ProgressiveTempo | null) => void;
+  onJumpToMeasure: (measureIndex: number) => void;
+  onAddMarker: (label: string, measureIndex: number) => void;
+  onDeleteMarker: (marker: RehearsalMarker) => void;
+}
+
+const TEMPO_PERCENTS = [50, 60, 70, 75, 80, 85, 90, 100, 110, 120];
+const PROGRESSIVE_STARTS = [50, 60, 70, 75, 80, 90];
+const PROGRESSIVE_STEPS = [2, 5, 10];
+
+/** Menu déroulant rendu dans `document.body` (jamais tronqué par la barre d'outils). */
+function Popover({
+  anchor,
+  onClose,
+  children,
+}: {
+  anchor: HTMLElement | null;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    const place = () => {
+      const r = anchor.getBoundingClientRect();
+      const width = panelRef.current?.offsetWidth ?? 280;
+      const left = Math.max(8, Math.min(window.innerWidth - width - 8, r.left));
+      setPos({ top: r.bottom + 6, left });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [anchor]);
+
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (panelRef.current?.contains(t) || anchor?.contains(t)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [anchor, onClose]);
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      className="rehearsal-popover"
+      style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999 }}
+      role="dialog"
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+export function RehearsalBar({
+  tempoFactor,
+  effectiveBpm,
+  metronome,
+  countIn,
+  isCountingIn,
+  loop,
+  loopProgressive,
+  loopPass,
+  currentMeasureIndex,
+  totalMeasures,
+  markers,
+  onChangeTempoFactor,
+  onToggleMetronome,
+  onToggleCountIn,
+  onSetLoop,
+  onJumpToMeasure,
+  onAddMarker,
+  onDeleteMarker,
+}: RehearsalBarProps) {
+  const [openMenu, setOpenMenu] = useState<"loop" | "markers" | null>(null);
+  const loopBtnRef = useRef<HTMLButtonElement | null>(null);
+  const markersBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const lastIdx = Math.max(0, totalMeasures - 1);
+  const [loopFrom, setLoopFrom] = useState(1);
+  const [loopTo, setLoopTo] = useState(4);
+  const [progressiveOn, setProgressiveOn] = useState(false);
+  const [progStart, setProgStart] = useState(70);
+  const [progStep, setProgStep] = useState(5);
+  const [markerDraft, setMarkerDraft] = useState("");
+
+  const openLoopMenu = () => {
+    if (openMenu === "loop") {
+      setOpenMenu(null);
+      return;
+    }
+    if (loop) {
+      setLoopFrom(loop.fromMeasure + 1);
+      setLoopTo(loop.toMeasure + 1);
+      setProgressiveOn(Boolean(loopProgressive));
+      if (loopProgressive) {
+        setProgStart(Math.round(loopProgressive.startFactor * 100));
+        setProgStep(Math.round(loopProgressive.step * 100));
+      }
+    } else {
+      setLoopFrom(currentMeasureIndex + 1);
+      setLoopTo(Math.min(lastIdx, currentMeasureIndex + 3) + 1);
+    }
+    setOpenMenu("loop");
+  };
+
+  const applyLoop = () => {
+    const from = Math.max(0, Math.min(lastIdx, loopFrom - 1));
+    const to = Math.max(0, Math.min(lastIdx, loopTo - 1));
+    onSetLoop(
+      { fromMeasure: Math.min(from, to), toMeasure: Math.max(from, to) },
+      progressiveOn
+        ? { startFactor: progStart / 100, step: progStep / 100, targetFactor: 1 }
+        : null,
+    );
+    setOpenMenu(null);
+  };
+
+  const percent = Math.round(tempoFactor * 100);
+  const percentOptions = TEMPO_PERCENTS.includes(percent)
+    ? TEMPO_PERCENTS
+    : [...TEMPO_PERCENTS, percent].sort((a, b) => a - b);
+
+  const sortedMarkers = [...markers].sort((a, b) => a.measureIndex - b.measureIndex);
+
+  return (
+    <div className="rehearsal-bar" role="group" aria-label="Outils de répétition">
+      <label
+        className={`rehearsal-tempo ${percent !== 100 ? "is-adjusted" : ""}`}
+        title="Vitesse de lecture par rapport au tempo du morceau (le tempo enregistré ne change pas)"
+      >
+        <select
+          value={percent}
+          onChange={(e) => onChangeTempoFactor(Number(e.target.value) / 100)}
+          aria-label="Vitesse de lecture"
+        >
+          {percentOptions.map((p) => (
+            <option key={p} value={p}>
+              {p} %
+            </option>
+          ))}
+        </select>
+        {percent !== 100 && <span className="rehearsal-tempo-bpm">♩ {Math.round(effectiveBpm)}</span>}
+      </label>
+
+      <button
+        type="button"
+        className={`rehearsal-toggle ${metronome ? "active" : ""}`}
+        onClick={onToggleMetronome}
+        aria-pressed={metronome}
+        title="Métronome : un clic à chaque temps, accentué sur le premier temps"
+      >
+        <Timer size={13} />
+        <span>Métronome</span>
+      </button>
+
+      <button
+        type="button"
+        className={`rehearsal-toggle ${countIn ? "active" : ""} ${isCountingIn ? "is-counting" : ""}`}
+        onClick={onToggleCountIn}
+        aria-pressed={countIn}
+        title="Décompte : une mesure de clics avant le départ de la lecture"
+      >
+        <Hourglass size={13} />
+        <span>{isCountingIn ? "Décompte…" : "Décompte"}</span>
+      </button>
+
+      <button
+        ref={loopBtnRef}
+        type="button"
+        className={`rehearsal-toggle ${loop ? "active" : ""}`}
+        onClick={openLoopMenu}
+        aria-expanded={openMenu === "loop"}
+        title="Boucle : répéter un passage (touche L : début, puis fin, puis arrêt)"
+      >
+        <Repeat size={13} />
+        <span>
+          {loop
+            ? `M.${loop.fromMeasure + 1}–${loop.toMeasure + 1}${loopPass > 0 ? ` · ${loopPass + 1}×` : ""}`
+            : "Boucle"}
+        </span>
+      </button>
+
+      <button
+        ref={markersBtnRef}
+        type="button"
+        className="rehearsal-toggle"
+        onClick={() => setOpenMenu(openMenu === "markers" ? null : "markers")}
+        aria-expanded={openMenu === "markers"}
+        title="Repères : aller directement au refrain, à la coda…"
+      >
+        <Flag size={13} />
+        <span>Repères{sortedMarkers.length > 0 ? ` (${sortedMarkers.length})` : ""}</span>
+      </button>
+
+      {openMenu === "loop" && (
+        <Popover anchor={loopBtnRef.current} onClose={() => setOpenMenu(null)}>
+          <div className="rehearsal-popover-title">Répéter un passage</div>
+          <div className="rehearsal-row">
+            <span>De la mesure</span>
+            <input
+              type="number"
+              min={1}
+              max={totalMeasures}
+              value={loopFrom}
+              onChange={(e) => setLoopFrom(Number(e.target.value) || 1)}
+            />
+            <span>à</span>
+            <input
+              type="number"
+              min={1}
+              max={totalMeasures}
+              value={loopTo}
+              onChange={(e) => setLoopTo(Number(e.target.value) || 1)}
+            />
+          </div>
+          <label className="rehearsal-row rehearsal-check">
+            <input
+              type="checkbox"
+              checked={progressiveOn}
+              onChange={(e) => setProgressiveOn(e.target.checked)}
+            />
+            <span>Accélérer à chaque passage</span>
+          </label>
+          {progressiveOn && (
+            <div className="rehearsal-row rehearsal-sub">
+              <span>Départ à</span>
+              <select value={progStart} onChange={(e) => setProgStart(Number(e.target.value))}>
+                {PROGRESSIVE_STARTS.map((p) => (
+                  <option key={p} value={p}>
+                    {p} %
+                  </option>
+                ))}
+              </select>
+              <span>puis +</span>
+              <select value={progStep} onChange={(e) => setProgStep(Number(e.target.value))}>
+                {PROGRESSIVE_STEPS.map((p) => (
+                  <option key={p} value={p}>
+                    {p} %
+                  </option>
+                ))}
+              </select>
+              <span>jusqu'à 100 %</span>
+            </div>
+          )}
+          {loop && (
+            <div className="rehearsal-status">
+              Passage {loopPass + 1}
+              {loopProgressive ? ` · ${percent} %` : ""}
+            </div>
+          )}
+          <div className="rehearsal-actions">
+            {loop && (
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => {
+                  onSetLoop(null, null);
+                  setOpenMenu(null);
+                }}
+              >
+                <X size={13} />
+                <span>Arrêter la boucle</span>
+              </button>
+            )}
+            <button type="button" className="primary-btn" onClick={applyLoop}>
+              <Repeat size={13} />
+              <span>{loop ? "Mettre à jour" : "Boucler"}</span>
+            </button>
+          </div>
+        </Popover>
+      )}
+
+      {openMenu === "markers" && (
+        <Popover anchor={markersBtnRef.current} onClose={() => setOpenMenu(null)}>
+          <div className="rehearsal-popover-title">Repères</div>
+          {sortedMarkers.length === 0 ? (
+            <div className="rehearsal-empty">Aucun repère pour ce morceau.</div>
+          ) : (
+            <ul className="rehearsal-marker-list">
+              {sortedMarkers.map((m) => (
+                <li key={`${m.source}-${m.measureIndex}-${m.label}`}>
+                  <button
+                    type="button"
+                    className="rehearsal-marker-jump"
+                    onClick={() => {
+                      onJumpToMeasure(m.measureIndex);
+                      setOpenMenu(null);
+                    }}
+                    title={`Aller à la mesure ${m.measureIndex + 1}`}
+                  >
+                    <Flag size={12} />
+                    <span className="rehearsal-marker-label">{m.label}</span>
+                    <span className="rehearsal-marker-measure">M.{m.measureIndex + 1}</span>
+                  </button>
+                  {m.source === "user" ? (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onDeleteMarker(m)}
+                      title="Supprimer ce repère"
+                      aria-label={`Supprimer le repère ${m.label}`}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  ) : (
+                    <span className="rehearsal-marker-source" title="Repère imprimé sur la partition">
+                      partition
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          <form
+            className="rehearsal-row rehearsal-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const label = markerDraft.trim();
+              if (!label) return;
+              onAddMarker(label, currentMeasureIndex);
+              setMarkerDraft("");
+            }}
+          >
+            <input
+              type="text"
+              value={markerDraft}
+              placeholder="Nom (ex. Refrain)"
+              onChange={(e) => setMarkerDraft(e.target.value)}
+              aria-label="Nom du nouveau repère"
+            />
+            <button type="submit" className="primary-btn" disabled={!markerDraft.trim()}>
+              Ajouter à la M.{currentMeasureIndex + 1}
+            </button>
+          </form>
+        </Popover>
+      )}
+    </div>
+  );
+}
