@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, Download, Loader2, Mic, Square, X } from "lucide-react";
+import { AlertTriangle, Check, Download, Loader2, Mic, Square, Timer, X } from "lucide-react";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type {
   PartConfig,
@@ -63,6 +63,36 @@ const PHASES: Array<{ id: SingingProgress["phase"]; label: string }> = [
   { id: "save", label: "Enregistrement" },
 ];
 
+/** Avancement d'un pupitre (0 à 1), même échelle que le calcul natif. */
+function partFraction(st: PartState): number {
+  switch (st.phase) {
+    case "load":
+      return 0;
+    case "lyrics":
+      return 0.02;
+    case "singing":
+      return 0.05 + (0.85 * st.done) / Math.max(1, st.total);
+    case "room":
+      return 0.92;
+    case "level":
+      return 0.96;
+    case "save":
+      return 0.98;
+    case "done":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/** Durée lisible : « 45 s », « 2 min 05 s ». */
+function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(total / 60);
+  const sec = total % 60;
+  return m > 0 ? `${m} min ${String(sec).padStart(2, "0")} s` : `${sec} s`;
+}
+
 function voiceNameFor(label: string): string {
   const l = label.toLowerCase();
   if (["ténor", "tenor", "tén", "ten."].some((k) => l.includes(k))) return "TIGER";
@@ -101,7 +131,17 @@ export function SingingModal({
   const [overall, setOverall] = useState(0);
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Chronomètre : début / fin de la génération et de chaque pupitre (horloge locale, ms).
+  const [genTimes, setGenTimes] = useState<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const [partTimes, setPartTimes] = useState<Record<string, { start: number; end?: number }>>({});
+  const [now, setNow] = useState(() => Date.now());
   const busyRef = useRef(false);
+
+  useEffect(() => {
+    if (stage !== "generating") return;
+    const id = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [stage]);
 
   const bpm = Math.round(effectiveBpm * 10) / 10;
   const singingParts = useMemo(() => parts.filter((p) => p.part_id), [parts]);
@@ -134,6 +174,13 @@ export function SingingModal({
         setOverall(ev.overall);
         setDetectedLanguage(ev.language);
         setPartStates((s) => ({ ...s, [ev.part_id]: { phase: ev.phase, done: ev.done, total: ev.total } }));
+        const t = Date.now();
+        setPartTimes((pt) => {
+          const cur = pt[ev.part_id];
+          if (!cur) return { ...pt, [ev.part_id]: { start: t, end: ev.phase === "done" ? t : undefined } };
+          if (ev.phase === "done" && cur.end === undefined) return { ...pt, [ev.part_id]: { ...cur, end: t } };
+          return pt;
+        });
       })
       .then((f) => {
         offPg = f;
@@ -176,6 +223,10 @@ export function SingingModal({
     setStage("generating");
     setPartStates(Object.fromEntries(singingParts.map((p) => [p.part_id, { phase: "wait", done: 0, total: 0 }])));
     setOverall(0);
+    setPartTimes({});
+    const t0 = Date.now();
+    setGenTimes({ start: t0, end: null });
+    setNow(t0);
     try {
       const m = await adapter.singingGenerate({
         musicxml,
@@ -186,6 +237,7 @@ export function SingingModal({
         speed,
       });
       onGenerated(m);
+      setGenTimes((g) => ({ ...g, end: Date.now() }));
       setStage("done");
     } catch (e) {
       setError(String(e));
@@ -334,6 +386,11 @@ export function SingingModal({
               <div className="singing-overall">
                 <progress max={100} value={Math.round((stage === "done" ? 1 : overall) * 100)} />
                 <span>{stage === "done" ? "Chant prêt" : `${Math.round(overall * 100)} %`}</span>
+                {genTimes.start !== null && (
+                  <span className="singing-timer" title="Temps écoulé depuis le début de la génération">
+                    <Timer size={13} /> {formatDuration((genTimes.end ?? now) - genTimes.start)}
+                  </span>
+                )}
                 {detectedLanguage && (
                   <span className="muted-hint">{detectedLanguage === "en" ? "anglais" : "français"}</span>
                 )}
@@ -342,12 +399,21 @@ export function SingingModal({
                 {singingParts.map((p) => {
                   const st = partStates[p.part_id] ?? { phase: "wait", done: 0, total: 0 };
                   const phaseIdx = st.phase === "done" ? PHASES.length : PHASES.findIndex((x) => x.id === st.phase);
+                  const frac = partFraction(st);
+                  const pt = partTimes[p.part_id];
                   return (
                     <li key={p.part_id}>
                       <div className="singing-track-head">
                         <strong>{p.label}</strong>
                         <span className="muted-hint">voix {voiceNameFor(p.label)}</span>
+                        <span className="singing-track-time">
+                          {pt ? formatDuration((pt.end ?? now) - pt.start) : "en attente"}
+                        </span>
                         {st.phase === "done" && <Check size={14} className="ok" />}
+                      </div>
+                      <div className="singing-track-bar">
+                        <progress max={100} value={Math.round(frac * 100)} />
+                        <span>{Math.round(frac * 100)} %</span>
                       </div>
                       <ol className="singing-phases">
                         {PHASES.map((ph, i) => (

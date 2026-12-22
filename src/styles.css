@@ -3579,7 +3579,37 @@ select {
 }
 .singing-track-head .ok {
   color: var(--accent-strong);
+}
+.singing-track-time {
   margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+.singing-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.singing-track-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.singing-track-bar progress {
+  flex: 1;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.singing-track-bar span {
+  min-width: 34px;
+  text-align: right;
 }
 .singing-phases {
   list-style: none;
