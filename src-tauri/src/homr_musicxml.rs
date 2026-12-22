@@ -1053,6 +1053,73 @@ fn set_group_triplet(
     }
 }
 
+/// Durée (ticks à 48 par noire) d'un groupe de ligature : le temps de la mesure. Mesures composées
+/// (6/8, 9/8, 12/8…) : noire pointée ; 3/8 : toute la mesure ; autres : noire.
+fn beam_group_ticks(beats: u32, beat_type: u32) -> u32 {
+    let q = DIVISIONS_PER_QUARTER;
+    match beat_type {
+        8 if beats == 3 => q * 3 / 2,
+        8 if beats % 3 == 0 => q * 3 / 2,
+        16 if beats % 3 == 0 => q * 3 / 4,
+        16 => q / 2,
+        _ => q,
+    }
+}
+
+/// Ligature automatiquement les croches, doubles et triples croches qui n'en ont pas (hors
+/// triolets, déjà traités) : une ligature par temps, coupée par les silences et les figures plus
+/// longues. Les notes d'accord suivent la note principale. Durées en ticks à 48 par noire.
+fn auto_beam_by_beat(events: &mut [MeasureEvent], beats: u32, beat_type: u32) {
+    let group = beam_group_ticks(beats, beat_type).max(1);
+    let mut run: Vec<usize> = Vec::new();
+    let mut run_group: Option<u32> = None;
+    let flush = |evs: &mut [MeasureEvent], run: &mut Vec<usize>| {
+        if run.len() >= 2 {
+            let last = run.len() - 1;
+            for (pos, &idx) in run.iter().enumerate() {
+                if let MeasureEvent::Note { beam, .. } = &mut evs[idx] {
+                    *beam = Some(if pos == 0 {
+                        "begin"
+                    } else if pos == last {
+                        "end"
+                    } else {
+                        "continue"
+                    });
+                }
+            }
+        }
+        run.clear();
+    };
+    let mut onset: u32 = 0;
+    for idx in 0..events.len() {
+        let (is_chord, duration, plain_beamable) = match &events[idx] {
+            MeasureEvent::Note { is_chord, duration_ticks, note_type, tuplet, beam, is_grace, .. } => (
+                *is_chord,
+                *duration_ticks,
+                !*is_grace && tuplet.is_none() && beam.is_none() && matches!(*note_type, "eighth" | "16th" | "32nd" | "64th"),
+            ),
+            MeasureEvent::Rest { duration_ticks, .. } => (false, *duration_ticks, false),
+        };
+        if is_chord {
+            continue;
+        }
+        let g = onset / group;
+        let end_g = (onset + duration).saturating_sub(1) / group;
+        if plain_beamable && g == end_g {
+            if run_group != Some(g) {
+                flush(events, &mut run);
+                run_group = Some(g);
+            }
+            run.push(idx);
+        } else {
+            flush(events, &mut run);
+            run_group = None;
+        }
+        onset += duration;
+    }
+    flush(events, &mut run);
+}
+
 fn group_tuplet(events: &[MeasureEvent], range: (usize, usize)) -> Option<(u32, u32)> {
     match &events[range.0] {
         MeasureEvent::Note { tuplet, .. } => *tuplet,
@@ -3585,6 +3652,9 @@ fn replace_measure_in_musicxml_inner(
             flush_beam_run(&mut measure_events, &mut beam_run);
         }
 
+        // Ligatures des croches et plus courtes hors triolets, regroupées par temps.
+        auto_beam_by_beat(&mut measure_events, eff_time_beats as u32, eff_time_beat_type as u32);
+
         // Met à l'échelle `duration_ticks` vers `effective_divisions` si différent de 48.
         if effective_divisions != DIVISIONS_PER_QUARTER {
             for ev in &mut measure_events {
@@ -4589,6 +4659,44 @@ mod tests {
 #[cfg(test)]
 mod slur_edit_tests {
     use super::*;
+
+    #[test]
+    fn edited_measure_beams_eighths_and_sixteenths_by_beat() {
+        let n = |step: &str, dur: u32, ty: &str| {
+            format!("<note><pitch><step>{step}</step><octave>4</octave></pitch><duration>{dur}</duration><voice>1</voice><type>{ty}</type></note>")
+        };
+        let body = [
+            n("C", 2, "eighth"),
+            n("D", 2, "eighth"),
+            n("E", 1, "16th"),
+            n("F", 1, "16th"),
+            n("G", 1, "16th"),
+            n("A", 1, "16th"),
+            "<note><rest/><duration>2</duration><voice>1</voice><type>eighth</type></note>".to_string(),
+            n("B", 2, "eighth"),
+            n("C", 4, "quarter"),
+        ]
+        .concat();
+        let xml = format!(
+            r#"<?xml version="1.0"?><score-partwise version="3.1"><part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list><part id="P1">
+<measure number="1"><attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>{body}</measure>
+</part></score-partwise>"#
+        );
+        let mut m = extract_editable_measure_from_musicxml(&xml, "P1", 1).unwrap();
+        m.events[0].octave = 5; // une modification quelconque
+        let out = replace_measure_in_musicxml(&xml, "P1", 1, &m.events).unwrap();
+        let beams: Vec<&str> = out
+            .split("<note>")
+            .skip(1)
+            .map(|n| {
+                ["begin", "continue", "end"]
+                    .into_iter()
+                    .find(|b| n.contains(&format!(">{b}</beam>")))
+                    .unwrap_or("-")
+            })
+            .collect();
+        assert_eq!(beams, ["begin", "end", "begin", "continue", "continue", "end", "-", "-", "-"]);
+    }
 
     const TWO_WHOLES: &str = r#"<?xml version="1.0"?><score-partwise version="3.1"><part-list><score-part id="P1"><part-name>B</part-name></score-part></part-list><part id="P1">
 <measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>

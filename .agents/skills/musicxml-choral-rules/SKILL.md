@@ -37,6 +37,7 @@ Le fichier `src-tauri/src/homr_musicxml.rs` transforme les flux de symboles déc
    - Préserve toutes les autres mesures et voix intactes.
    - Synchronise automatiquement la liaison sortante de la dernière note d'une mesure avec la première note de la mesure suivante (et inversement), et propage un éventuel bécarre lié.
    - Permet d'appliquer un changement d'armure ou de chiffrage à toutes les voix (`apply_key_time_to_all_parts`).
+   - **Ligatures recalculées** à chaque réécriture (`auto_beam_by_beat`, web : `src/services/beams.ts`) : croches et plus courtes groupées par temps (noire ; noire pointée en 6/8, 9/8, 12/8 ; toute la mesure en 3/8), coupées par silences et figures longues ; triolets ligaturés par triolet ; seulement `<beam number="1">` (Verovio déduit les ligatures secondaires des doubles croches).
 
 ## Validation
 

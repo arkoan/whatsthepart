@@ -33,6 +33,7 @@ import type {
   TransportState,
 } from "../types/choral";
 import type { PlatformAdapter } from "./PlatformAdapter";
+import { computeBeams } from "../services/beams";
 
 const STORAGE_BOOKS_KEY = "choralreader.books.v1";
 const STORAGE_PROJECTS_KEY = "choralreader.projects.v1";
@@ -1409,6 +1410,19 @@ function replaceWebMeasureInXml(
     idx = runEnd;
   }
 
+  // Ligatures automatiques (par temps, triolets à part), selon la métrique en vigueur dans la mesure.
+  let beatsNow = 4;
+  let beatTypeNow = 4;
+  for (let k = 0; k <= targetIdx; k += 1) {
+    const tb = measures[k].querySelector("attributes > time > beats")?.textContent;
+    const tbt = measures[k].querySelector("attributes > time > beat-type")?.textContent;
+    if (tb && tbt && Number(tb) > 0 && Number(tbt) > 0) {
+      beatsNow = Number(tb);
+      beatTypeNow = Number(tbt);
+    }
+  }
+  const beams = computeBeams(events, beatsNow, beatTypeNow, tupletStart, tupletStop);
+
   // Les notes s'insèrent avant la barre de droite ; une barre de gauche (reprise `||:`) reste en tête.
   const barline = Array.from(targetMeasure.querySelectorAll(":scope > barline")).find(
     (b) => b.getAttribute("location") !== "left",
@@ -1482,6 +1496,14 @@ function replaceWebMeasureInXml(
       tm.appendChild(act);
       tm.appendChild(norm);
       noteEl.appendChild(tm);
+    }
+
+    const beamState = beams[i];
+    if (beamState) {
+      const beamEl = doc.createElement("beam");
+      beamEl.setAttribute("number", "1");
+      beamEl.textContent = beamState;
+      noteEl.appendChild(beamEl);
     }
 
     const hasTieNotations = !ev.is_rest && (ev.tie_start || ev.tie_stop || ev.slur_start || ev.slur_stop);
