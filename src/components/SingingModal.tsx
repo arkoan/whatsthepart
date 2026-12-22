@@ -10,7 +10,14 @@ import type {
   SingingStatus,
 } from "../types/choral";
 import { loadSession, saveSession } from "../services/session";
-import { SINGING_VOICES, defaultVoiceFor, voiceById } from "../services/singingVoices";
+import {
+  COMMON_SINGING_RESOURCES,
+  SINGING_VOICES,
+  defaultVoiceFor,
+  voiceById,
+  voiceSingsLanguage,
+  type SingingVoice,
+} from "../services/singingVoices";
 
 const SPEEDS: Array<{ id: SingingSpeed; label: string; hint: string }> = [
   {
@@ -53,7 +60,7 @@ export interface SingingModalProps {
   onGenerated: (manifest: SingingManifest) => void;
 }
 
-type Stage = "loading" | "resources" | "downloading" | "options" | "generating" | "done" | "error";
+type Stage = "loading" | "downloading" | "options" | "generating" | "done" | "error";
 
 const PHASES: Array<{ id: SingingProgress["phase"]; label: string }> = [
   { id: "load", label: "Préparation de la voix" },
@@ -119,13 +126,24 @@ export function SingingModal({
   const [stage, setStage] = useState<Stage>("loading");
   const [status, setStatus] = useState<SingingStatus | null>(null);
   const [download, setDownload] = useState<Record<string, SingingDownloadEvent>>({});
+  const [downloadIds, setDownloadIds] = useState<string[]>([]);
   const [language, setLanguage] = useState<string>("auto");
   const [speed, setSpeed] = useState<SingingSpeed>(initialSpeed);
   // Voix choisie par nom de pupitre (« S. », « Ténor »…), gardée d'une partition à l'autre.
   const [voiceChoices, setVoiceChoices] = useState<Record<string, string>>(() => loadSession().singingVoices ?? {});
-  const voiceFor = (label: string): string => {
-    const saved = voiceChoices[label];
-    return voiceById(saved) ? saved : defaultVoiceFor(label);
+  /** Voix utilisée pour un pupitre : celle choisie, sinon celle par défaut, si elles chantent la langue. */
+  const voiceFor = (label: string): string | undefined => {
+    const fits = (id: string | undefined) => {
+      const v = voiceById(id);
+      return v && voiceSingsLanguage(v, language) ? v.id : undefined;
+    };
+    const def = voiceById(defaultVoiceFor(label));
+    return (
+      fits(voiceChoices[label]) ??
+      fits(def?.id) ??
+      SINGING_VOICES.find((v) => v.gender === def?.gender && voiceSingsLanguage(v, language))?.id ??
+      SINGING_VOICES.find((v) => voiceSingsLanguage(v, language))?.id
+    );
   };
   const chooseVoice = (label: string, id: string) => {
     const next = { ...voiceChoices, [label]: id };
@@ -159,7 +177,8 @@ export function SingingModal({
       .singingStatus()
       .then((st) => {
         setStatus(st);
-        setStage(st && st.ready ? "options" : "resources");
+        setStage(st ? "options" : "error");
+        if (!st) setError("Le chant de synthèse est disponible dans l'application de bureau.");
       })
       .catch((e) => {
         setError(String(e));
@@ -207,24 +226,38 @@ export function SingingModal({
 
   if (!isOpen) return null;
 
-  const startDownload = async () => {
-    busyRef.current = true;
-    setStage("downloading");
-    setDownload({});
-    try {
-      const st = await adapter.singingDownload();
-      setStatus(st);
-      setStage("options");
-    } catch (e) {
-      setError(String(e));
-      setStage("error");
-    } finally {
-      busyRef.current = false;
-    }
-  };
+  const isInstalled = (id: string) => status?.resources.find((r) => r.id === id)?.installed ?? false;
+  const missingFor = (v: SingingVoice) => v.resources.filter((r) => !isInstalled(r));
+  const sizeOf = (ids: string[]) =>
+    ids.reduce((sum, id) => sum + (status?.resources.find((r) => r.id === id)?.size_bytes ?? 0), 0);
+  const chosenVoices = singingParts.map((p) => voiceFor(p.label));
+  const toDownload = Array.from(
+    new Set([
+      ...COMMON_SINGING_RESOURCES.filter((r) => !isInstalled(r)),
+      ...chosenVoices.flatMap((id) => {
+        const v = voiceById(id);
+        return v ? missingFor(v) : [];
+      }),
+    ]),
+  );
+  const canGenerate = !!musicxml && !!status && chosenVoices.every(Boolean);
 
   const startGeneration = async () => {
     busyRef.current = true;
+    if (toDownload.length > 0) {
+      // Voix choisies pas encore installées : téléchargées avant de chanter.
+      setDownloadIds(toDownload);
+      setDownload({});
+      setStage("downloading");
+      try {
+        setStatus(await adapter.singingDownload(toDownload));
+      } catch (e) {
+        setError(String(e));
+        setStage("error");
+        busyRef.current = false;
+        return;
+      }
+    }
     setStage("generating");
     setPartStates(Object.fromEntries(singingParts.map((p) => [p.part_id, { phase: "wait", done: 0, total: 0 }])));
     setOverall(0);
@@ -254,7 +287,6 @@ export function SingingModal({
 
   const cancel = () => void adapter.singingCancel();
   const busy = stage === "downloading" || stage === "generating";
-  const missing = status?.resources.filter((r) => !r.installed) ?? [];
 
   return (
     <div
@@ -284,49 +316,42 @@ export function SingingModal({
             </p>
           )}
 
-          {(stage === "resources" || stage === "downloading") && status && (
+          {stage === "downloading" && status && (
             <>
               <p className="singing-intro">
-                Pour chanter la partition, l&apos;application a besoin de voix de synthèse : une voix de femme pour
-                les sopranos et altos, deux voix d&apos;hommes pour les ténors et les basses. Elles sont installées une
-                seule fois sur cet ordinateur.
+                Installation des voix choisies sur cet ordinateur, une seule fois ; le chant démarre juste après.
               </p>
               <ul className="singing-resources">
-                {status.resources.map((r) => {
-                  const ev = download[r.id];
-                  const pct = ev && ev.total_bytes > 0 ? Math.min(100, (100 * ev.downloaded_bytes) / ev.total_bytes) : 0;
-                  const done = r.installed || ev?.phase === "done";
-                  return (
-                    <li key={r.id} className={done ? "done" : ""}>
-                      <span className="singing-res-label">
-                        {done ? <Check size={13} /> : <Download size={13} />} {r.label}
-                      </span>
-                      <span className="singing-res-size">{done ? "installé" : formatSize(r.size_bytes)}</span>
-                      {stage === "downloading" && !done && (
-                        <span className="singing-res-progress">
-                          <progress max={100} value={ev?.phase === "download" ? pct : ev ? 100 : 0} />
-                          <span className="muted-hint">
-                            {!ev
-                              ? "en attente"
-                              : ev.phase === "download"
-                                ? `${Math.round(pct)} %`
-                                : ev.phase === "verify"
-                                  ? "vérification…"
-                                  : "installation…"}
-                          </span>
+                {status.resources
+                  .filter((r) => downloadIds.includes(r.id))
+                  .map((r) => {
+                    const ev = download[r.id];
+                    const pct = ev && ev.total_bytes > 0 ? Math.min(100, (100 * ev.downloaded_bytes) / ev.total_bytes) : 0;
+                    const done = ev?.phase === "done";
+                    return (
+                      <li key={r.id} className={done ? "done" : ""}>
+                        <span className="singing-res-label">
+                          {done ? <Check size={13} /> : <Download size={13} />} {r.label}
                         </span>
-                      )}
-                    </li>
-                  );
-                })}
+                        <span className="singing-res-size">{done ? "installé" : formatSize(r.size_bytes)}</span>
+                        {!done && (
+                          <span className="singing-res-progress">
+                            <progress max={100} value={ev?.phase === "download" ? pct : ev ? 100 : 0} />
+                            <span className="muted-hint">
+                              {!ev
+                                ? "en attente"
+                                : ev.phase === "download"
+                                  ? `${Math.round(pct)} %`
+                                  : ev.phase === "verify"
+                                    ? "vérification…"
+                                    : "installation…"}
+                            </span>
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
               </ul>
-              {stage === "resources" && (
-                <p className="muted-hint">
-                  À télécharger : {formatSize(status.missing_bytes)} ({missing.length} élément
-                  {missing.length > 1 ? "s" : ""}). Usage privé ; voix CHiAKi, TIGER et Canary, prononciation
-                  anglaise de l&apos;université Carnegie Mellon.
-                </p>
-              )}
             </>
           )}
 
@@ -374,25 +399,44 @@ export function SingingModal({
                 {singingParts.map((p) => (
                   <li key={p.part_id}>
                     <span>{p.label}</span>
-                    <select
-                      className="singing-voice-select"
-                      aria-label={`Voix pour ${p.label}`}
-                      value={voiceFor(p.label)}
-                      onChange={(e) => chooseVoice(p.label, e.target.value)}
-                    >
-                      {(["femme", "homme"] as const).map((g) => (
-                        <optgroup key={g} label={g === "femme" ? "Voix de femme" : "Voix d'homme"}>
-                          {SINGING_VOICES.filter((v) => v.gender === g).map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {v.name} — {v.range}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
+                    {voiceFor(p.label) ? (
+                      <select
+                        className="singing-voice-select"
+                        aria-label={`Voix pour ${p.label}`}
+                        value={voiceFor(p.label)}
+                        onChange={(e) => chooseVoice(p.label, e.target.value)}
+                      >
+                        {(["femme", "homme"] as const).map((g) => {
+                          const list = SINGING_VOICES.filter((v) => v.gender === g && voiceSingsLanguage(v, language));
+                          if (list.length === 0) return null;
+                          return (
+                            <optgroup key={g} label={g === "femme" ? "Voix de femme" : "Voix d'homme"}>
+                              {list.map((v) => {
+                                const miss = missingFor(v);
+                                return (
+                                  <option key={v.id} value={v.id}>
+                                    {miss.length > 0 ? "⬇ " : ""}
+                                    {v.name} — {v.range}
+                                    {miss.length > 0 ? ` (à télécharger, ${formatSize(sizeOf(miss))})` : ""}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          );
+                        })}
+                      </select>
+                    ) : (
+                      <span className="muted-hint">aucune voix pour cette langue</span>
+                    )}
                   </li>
                 ))}
               </ul>
+              {toDownload.length > 0 && (
+                <p className="muted-hint singing-download-note">
+                  <Download size={12} /> Voix à télécharger : elles seront installées au lancement de la génération (
+                  {formatSize(sizeOf(toDownload))}), une seule fois sur cet ordinateur.
+                </p>
+              )}
               <p className="muted-hint">
                 Le chant est lu tant que le tempo reste à ♩ {bpm} ; à un autre tempo, la lecture repasse aux
                 instruments, puis revient au chant dès que vous revenez à ce tempo.
@@ -481,22 +525,14 @@ export function SingingModal({
               {stage === "done" ? "Fermer" : "Annuler"}
             </button>
           )}
-          {stage === "resources" && (
-            <button type="button" className="primary-btn" onClick={() => void startDownload()}>
-              <Download size={14} />
-              <span>Télécharger ({status ? formatSize(status.missing_bytes) : ""})</span>
-            </button>
-          )}
-          {(stage === "options" || stage === "error") && status?.ready && (
-            <button type="button" className="primary-btn" onClick={() => void startGeneration()} disabled={!musicxml}>
-              <Mic size={14} />
-              <span>Générer le chant</span>
-            </button>
-          )}
-          {stage === "error" && status && !status.ready && (
-            <button type="button" className="primary-btn" onClick={() => void startDownload()}>
-              <Download size={14} />
-              <span>Réessayer</span>
+          {(stage === "options" || stage === "error") && status && (
+            <button type="button" className="primary-btn" onClick={() => void startGeneration()} disabled={!canGenerate}>
+              {toDownload.length > 0 ? <Download size={14} /> : <Mic size={14} />}
+              <span>
+                {toDownload.length > 0
+                  ? `Télécharger (${formatSize(sizeOf(toDownload))}) et générer`
+                  : "Générer le chant"}
+              </span>
             </button>
           )}
           {stage === "downloading" && (

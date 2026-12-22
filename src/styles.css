@@ -3703,3 +3703,9 @@ select {
   outline: 2px solid #10b981;
   outline-offset: 1px;
 }
+.singing-download-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #059669;
+}

@@ -380,12 +380,16 @@ fn singing_status(app: AppHandle) -> Result<singing_app::SingingStatus, String> 
 
 /// Télécharge et installe les voix manquantes (événements `singing-download`).
 #[tauri::command]
-async fn singing_download(app: AppHandle, state: State<'_, AppState>) -> Result<singing_app::SingingStatus, String> {
+async fn singing_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    resources: Option<Vec<String>>,
+) -> Result<singing_app::SingingStatus, String> {
     let data_dir = app_data_dir(&app)?;
     state.singing_cancel.store(false, Ordering::Relaxed);
     let cancel = Arc::clone(&state.singing_cancel);
     let handle = app.clone();
-    singing_app::download_missing(&data_dir, cancel, move |evt| {
+    singing_app::download_missing(&data_dir, resources, cancel, move |evt| {
         let _ = handle.emit("singing-download", evt);
     })
     .await

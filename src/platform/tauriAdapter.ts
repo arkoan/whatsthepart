@@ -248,8 +248,8 @@ export class TauriAdapter implements PlatformAdapter {
     return invoke<SingingStatus>("singing_status");
   }
 
-  async singingDownload(): Promise<SingingStatus> {
-    return invoke<SingingStatus>("singing_download");
+  async singingDownload(resources?: string[]): Promise<SingingStatus> {
+    return invoke<SingingStatus>("singing_download", { resources: resources ?? null });
   }
 
   async onSingingDownload(listener: (event: SingingDownloadEvent) => void): Promise<() => void> {

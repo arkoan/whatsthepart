@@ -123,7 +123,8 @@ export interface PlatformAdapter {
   // Chant de synthèse (pistes chantées par pupitre, mixées en temps réel)
   /** Voix installées / à télécharger (`null` si la plateforme ne chante pas). */
   singingStatus(): Promise<SingingStatus | null>;
-  singingDownload(): Promise<SingingStatus>;
+  /** Télécharge les ressources manquantes (toutes, ou seulement `resources`). */
+  singingDownload(resources?: string[]): Promise<SingingStatus>;
   onSingingDownload(listener: (event: SingingDownloadEvent) => void): Promise<() => void>;
   /** Annule le téléchargement ou la génération en cours. */
   singingCancel(): Promise<void>;

@@ -203,7 +203,14 @@ fn fix_ufr_vocoders(voices: &Path) {
 /// Chaque ressource a sa propre tâche : les téléchargements se font en parallèle et la
 /// vérification / l'installation de chacune tourne sur son propre thread dès qu'elle est arrivée.
 /// À la première erreur, les autres ressources s'arrêtent.
-pub async fn download_missing<F>(data_dir: &Path, cancel: Arc<AtomicBool>, on_progress: F) -> Result<SingingStatus, String>
+/// Télécharge les ressources manquantes : toutes, ou seulement celles de `only` (identifiants
+/// de `RESOURCES`, par exemple celles des voix choisies pour une génération).
+pub async fn download_missing<F>(
+    data_dir: &Path,
+    only: Option<Vec<String>>,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<SingingStatus, String>
 where
     F: Fn(SingingDownloadEvent) + Send + Sync + 'static,
 {
@@ -222,6 +229,9 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     for r in RESOURCES {
         if current.resources.iter().any(|s| s.id == r.id && s.installed) {
+            continue;
+        }
+        if only.as_ref().is_some_and(|ids| !ids.iter().any(|id| id == r.id)) {
             continue;
         }
         let (client, cancel, abort, on_progress) = (client.clone(), Arc::clone(&cancel), Arc::clone(&abort), Arc::clone(&on_progress));
@@ -258,7 +268,8 @@ where
     let voices = voices_dir(data_dir);
     tokio::task::spawn_blocking(move || fix_ufr_vocoders(&voices)).await.map_err(|e| e.to_string())?;
     let st = status(data_dir);
-    if !st.ready {
+    let wanted = |id: &str| only.as_ref().is_none_or(|ids| ids.iter().any(|w| w == id));
+    if st.resources.iter().any(|r| wanted(&r.id) && !r.installed) {
         return Err("Installation incomplète des voix.".into());
     }
     Ok(st)
@@ -377,10 +388,19 @@ pub struct VoiceChoice {
     pub dir: &'static str,
     pub color: Option<&'static str>,
     pub name: &'static str,
+    /// Ressources à télécharger pour cette voix (identifiants de `RESOURCES`).
+    pub resources: &'static [&'static str],
+    /// Langues chantées (`en`, `fr`).
+    pub languages: &'static [&'static str],
 }
 
+const WOMEN: &[&str] = &["women"];
+const MEN: &[&str] = &["men-core", "men"];
+const EN_FR: &[&str] = &["en", "fr"];
+
 const fn voice(id: &'static str, dir: &'static str, color: Option<&'static str>, name: &'static str) -> VoiceChoice {
-    VoiceChoice { id, dir, color, name }
+    let resources = if color.is_none() { WOMEN } else { MEN };
+    VoiceChoice { id, dir, color, name, resources, languages: EN_FR }
 }
 
 const TIGER: &str = "UFR-V1.0/TGM_TIGER";
@@ -593,8 +613,16 @@ pub fn load_render_tracks(data_dir: &Path, manifest: &SingingManifest) -> Result
 /// Génère toutes les pistes chantées. `on_progress` est appelé à chaque étape ; `cancel` est
 /// vérifié entre deux phrases.
 pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut on_progress: impl FnMut(SingingProgress)) -> Result<SingingManifest, String> {
-    if !status(data_dir).ready {
-        return Err("Les voix ne sont pas installées.".into());
+    let st = status(data_dir);
+    let installed = |id: &str| st.resources.iter().any(|r| r.id == id && r.installed);
+    if !installed("dict-en") {
+        return Err("La prononciation de l'anglais n'est pas installée.".into());
+    }
+    for p in &req.parts {
+        let v = voice_for_request(p);
+        if !v.resources.iter().all(|r| installed(r)) {
+            return Err(format!("La voix {} n'est pas installée ({}).", v.name, p.label));
+        }
     }
     let dict = singing::load_cmudict(&dict_path(data_dir)).unwrap_or_default();
     let key = score_key(&req.musicxml);
@@ -985,6 +1013,10 @@ mod tests {
         let mut ids: Vec<_> = VOICES.iter().map(|v| v.id).collect();
         ids.dedup();
         assert_eq!(ids.len(), VOICES.len(), "identifiants uniques");
+        for v in VOICES {
+            assert!(v.resources.iter().all(|r| RESOURCES.iter().any(|d| d.id == *r)), "{} : ressource inconnue", v.id);
+            assert!(!v.languages.is_empty());
+        }
     }
 
     #[test]
@@ -1098,7 +1130,7 @@ mod download_bench {
     #[ignore]
     async fn download_missing_resources() {
         let data = PathBuf::from(std::env::var("SINGING_DATA_DIR").unwrap());
-        let st = download_missing(&data, Arc::new(AtomicBool::new(false)), |e| {
+        let st = download_missing(&data, None, Arc::new(AtomicBool::new(false)), |e| {
             if e.phase != "download" {
                 println!("{} : {} ({} octets)", e.label, e.phase, e.downloaded_bytes);
             }
