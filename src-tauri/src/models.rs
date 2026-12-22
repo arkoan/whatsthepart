@@ -413,6 +413,11 @@ pub struct EditableMeasureEvent {
     pub dots: u8,
     pub tie_start: bool,
     pub tie_stop: bool,
+    /// Liaison de phrasé (entre notes différentes) qui part de / arrive sur cette note.
+    #[serde(default)]
+    pub slur_start: bool,
+    #[serde(default)]
+    pub slur_stop: bool,
     #[serde(default)]
     pub tuplet_actual: Option<u8>,
     #[serde(default)]

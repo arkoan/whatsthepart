@@ -1105,6 +1105,8 @@ function parseWebMeasureFromXml(
           dots,
           tie_start: ties.includes("start"),
           tie_stop: ties.includes("stop"),
+          slur_start: !isRest && noteSlurTypes(nEl).includes("start"),
+          slur_stop: !isRest && noteSlurTypes(nEl).includes("stop"),
           tuplet_actual: validTup ? tAct : null,
           tuplet_normal: validTup ? tNorm : null,
           lyric: isRest ? null : lyricDisplayFromNote(nEl),
@@ -1123,6 +1125,21 @@ function parseWebMeasureFromXml(
 // ----------------------------------------------------------------------------
 
 const HYPHEN_CHARS = "-\u2010\u2011\u2012\u2013\u2014";
+
+/** Types des liaisons de phrasé (`<notations><slur type=...>`) portées par une note. */
+function noteSlurTypes(noteEl: Element): string[] {
+  return Array.from(noteEl.querySelectorAll(":scope > notations > slur")).map((s) => s.getAttribute("type") ?? "");
+}
+
+/** Bornes `[début, fin)` du premier et du dernier groupe d'attaque (une note et ses accords). */
+function edgeOnsetGroups(events: EditableMeasureEvent[]): { first: EditableMeasureEvent[]; last: EditableMeasureEvent[] } {
+  if (events.length === 0) return { first: [], last: [] };
+  let firstEnd = 1;
+  while (firstEnd < events.length && events[firstEnd].is_chord && !events[firstEnd].is_rest) firstEnd += 1;
+  let lastStart = events.length - 1;
+  while (lastStart > 0 && events[lastStart].is_chord && !events[lastStart].is_rest) lastStart -= 1;
+  return { first: events.slice(0, firstEnd), last: events.slice(lastStart) };
+}
 
 function isFirstVerseLyric(lyricEl: Element): boolean {
   const n = lyricEl.getAttribute("number");
@@ -1202,6 +1219,10 @@ function replaceWebMeasureInXml(
     throw new Error(`Mesure ${measureNumber} introuvable pour ${partId}.`);
   }
   const targetMeasure = measures[targetIdx];
+  // Liaisons de phrasé aux bords de la mesure avant édition (pour ne synchroniser que les changements).
+  const oldEdges = edgeOnsetGroups(parseWebMeasureFromXml(xml, partId, measureNumber).events);
+  const oldSlurOut = oldEdges.last.some((e) => !e.is_rest && e.slur_start);
+  const oldSlurIn = oldEdges.first.some((e) => !e.is_rest && e.slur_stop);
 
   const hasTuplet = events.some(
     (ev) =>
@@ -1451,7 +1472,7 @@ function replaceWebMeasureInXml(
       noteEl.appendChild(tm);
     }
 
-    const hasTieNotations = !ev.is_rest && (ev.tie_start || ev.tie_stop);
+    const hasTieNotations = !ev.is_rest && (ev.tie_start || ev.tie_stop || ev.slur_start || ev.slur_stop);
     const hasTupNotations = tupletStart.has(i) || tupletStop.has(i);
     if (hasTieNotations || hasTupNotations) {
       const notations = doc.createElement("notations");
@@ -1464,6 +1485,14 @@ function replaceWebMeasureInXml(
         const t = doc.createElement("tied");
         t.setAttribute("type", "start");
         notations.appendChild(t);
+      }
+      for (const kind of ["stop", "start"] as const) {
+        if (!ev.is_rest && (kind === "stop" ? ev.slur_stop : ev.slur_start)) {
+          const sl = doc.createElement("slur");
+          sl.setAttribute("type", kind);
+          sl.setAttribute("number", "1");
+          notations.appendChild(sl);
+        }
       }
       if (tupletStart.has(i)) {
         const tp = doc.createElement("tuplet");
@@ -1663,6 +1692,46 @@ function replaceWebMeasureInXml(
       );
       ensureTieTag(lastPrev, "start", shouldTie);
     }
+  }
+
+  // Liaisons de phrasé à cheval sur une barre : la mesure voisine ne suit que si l'édition a
+  // ajouté ou retiré la liaison du bord (les longues liaisons existantes restent intactes).
+  const ensureSlurTag = (noteEl: Element, type: "start" | "stop", enable: boolean) => {
+    let notations = noteEl.querySelector(":scope > notations");
+    const existing = notations
+      ? Array.from(notations.children).filter((c) => c.tagName === "slur" && c.getAttribute("type") === type)
+      : [];
+    if (enable && existing.length === 0) {
+      if (!notations) {
+        notations = doc.createElement("notations");
+        noteEl.appendChild(notations);
+      }
+      const sl = doc.createElement("slur");
+      sl.setAttribute("type", type);
+      sl.setAttribute("number", "1");
+      notations.appendChild(sl);
+    } else if (!enable && existing.length > 0) {
+      existing.forEach((e) => e.remove());
+      if (notations && notations.children.length === 0) notations.remove();
+    }
+  };
+  const isNote = (n: Element) => !n.querySelector(":scope > rest") && !n.querySelector(":scope > grace");
+  const newEdges = edgeOnsetGroups(events);
+  const newSlurOut = newEdges.last.some((e) => !e.is_rest && e.slur_start);
+  const newSlurIn = newEdges.first.some((e) => !e.is_rest && e.slur_stop);
+  if (newSlurOut !== oldSlurOut && nextMeasure) {
+    const firstNote = Array.from(nextMeasure.querySelectorAll(":scope > note")).find(isNote);
+    if (firstNote) ensureSlurTag(firstNote, "stop", newSlurOut);
+  }
+  if (newSlurIn !== oldSlurIn && prevMeasure) {
+    const notes = Array.from(prevMeasure.querySelectorAll(":scope > note")).filter(
+      (n) => !n.querySelector(":scope > grace"),
+    );
+    // Dernier groupe d'attaque : on remonte les notes d'accord jusqu'à la note principale.
+    let k = notes.length - 1;
+    while (k > 0 && notes[k].querySelector(":scope > chord")) k -= 1;
+    const lastNote = notes[k];
+    if (lastNote && isNote(lastNote)) ensureSlurTag(lastNote, "start", newSlurIn);
   }
 
   return new XMLSerializer().serializeToString(doc);

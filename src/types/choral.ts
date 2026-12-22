@@ -311,6 +311,9 @@ export interface EditableMeasureEvent {
   dots: number;
   tie_start: boolean;
   tie_stop: boolean;
+  /** Liaison de phrasé (entre notes différentes) qui part de / arrive sur cette note. */
+  slur_start?: boolean;
+  slur_stop?: boolean;
   tuplet_actual?: number | null;
   tuplet_normal?: number | null;
   /** Syllabe (couplet 1) sous forme imprimée : `Glo-` (le mot continue), `a_` (syllabe tenue), `men.`. */

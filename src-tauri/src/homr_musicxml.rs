@@ -2811,6 +2811,8 @@ pub fn extract_editable_measure_from_musicxml(
             dots,
             tie_start,
             tie_stop,
+            slur_start: has_slur_mark(n_xml, "start"),
+            slur_stop: has_slur_mark(n_xml, "stop"),
             tuplet_actual,
             tuplet_normal,
             lyric: if is_rest {
@@ -2829,6 +2831,21 @@ pub fn extract_editable_measure_from_musicxml(
         divisions,
         events,
     })
+}
+
+/// La note porte une liaison de phrasé `<slur ... type="start|stop">` (ordre des attributs libre).
+fn has_slur_mark(n_xml: &str, kind: &str) -> bool {
+    let want = format!("type=\"{kind}\"");
+    let mut rest = n_xml;
+    while let Some(i) = rest.find("<slur") {
+        let tag = &rest[i..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        if tag[..end].contains(&want) {
+            return true;
+        }
+        rest = &tag[end..];
+    }
+    false
 }
 
 /// Convertit une tranche de symboles `DecodedSymbol` (une mesure isolée reconnue par `homr`)
@@ -2903,6 +2920,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots: 0,
                 tie_start: false,
                 tie_stop: false,
+                slur_start: false,
+                slur_stop: false,
                 tuplet_actual: None,
                 tuplet_normal: None,
                 lyric: None,
@@ -2934,6 +2953,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 tuplet,
                 tie_start,
                 tie_stop,
+                slur_start,
+                slur_stop,
                 ..
             } => EditableMeasureEvent {
                 is_rest: false,
@@ -2946,6 +2967,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots,
                 tie_start,
                 tie_stop,
+                slur_start,
+                slur_stop,
                 tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
                 tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
                 lyric: None,
@@ -2967,6 +2990,8 @@ pub fn convert_decoded_symbols_to_editable_measure(
                 dots,
                 tie_start: false,
                 tie_stop: false,
+                slur_start: false,
+                slur_stop: false,
                 tuplet_actual: tuplet.map(|(a, _)| a.min(255) as u8),
                 tuplet_normal: tuplet.map(|(_, n)| n.min(255) as u8),
                 lyric: None,
@@ -3506,8 +3531,8 @@ fn replace_measure_in_musicxml_inner(
                 accidental_display,
                 accidental_cautionary,
                 beam: None,
-                slur_start: false,
-                slur_stop: false,
+                slur_start: ev.slur_start,
+                slur_stop: ev.slur_stop,
                 tie_start: ev.tie_start,
                 tie_stop: ev.tie_stop,
             });
@@ -3770,6 +3795,62 @@ fn replace_measure_in_musicxml_inner(
         }
     }
 
+    if sync_adjacent_ties {
+        out = sync_adjacent_slurs(out, part_id, measure_number, &ctx.events, new_events)?;
+    }
+
+    Ok(out)
+}
+
+/// Liaisons de phrasé à cheval sur une barre : quand l'édition ajoute ou retire la liaison qui
+/// part de la dernière note (ou arrive sur la première), la mesure voisine suit. Une liaison
+/// inchangée n'est jamais touchée (les longues liaisons reconnues sur la partition restent).
+fn sync_adjacent_slurs(
+    mut out: String,
+    part_id: &str,
+    measure_number: usize,
+    old_events: &[EditableMeasureEvent],
+    new_events: &[EditableMeasureEvent],
+) -> Result<String, String> {
+    fn group_has(events: &[EditableMeasureEvent], group: Option<(usize, usize)>, f: impl Fn(&EditableMeasureEvent) -> bool) -> bool {
+        group.is_some_and(|(s, e)| events[s..e].iter().any(|ev| !ev.is_rest && f(ev)))
+    }
+    fn first_note(events: &[EditableMeasureEvent], group: Option<(usize, usize)>) -> Option<usize> {
+        let (s, e) = group?;
+        (s..e).find(|&i| !events[i].is_rest)
+    }
+    let old_groups = editable_onset_groups(old_events);
+    let new_groups = editable_onset_groups(new_events);
+
+    // Départ depuis la dernière note de `M` -> arrivée sur la première note de `M+1`.
+    let old_out = group_has(old_events, old_groups.last().copied(), |e| e.slur_start);
+    let new_out = group_has(new_events, new_groups.last().copied(), |e| e.slur_start);
+    if old_out != new_out {
+        if let Ok(mut next) = extract_editable_measure_from_musicxml(&out, part_id, measure_number + 1) {
+            let groups = editable_onset_groups(&next.events);
+            if let Some(i) = first_note(&next.events, groups.first().copied()) {
+                if next.events[i].slur_stop != new_out {
+                    next.events[i].slur_stop = new_out;
+                    out = replace_measure_in_musicxml_inner(&out, part_id, measure_number + 1, &next.events, None, false)?;
+                }
+            }
+        }
+    }
+
+    // Arrivée sur la première note de `M` <- départ depuis la dernière note de `M-1`.
+    let old_in = group_has(old_events, old_groups.first().copied(), |e| e.slur_stop);
+    let new_in = group_has(new_events, new_groups.first().copied(), |e| e.slur_stop);
+    if old_in != new_in && measure_number > 1 {
+        if let Ok(mut prev) = extract_editable_measure_from_musicxml(&out, part_id, measure_number - 1) {
+            let groups = editable_onset_groups(&prev.events);
+            if let Some(i) = first_note(&prev.events, groups.last().copied()) {
+                if prev.events[i].slur_start != new_in {
+                    prev.events[i].slur_start = new_in;
+                    out = replace_measure_in_musicxml_inner(&out, part_id, measure_number - 1, &prev.events, None, false)?;
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -4034,6 +4115,8 @@ mod tests {
             dots: 0,
             tie_start: false,
             tie_stop: true,
+            slur_start: false,
+            slur_stop: false,
             tuplet_actual: None,
             tuplet_normal: None,
             lyric: None,
@@ -4154,6 +4237,8 @@ mod tests {
             dots: 0,
             tie_start: false,
             tie_stop: false,
+            slur_start: false,
+            slur_stop: false,
             tuplet_actual: Some(3),
             tuplet_normal: Some(2),
             lyric: None,
@@ -4169,6 +4254,8 @@ mod tests {
             dots: 1,
             tie_start: false,
             tie_stop: false,
+            slur_start: false,
+            slur_stop: false,
             tuplet_actual: None,
             tuplet_normal: None,
             lyric: None,
@@ -4225,6 +4312,8 @@ mod tests {
             dots: 0,
             tie_start: false,
             tie_stop: false,
+            slur_start: false,
+            slur_stop: false,
             tuplet_actual: None,
             tuplet_normal: None,
             lyric: None,
@@ -4494,5 +4583,53 @@ mod tests {
             xml.contains("<duration>144</duration><voice>1</voice><type>half</type><dot/>"),
             "Les blanches pointées (144 ticks) des mesures 2-3 doivent être préservées : {xml}"
         );
+    }
+}
+
+#[cfg(test)]
+mod slur_edit_tests {
+    use super::*;
+
+    const TWO_WHOLES: &str = r#"<?xml version="1.0"?><score-partwise version="3.1"><part-list><score-part id="P1"><part-name>B</part-name></score-part></part-list><part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>
+<note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note></measure>
+<measure number="2"><note><pitch><step>B</step><alter>-1</alter><octave>2</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type><notations><slur number="1" type="stop"/></notations></note></measure>
+<measure number="3"><note><pitch><step>A</step><octave>2</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note></measure>
+</part></score-partwise>"#;
+
+    #[test]
+    fn phrase_slur_across_barline_is_added_kept_and_removed() {
+        // L'arrivée de liaison existante (attributs dans l'ordre inverse) est bien lue.
+        let m2 = extract_editable_measure_from_musicxml(TWO_WHOLES, "P1", 2).unwrap();
+        assert!(m2.events[0].slur_stop);
+
+        // Liaison do -> si bémol ajoutée en mesure 1 : l'arrivée en mesure 2 est conservée.
+        let mut m1 = extract_editable_measure_from_musicxml(TWO_WHOLES, "P1", 1).unwrap();
+        m1.events[0].slur_start = true;
+        let out = replace_measure_in_musicxml(TWO_WHOLES, "P1", 1, &m1.events).unwrap();
+        assert_eq!(out.matches("<slur type=\"start\" number=\"1\"/>").count(), 1);
+        let m2 = extract_editable_measure_from_musicxml(&out, "P1", 2).unwrap();
+        assert!(m2.events[0].slur_stop);
+        assert!(!m2.events[0].tie_stop);
+
+        // Éditer la mesure 2 sans toucher aux liaisons ne les efface plus.
+        let mut m2e = m2.events.clone();
+        m2e[0].octave = 2;
+        let out2 = replace_measure_in_musicxml(&out, "P1", 2, &m2e).unwrap();
+        assert!(extract_editable_measure_from_musicxml(&out2, "P1", 2).unwrap().events[0].slur_stop);
+        assert!(extract_editable_measure_from_musicxml(&out2, "P1", 1).unwrap().events[0].slur_start);
+
+        // Nouvelle liaison sortante en mesure 2 : la mesure 3 reçoit l'arrivée.
+        m2e[0].slur_start = true;
+        let out3 = replace_measure_in_musicxml(&out2, "P1", 2, &m2e).unwrap();
+        assert!(extract_editable_measure_from_musicxml(&out3, "P1", 3).unwrap().events[0].slur_stop);
+
+        // Retrait de la liaison en mesure 1 : l'arrivée en mesure 2 disparaît aussi.
+        let mut m1b = extract_editable_measure_from_musicxml(&out3, "P1", 1).unwrap();
+        m1b.events[0].slur_start = false;
+        let out4 = replace_measure_in_musicxml(&out3, "P1", 1, &m1b.events).unwrap();
+        let m2b = extract_editable_measure_from_musicxml(&out4, "P1", 2).unwrap();
+        assert!(!m2b.events[0].slur_stop);
+        assert!(m2b.events[0].slur_start);
     }
 }

@@ -646,6 +646,34 @@ export function MeasureRepairModal({
     });
   }, []);
 
+  /** Liaison de phrasé vers la note suivante (hauteurs libres), dans la mesure ou vers la suivante. */
+  const toggleSlurStart = useCallback((idx: number) => {
+    setDraftEvents((prev) => {
+      const next = cloneEvents(prev);
+      const cur = next[idx];
+      if (!cur || cur.is_rest) return prev;
+      const enable = !cur.slur_start;
+      cur.slur_start = enable;
+      // Première note du groupe d'attaque suivant (on saute les notes d'accord).
+      let k = idx + 1;
+      while (k < next.length && next[k].is_chord && !next[k].is_rest) k += 1;
+      if (k < next.length && !next[k].is_rest) {
+        next[k].slur_stop = enable;
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSlurStop = useCallback((idx: number) => {
+    setDraftEvents((prev) => {
+      const next = cloneEvents(prev);
+      const cur = next[idx];
+      if (!cur || cur.is_rest) return prev;
+      cur.slur_stop = !cur.slur_stop;
+      return next;
+    });
+  }, []);
+
   const addEvent = useCallback(
     (
       isRest: boolean,
@@ -1494,6 +1522,22 @@ export function MeasureRepairModal({
                         />
                       )}
 
+                      {/* Liaison de phrasé sortante (au-dessus des notes) */}
+                      {ev.slur_start && (
+                        <path
+                          d={`M ${x + 4} ${cy - 10} Q ${x + slotSpacing * 0.5} ${cy - 26}, ${x + slotSpacing - 4} ${cy - 10}`}
+                          className="staff-tie-arc staff-slur-arc"
+                        />
+                      )}
+
+                      {/* Liaison de phrasé entrante depuis la mesure précédente */}
+                      {idx === 0 && ev.slur_stop && (
+                        <path
+                          d={`M ${x - 26} ${cy - 10} Q ${x - 15} ${cy - 20}, ${x - 4} ${cy - 10}`}
+                          className="staff-tie-arc staff-slur-arc"
+                        />
+                      )}
+
                       {/* Liaison entrante depuis la mesure précédente */}
                       {idx === 0 && ev.tie_stop && (
                         <path
@@ -1770,9 +1814,22 @@ export function MeasureRepairModal({
                         type="button"
                         className={`repair-mini-btn ${selectedEvent.tie_stop ? "active" : ""}`}
                         onClick={() => toggleTieStop(selectedIdx)}
-                        title="Lier depuis la dernière note de la mesure précédente"
+                        title="Liaison de prolongation depuis la dernière note de la mesure précédente (même note)"
                       >
                         ←⌒
+                      </button>
+                    )}
+
+                  {!selectedEvent.is_rest &&
+                    selectedIdx === 0 &&
+                    measureNumber > 1 && (
+                      <button
+                        type="button"
+                        className={`repair-mini-btn ${selectedEvent.slur_stop ? "active" : ""}`}
+                        onClick={() => toggleSlurStop(selectedIdx)}
+                        title="Liaison de phrasé depuis la dernière note de la mesure précédente"
+                      >
+                        ←⁀
                       </button>
                     )}
 
@@ -1783,11 +1840,26 @@ export function MeasureRepairModal({
                       onClick={() => toggleTieStart(selectedIdx)}
                       title={
                         selectedIdx === draftEvents.length - 1
-                          ? "Lier vers la première note de la mesure suivante"
-                          : "Lier à la note suivante"
+                          ? "Liaison de prolongation vers la première note de la mesure suivante (même note)"
+                          : "Liaison de prolongation vers la note suivante (même note)"
                       }
                     >
                       ⌒
+                    </button>
+                  )}
+
+                  {!selectedEvent.is_rest && (
+                    <button
+                      type="button"
+                      className={`repair-mini-btn ${selectedEvent.slur_start ? "active" : ""}`}
+                      onClick={() => toggleSlurStart(selectedIdx)}
+                      title={
+                        selectedIdx === draftEvents.length - 1
+                          ? "Liaison de phrasé vers la première note de la mesure suivante"
+                          : "Liaison de phrasé vers la note suivante"
+                      }
+                    >
+                      ⁀
                     </button>
                   )}
 
