@@ -32,6 +32,14 @@ description: >-
 
 - Toute modification de tempo (boutons `- / +`, glisser-déposer horizontal sur le champ BPM, saisie directe ou double-tap) met immédiatement à jour `override_bpm` dans les Books et déclenche une sauvegarde débouncée (`schedulePersistBpmForCurrentScore` / `flushPendingBpmSave`) dans `book.json` et dans le `.choral`, également vidée au changement de morceau et sur `beforeunload`.
 
+## Installeurs macOS / Windows (`.github/workflows/release.yml`)
+
+- `productName` = « What's The Part! » ; `identifier` **inchangé** (`fr.choralreader.app`) pour garder les données des utilisateurs (Books, voix, session WebView).
+- macOS : **Apple Silicon seulement** (`--target aarch64-apple-darwin`) — `ort` n'a pas de binaires précompilés pour `x86_64-apple-darwin`, donc pas d'universel. Signature ad hoc (`bundle.macOS.signingIdentity = "-"`), macOS 11+ ; premier lancement : *Confidentialité et sécurité > Ouvrir quand même*.
+- Windows : NSIS (installation utilisateur, français/anglais) + MSI, non signés (SmartScreen).
+- Workflow GitHub Actions : tag `v*` → tests (`npm test`, `cargo test --lib`) puis `tauri-action` → **brouillon de release** ; lancement manuel → installeurs en artefacts.
+- Local : `npm run tauri build -- --target aarch64-apple-darwin` ; le `.dmg` exige que le terminal puisse piloter le Finder (sinon « Délai dépassé pour un AppleEvent »).
+
 ## Checklist de montée de version & release
 
 1. Mettre à jour la version dans les 4 fichiers :

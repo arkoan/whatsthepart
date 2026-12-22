@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ChoralReader",
+  "productName": "What's The Part!",
   "version": "1.1.0",
   "identifier": "fr.choralreader.app",
   "build": {
@@ -38,6 +38,23 @@
     ],
     "resources": [
       "resources/soundfont/*"
-    ]
+    ],
+    "category": "Music",
+    "shortDescription": "Lecteur et répétiteur de partitions chorales",
+    "longDescription": "What's The Part! affiche vos partitions chorales, joue chaque pupitre séparément (En avant, Solo, Égal, Muet), importe les PDF et peut faire chanter les paroles.",
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "nsis": {
+        "languages": [
+          "French",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    }
   }
 }

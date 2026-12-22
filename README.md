@@ -23,6 +23,23 @@ Application multiplateforme **hors ligne et sans abonnement** conçue pour les c
 
 ---
 
+## Installation
+
+Les installeurs sont publiés dans les [releases GitHub](https://github.com/arkoan/whatsthepart/releases).
+
+- **macOS 11 ou plus récent, Mac Apple Silicon (M1 et suivants)** : ouvrir le `.dmg` et glisser *What's The Part!* dans Applications. L'application n'est pas signée par Apple : au premier lancement, macOS la bloque ; ouvrir *Réglages Système > Confidentialité et sécurité* et cliquer sur « Ouvrir quand même ».
+- **Windows 10/11** : lancer `…-setup.exe` (installation pour l'utilisateur, sans droits administrateur) ou le `.msi`. Si SmartScreen s'affiche : « Informations complémentaires » > « Exécuter quand même ».
+
+Les modèles de lecture des PDF, les voix du chant et les banques de sons sont téléchargés depuis l'application, à la demande.
+
+### Produire les installeurs
+
+- **Release** : pousser un tag `vX.Y.Z` ; le workflow `.github/workflows/release.yml` construit macOS (Apple Silicon) et Windows sur GitHub Actions et prépare un brouillon de release avec les installeurs.
+- **Essai depuis une branche** : onglet *Actions* > « Versions installables » > *Run workflow* ; les installeurs sont joints au run (artefacts).
+- **En local sur Mac** : `npm run tauri build -- --target aarch64-apple-darwin` → `src-tauri/target/aarch64-apple-darwin/release/bundle/` (`.app` et `.dmg` ; la création du `.dmg` demande au terminal l'autorisation de piloter le Finder).
+
+---
+
 ## Démarrage rapide
 
 ### Prérequis

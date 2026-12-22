@@ -1,0 +1,100 @@
+# Versions installables de What's The Part! pour macOS (Apple Silicon) et Windows.
+# (Pas de version Intel : le moteur ONNX Runtime n'est pas fourni précompilé pour x86_64-apple-darwin.)
+#
+# - Tag `vX.Y.Z` poussé : build des deux plateformes et brouillon de release GitHub avec les
+#   installeurs (.dmg, .msi, -setup.exe), à relire puis publier à la main.
+# - Lancement manuel (onglet Actions > « Versions installables » > Run workflow) sur n'importe
+#   quelle branche : mêmes builds, installeurs disponibles en artefacts du run (pas de release).
+#
+# Pas de signature Apple ni Windows : macOS demandera « Ouvrir quand même » au premier lancement,
+# Windows affichera l'avertissement SmartScreen (« Informations complémentaires » > « Exécuter »).
+
+name: Versions installables
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS (Apple Silicon)
+            platform: macos-latest
+            rust_targets: aarch64-apple-darwin
+            tauri_args: --target aarch64-apple-darwin
+          - label: Windows
+            platform: windows-latest
+            rust_targets: ""
+            tauri_args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Dépendances
+        run: npm ci
+
+      - name: Vérifications (interface et cœur natif)
+        run: |
+          npm test
+          cd src-tauri
+          cargo test --lib
+
+      - name: Build et release (tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "What's The Part! ${{ github.ref_name }}"
+          releaseBody: |
+            Installeurs macOS (Apple Silicon : M1 et plus récents) et Windows.
+
+            - **macOS** : ouvrir le .dmg et glisser l'application dans Applications. Au premier lancement, macOS bloque l'application (elle n'est pas signée par Apple) : Réglages Système > Confidentialité et sécurité > « Ouvrir quand même ».
+            - **Windows** : lancer le fichier -setup.exe (ou le .msi). Si SmartScreen s'affiche : « Informations complémentaires » > « Exécuter quand même ».
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.tauri_args }}
+
+      - name: Build (lancement manuel)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: tauri-apps/tauri-action@v0
+        with:
+          args: ${{ matrix.tauri_args }}
+
+      - name: Installeurs en artefacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: whats-the-part-${{ runner.os }}
+          path: |
+            src-tauri/target/**/release/bundle/dmg/*.dmg
+            src-tauri/target/**/release/bundle/msi/*.msi
+            src-tauri/target/**/release/bundle/nsis/*.exe
+          if-no-files-found: error
