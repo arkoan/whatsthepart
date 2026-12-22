@@ -23,6 +23,7 @@ import { loadSession, saveSession } from "./services/session";
 import { useTempoTap } from "./hooks/useTempoTap";
 import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
 import { SingingModal } from "./components/SingingModal";
+import { AppUpdateModal } from "./components/AppUpdateModal";
 import { WhatsThePartLogo } from "./components/WhatsThePartLogo";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
@@ -32,6 +33,7 @@ import {
 import { renderMusicXmlWithVerovio } from "./services/verovioEngine";
 import type {
   AppMenuAction,
+  AppUpdateInfo,
   BookItem,
   BookPayload,
   MeasureEntry,
@@ -132,6 +134,7 @@ export default function App() {
   /** Pistes chantées générées pour la partition ouverte (`null` = aucune). */
   const [singingManifest, setSingingManifest] = useState<SingingManifest | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
 
 
   // Références à jour pour la persistance automatique du tempo par morceau (sans boucle de rendu).
@@ -1455,6 +1458,37 @@ export default function App() {
     }
   };
 
+  // Mise à jour automatique : vérification discrète peu après le lancement (sans effet si les
+  // mises à jour ne sont pas prévues dans cette version ou hors ligne).
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void adapter
+        .appUpdateCheck()
+        .then((st) => {
+          if (st.update) setAppUpdate(st.update);
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearTimeout(id);
+  }, [adapter]);
+
+  const handleCheckUpdates = async () => {
+    try {
+      const st = await adapter.appUpdateCheck();
+      if (st.update) {
+        setAppUpdate(st.update);
+      } else if (!st.enabled) {
+        setStatusMessage(
+          `Version ${st.current_version} : les mises à jour automatiques ne sont pas disponibles dans cette version.`,
+        );
+      } else {
+        setStatusMessage(`What's The Part! est à jour (version ${st.current_version}).`);
+      }
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   // Écoute les actions du menu natif (Fichier, Book, Lecture).
   const menuHandlersRef = useRef<(action: AppMenuAction) => void>(() => {});
   menuHandlersRef.current = (action: AppMenuAction) => {
@@ -1500,6 +1534,9 @@ export default function App() {
         break;
       case "starting-chord":
         void handlePlayStartingChord();
+        break;
+      case "check-updates":
+        void handleCheckUpdates();
         break;
     }
   };
@@ -1780,6 +1817,10 @@ export default function App() {
         onSave={(values) => handleSaveBookProperties(values)}
         onExportBook={(bookId) => void handleExportBook(bookId)}
       />
+
+      {appUpdate && (
+        <AppUpdateModal adapter={adapter} update={appUpdate} onClose={() => setAppUpdate(null)} />
+      )}
 
       <SingingModal
         adapter={adapter}

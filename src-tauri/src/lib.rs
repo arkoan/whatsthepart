@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod audio;
 pub mod books;
 pub mod gdrive;
@@ -798,12 +799,15 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
     {
         let prefs_item =
             MenuItem::with_id(app, "preferences", "Préférences…", true, Some("CmdOrCtrl+,"))?;
+        let updates_item =
+            MenuItem::with_id(app, "check-updates", "Rechercher des mises à jour…", true, None::<&str>)?;
         let app_menu = Submenu::with_items(
             app,
             "What's The Part!",
             true,
             &[
                 &PredefinedMenuItem::about(app, Some("À propos de What's The Part!"), None)?,
+                &updates_item,
                 &PredefinedMenuItem::separator(app)?,
                 &prefs_item,
                 &book_props_item,
@@ -832,6 +836,12 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
 
     #[cfg(not(target_os = "macos"))]
     {
+        let help_menu = Submenu::with_items(
+            app,
+            "Aide",
+            true,
+            &[&MenuItem::with_id(app, "check-updates", "Rechercher des mises à jour…", true, None::<&str>)?],
+        )?;
         Menu::with_items(
             app,
             &[
@@ -840,6 +850,7 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
                 &edit_menu,
                 &playback_menu,
                 &window_menu,
+                &help_menu,
             ],
         )
     }
@@ -876,6 +887,8 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
+
+            app_update::register(app.handle())?;
 
             #[cfg(desktop)]
             {
@@ -945,6 +958,7 @@ pub fn run() {
                     | "play-pause"
                     | "restart"
                     | "starting-chord"
+                    | "check-updates"
             ) {
                 let _ = app.emit("menu-action", id);
             }
@@ -970,6 +984,8 @@ pub fn run() {
             list_sound_banks,
             select_sound_bank,
             import_sound_bank,
+            app_update::app_update_check,
+            app_update::app_update_install,
             singing_status,
             singing_download,
             singing_cancel,
@@ -993,5 +1009,5 @@ pub fn run() {
             gdrive_share_book,
         ])
         .run(tauri::generate_context!())
-        .expect("Erreur au démarrage de ChoralReader");
+        .expect("Erreur au démarrage de What's The Part!");
 }

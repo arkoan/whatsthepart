@@ -22,6 +22,7 @@ import type {
   PlaybackEvent,
   SingingManifest,
   SingingStatus,
+  AppUpdateStatus,
   SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
@@ -766,6 +767,17 @@ export class WebAdapter implements PlatformAdapter {
 
   async importSoundBank(): Promise<SoundBankState | null> {
     return null;
+  }
+
+  // Mise à jour : la version web se met à jour toute seule (service worker).
+  async appUpdateCheck(): Promise<AppUpdateStatus> {
+    return { enabled: false, current_version: "", update: null };
+  }
+
+  async appUpdateInstall(): Promise<void> {}
+
+  async onAppUpdateProgress(): Promise<() => void> {
+    return () => {};
   }
 
   // Chant de synthèse : application de bureau uniquement (modèles trop lourds pour le navigateur).

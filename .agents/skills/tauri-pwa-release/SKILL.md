@@ -40,6 +40,14 @@ description: >-
 - Workflow GitHub Actions : tag `v*` → tests (`npm test`, `cargo test --lib`) puis `tauri-action` → **brouillon de release** ; lancement manuel → installeurs en artefacts.
 - Local : `npm run tauri build -- --target aarch64-apple-darwin` ; le `.dmg` exige que le terminal puisse piloter le Finder (sinon « Délai dépassé pour un AppleEvent »).
 
+## Mise à jour automatique (`src-tauri/src/app_update.rs`, `AppUpdateModal`)
+
+- `tauri-plugin-updater` (bureau seulement) **enregistré uniquement si la config contient `plugins.updater`** : un build local / `tauri dev` n'en a pas (aucune clé requise), la vérification répond « pas de mise à jour ».
+- Le workflow génère `src-tauri/tauri.updater.json` (ignoré par git : `createUpdaterArtifacts`, `pubkey`, `endpoints`, Windows `passive`) et le passe en `--config` quand les variables `UPDATER_PUBKEY`, `UPDATER_ENDPOINT` et le secret `TAURI_SIGNING_PRIVATE_KEY` (+ `_PASSWORD`) existent ; `tauri-action` publie alors `.app.tar.gz` / `-setup.exe` + `.sig` et `latest.json`.
+- L'endpoint doit être **public** (dépôt privé : releases illisibles sans jeton → dépôt public ou serveur à part).
+- Interface : vérification 5 s après le lancement, menu *Rechercher des mises à jour…* (menu application sur macOS, *Aide* ailleurs), fenêtre « Nouvelle version disponible » (nouveautés, progression, redémarrage via `AppHandle::restart`).
+- Essai local : `npx tauri signer generate --ci -p … -w key` puis build avec `TAURI_SIGNING_PRIVATE_KEY`, `--config` contenant `dangerousInsecureTransportProtocol: true` et un `latest.json` servi en local (`darwin-aarch64`).
+
 ## Checklist de montée de version & release
 
 1. Mettre à jour la version dans les 4 fichiers :

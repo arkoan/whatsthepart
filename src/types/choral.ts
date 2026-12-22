@@ -101,7 +101,28 @@ export type AppMenuAction =
   | "preferences"
   | "play-pause"
   | "restart"
-  | "starting-chord";
+  | "starting-chord"
+  | "check-updates";
+
+/** Nouvelle version de l'application proposée par la mise à jour automatique. */
+export interface AppUpdateInfo {
+  version: string;
+  current_version: string;
+  /** Nouveautés de la version. */
+  notes: string | null;
+}
+
+export interface AppUpdateStatus {
+  /** Mises à jour automatiques prévues dans cette version de l'application. */
+  enabled: boolean;
+  current_version: string;
+  update: AppUpdateInfo | null;
+}
+
+export interface AppUpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
 
 export interface BookSummary {
   book_id: string;

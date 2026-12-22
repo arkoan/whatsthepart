@@ -25,6 +25,8 @@ import type {
   SingingProgress,
   SingingRequest,
   SingingStatus,
+  AppUpdateStatus,
+  AppUpdateProgress,
   SoundBankState,
   PlatformCapabilities,
   ProjectMeta,
@@ -228,6 +230,18 @@ export class TauriAdapter implements PlatformAdapter {
 
   async importSoundBank(path: string): Promise<SoundBankState | null> {
     return invoke<SoundBankState>("import_sound_bank", { path });
+  }
+
+  async appUpdateCheck(): Promise<AppUpdateStatus> {
+    return invoke<AppUpdateStatus>("app_update_check");
+  }
+
+  async appUpdateInstall(): Promise<void> {
+    await invoke("app_update_install");
+  }
+
+  async onAppUpdateProgress(listener: (event: AppUpdateProgress) => void): Promise<() => void> {
+    return listen<AppUpdateProgress>("app-update-progress", (evt) => listener(evt.payload));
   }
 
   async singingStatus(): Promise<SingingStatus | null> {

@@ -24,6 +24,8 @@ import type {
   SingingProgress,
   SingingRequest,
   SingingStatus,
+  AppUpdateStatus,
+  AppUpdateProgress,
   SoundBankState,
   ProjectMeta,
   ProjectPayload,
@@ -110,6 +112,13 @@ export interface PlatformAdapter {
   selectSoundBank(fileName: string | null): Promise<SoundBankState | null>;
   /** Ajoute une banque `.sf2` (chemin local) et l'active. */
   importSoundBank(path: string): Promise<SoundBankState | null>;
+
+  // Mise à jour automatique de l'application (bureau)
+  /** Version installée et nouvelle version disponible (`update = null` si à jour). */
+  appUpdateCheck(): Promise<AppUpdateStatus>;
+  /** Télécharge et installe la nouvelle version, puis relance l'application. */
+  appUpdateInstall(): Promise<void>;
+  onAppUpdateProgress(listener: (event: AppUpdateProgress) => void): Promise<() => void>;
 
   // Chant de synthèse (pistes chantées par pupitre, mixées en temps réel)
   /** Voix installées / à télécharger (`null` si la plateforme ne chante pas). */

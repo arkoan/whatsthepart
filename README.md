@@ -32,9 +32,12 @@ Les installeurs sont publiés dans les [releases GitHub](https://github.com/arko
 
 Les modèles de lecture des PDF, les voix du chant et les banques de sons sont téléchargés depuis l'application, à la demande.
 
+Les versions publiées se mettent à jour d'elles-mêmes : une fenêtre propose la nouvelle version au lancement (ou via *Rechercher des mises à jour…*), puis l'application redémarre.
+
 ### Produire les installeurs
 
 - **Release** : pousser un tag `vX.Y.Z` ; le workflow `.github/workflows/release.yml` construit macOS (Apple Silicon) et Windows sur GitHub Actions et prépare un brouillon de release avec les installeurs.
+- **Mise à jour automatique** : à activer une fois dans les réglages du dépôt GitHub (voir l'en-tête du workflow) — clé générée par `npx tauri signer generate -w ~/.tauri/whatsthepart.key`, clé publique et adresse du `latest.json` en variables, clé privée et mot de passe en secrets.
 - **Essai depuis une branche** : onglet *Actions* > « Versions installables » > *Run workflow* ; les installeurs sont joints au run (artefacts).
 - **En local sur Mac** : `npm run tauri build -- --target aarch64-apple-darwin` → `src-tauri/target/aarch64-apple-darwin/release/bundle/` (`.app` et `.dmg` ; la création du `.dmg` demande au terminal l'autorisation de piloter le Finder).
 

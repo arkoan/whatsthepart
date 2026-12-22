@@ -3656,3 +3656,33 @@ select {
     font-size: 0.7rem;
   }
 }
+
+/* Mise à jour de l'application */
+.app-update-modal {
+  max-width: 460px;
+}
+.app-update-notes {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  max-height: 200px;
+  overflow: auto;
+}
+.app-update-notes p {
+  margin: 4px 0 0;
+}
+.app-update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+}
+.app-update-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}

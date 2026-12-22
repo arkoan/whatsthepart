@@ -8,6 +8,16 @@
 #
 # Pas de signature Apple ni Windows : macOS demandera « Ouvrir quand même » au premier lancement,
 # Windows affichera l'avertissement SmartScreen (« Informations complémentaires » > « Exécuter »).
+#
+# Mise à jour automatique (facultative) : activée quand le dépôt définit
+#   - variables (Settings > Secrets and variables > Actions > Variables) :
+#       UPDATER_PUBKEY   = clé publique (contenu du fichier .key.pub de `tauri signer generate`)
+#       UPDATER_ENDPOINT = adresse publique du fichier latest.json, par exemple
+#                          https://github.com/<compte>/<dépôt>/releases/latest/download/latest.json
+#   - secrets : TAURI_SIGNING_PRIVATE_KEY (contenu du fichier .key) et
+#               TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
+# Les builds signent alors les mises à jour et la release reçoit latest.json. Sans ces réglages,
+# l'application est construite sans mise à jour automatique.
 
 name: Versions installables
 
@@ -65,11 +75,39 @@ jobs:
           cd src-tauri
           cargo test --lib
 
+      - name: Configuration de la mise à jour automatique
+        shell: bash
+        env:
+          UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+          UPDATER_ENDPOINT: ${{ vars.UPDATER_ENDPOINT }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ -n "$UPDATER_PUBKEY" ] && [ -n "$UPDATER_ENDPOINT" ] && [ "$HAS_KEY" = "true" ]; then
+            node -e '
+              const fs = require("fs");
+              fs.writeFileSync("src-tauri/tauri.updater.json", JSON.stringify({
+                bundle: { createUpdaterArtifacts: true },
+                plugins: { updater: {
+                  pubkey: process.env.UPDATER_PUBKEY.trim(),
+                  endpoints: [process.env.UPDATER_ENDPOINT.trim()],
+                  windows: { installMode: "passive" }
+                } }
+              }, null, 2));
+            '
+            echo "UPDATER_ARGS=--config src-tauri/tauri.updater.json" >> "$GITHUB_ENV"
+            echo "Mise à jour automatique activée."
+          else
+            echo "UPDATER_ARGS=" >> "$GITHUB_ENV"
+            echo "Mise à jour automatique non configurée : build sans mise à jour."
+          fi
+
       - name: Build et release (tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "What's The Part! ${{ github.ref_name }}"
@@ -80,13 +118,16 @@ jobs:
             - **Windows** : lancer le fichier -setup.exe (ou le .msi). Si SmartScreen s'affiche : « Informations complémentaires » > « Exécuter quand même ».
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} ${{ env.UPDATER_ARGS }}
 
       - name: Build (lancement manuel)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} ${{ env.UPDATER_ARGS }}
 
       - name: Installeurs en artefacts
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}

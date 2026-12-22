@@ -23,3 +23,6 @@ Thumbs.db
 # SoundFont large binaries (drop your .sf2 locally in src-tauri/resources/soundfont/)
 src-tauri/resources/soundfont/*.sf2
 src-tauri/resources/soundfont/*.sf3
+
+# Configuration de mise à jour générée par le workflow de release
+src-tauri/tauri.updater.json
