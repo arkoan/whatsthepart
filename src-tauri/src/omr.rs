@@ -2463,7 +2463,7 @@ pub fn build_omr_measure_map_from_pages(
     OmrMeasureMap { locations }
 }
 
-fn rasterize_single_page_number_from_pdf(
+pub(crate) fn rasterize_single_page_number_from_pdf(
     pdf_bytes: &[u8],
     page_number: usize,
     target_dpi: u32,
@@ -2495,6 +2495,41 @@ fn rasterize_single_page_number_from_pdf(
 /// Extrait du PDF original pour l'éditeur de mesure : la mesure visée est **encadrée** (et
 /// légèrement teintée) au milieu de son contexte — mesures voisines, portées du dessus et du
 /// dessous, paroles — au lieu d'être découpée au ras de la portée.
+/// Portée de la page correspondant à une mesure de la carte d'import : celle dont le haut est à
+/// l'ordonnée enregistrée. Si la détection de cette page l'a manquée (portée chargée de nuances,
+/// liaisons, lignes supplémentaires, surtout à basse résolution), elle est reconstituée d'après la
+/// carte et insérée à sa place, plutôt que de prendre la portée voisine (un autre pupitre).
+fn staff_index_for_location(
+    staves: &mut Vec<DetectedStaff>,
+    width: u32,
+    height: u32,
+    loc: &OmrMeasureLocation,
+) -> usize {
+    let h = (height as f32).max(1.0);
+    let nearest = staves
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, (s.y_top as f32 / h - loc.y_top_norm).abs()))
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let staff_h = (loc.y_bottom_norm - loc.y_top_norm).abs().max(0.004);
+    if let Some((i, d)) = nearest {
+        if d <= 0.4 * staff_h {
+            return i;
+        }
+    }
+    let y_top = (loc.y_top_norm * h).round().max(0.0) as u32;
+    let y_bottom = ((loc.y_bottom_norm * h).round() as u32).max(y_top + 8).min(height.saturating_sub(1));
+    let (x_min, x_max) = nearest
+        .and_then(|(i, _)| staves.get(i))
+        .map(|s| (s.x_min, s.x_max))
+        .unwrap_or((0, width.saturating_sub(1)));
+    let line_ys = (0..5).map(|k| y_top + (y_bottom - y_top) * k / 4).collect();
+    let rebuilt = DetectedStaff { x_min, x_max, y_top, y_bottom, line_ys };
+    let pos = staves.iter().position(|s| s.y_top > y_top).unwrap_or(staves.len());
+    staves.insert(pos, rebuilt);
+    pos
+}
+
 fn render_measure_crop_data_url(
     gray: &[u8],
     width: u32,
@@ -3032,22 +3067,14 @@ pub fn reanalyze_measure_in_project(
                     180,
                     settings.curved_scan_mode,
                 ) {
+                    let mut page_fast = page_fast;
                     if !page_fast.staves.is_empty() {
-                        let s_idx = page_fast
-                            .staves
-                            .iter()
-                            .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                let da = ((a.y_top as f32 / (page_fast.height as f32).max(1.0))
-                                    - loc.y_top_norm)
-                                    .abs();
-                                let db = ((b.y_top as f32 / (page_fast.height as f32).max(1.0))
-                                    - loc.y_top_norm)
-                                    .abs();
-                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
+                        let s_idx = staff_index_for_location(
+                            &mut page_fast.staves,
+                            page_fast.width,
+                            page_fast.height,
+                            &loc,
+                        );
                         let mx0 = (loc.x0_norm * page_fast.width as f32)
                             .round()
                             .clamp(0.0, (page_fast.width.saturating_sub(1)) as f32)
@@ -3188,29 +3215,8 @@ pub fn reanalyze_measure_in_project(
         return Ok(make_manual_only_result(warnings, Some(loc.page_number)));
     }
 
-    // Retrouve la portée correspondante (par indice si cohérent, sinon ordonnée normalisée la plus proche).
-    let staff_idx = if loc.staff_index < page500.staves.len()
-        && ((page500.staves[loc.staff_index].y_top as f32 / (page500.height as f32).max(1.0))
-            - loc.y_top_norm)
-            .abs()
-            <= 0.05
-    {
-        loc.staff_index
-    } else {
-        page500
-            .staves
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let da = ((a.y_top as f32 / (page500.height as f32).max(1.0)) - loc.y_top_norm)
-                    .abs();
-                let db = ((b.y_top as f32 / (page500.height as f32).max(1.0)) - loc.y_top_norm)
-                    .abs();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    };
+    // Retrouve la portée correspondante (ordonnée enregistrée à l'import).
+    let staff_idx = staff_index_for_location(&mut page500.staves, page500.width, page500.height, &loc);
     let staff = &page500.staves[staff_idx];
 
     // Détermine les bornes horizontales exactes `[mx0 .. mx1]` de la mesure à 500 DPI.
@@ -10281,6 +10287,69 @@ fn slugify(input: &str) -> String {
         "partition-pdf".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod staff_location_tests {
+    use super::*;
+
+    fn staff(y: u32) -> DetectedStaff {
+        DetectedStaff { x_min: 50, x_max: 950, y_top: y, y_bottom: y + 40, line_ys: vec![y, y + 10, y + 20, y + 30, y + 40] }
+    }
+
+    fn loc(y_top: f32, y_bottom: f32) -> OmrMeasureLocation {
+        OmrMeasureLocation {
+            part_id: "P1".into(),
+            measure_number: 14,
+            page_number: 3,
+            system_index: 1,
+            staff_index: 4,
+            measure_in_staff: 1,
+            total_measures_in_staff: 4,
+            x0_norm: 0.3,
+            x1_norm: 0.5,
+            y_top_norm: y_top,
+            y_bottom_norm: y_bottom,
+            clef: "clef_G2".into(),
+            key_fifths: 3,
+            time_beats: 4,
+            time_beat_type: 4,
+        }
+    }
+
+    /// Vérification manuelle sur une vraie partition : `CROP_PROBE_CHORAL=… CROP_PROBE_PART=P1
+    /// CROP_PROBE_MEASURE=14 CROP_PROBE_OUT=crop.png` (aperçu rapide de l'éditeur de mesure).
+    #[test]
+    #[ignore]
+    fn probe_quick_measure_crop() {
+        use base64::Engine;
+        let choral = std::path::PathBuf::from(std::env::var("CROP_PROBE_CHORAL").unwrap());
+        let part = std::env::var("CROP_PROBE_PART").unwrap();
+        let measure: usize = std::env::var("CROP_PROBE_MEASURE").unwrap().parse().unwrap();
+        let data_dir = std::env::temp_dir();
+        let opts = OmrReanalyzeOptions { skip_ai: true, ..Default::default() };
+        let r = reanalyze_measure_in_project(&choral, &data_dir, &part, measure, &opts).unwrap();
+        let url = r.crop_image_data_url.expect("aperçu");
+        let b64 = url.split(',').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        std::fs::write(std::env::var("CROP_PROBE_OUT").unwrap(), bytes).unwrap();
+    }
+
+    #[test]
+    fn missed_staff_is_rebuilt_instead_of_taking_the_next_part() {
+        // Page de 1000 px : sopranos (y 360) manqués par la détection, altos à 440 présents.
+        let mut staves = vec![staff(70), staff(140), staff(440), staff(510)];
+        let idx = staff_index_for_location(&mut staves, 1000, 1000, &loc(0.360, 0.400));
+        assert_eq!(idx, 2);
+        assert_eq!(staves.len(), 5);
+        assert_eq!((staves[2].y_top, staves[2].y_bottom), (360, 400));
+        assert_eq!(staves[3].y_top, 440, "les altos restent à leur place");
+
+        // Portée bien détectée : retrouvée telle quelle, rien n'est ajouté.
+        let mut staves = vec![staff(70), staff(362), staff(440)];
+        assert_eq!(staff_index_for_location(&mut staves, 1000, 1000, &loc(0.360, 0.400)), 1);
+        assert_eq!(staves.len(), 3);
     }
 }
 

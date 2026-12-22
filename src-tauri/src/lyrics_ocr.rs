@@ -671,6 +671,20 @@ impl LyricsOcr {
 mod scan_probe {
     use super::*;
 
+    /// Diagnostic manuel : portées repérées sur une page à une résolution donnée.
+    /// `STAFF_PROBE_PDF=… STAFF_PROBE_PAGE=3 STAFF_PROBE_DPI=180`
+    #[test]
+    #[ignore]
+    fn probe_page_staves() {
+        let pdf = std::fs::read(std::env::var("STAFF_PROBE_PDF").unwrap()).unwrap();
+        let page_no: usize = std::env::var("STAFF_PROBE_PAGE").unwrap().parse().unwrap();
+        let dpi: u32 = std::env::var("STAFF_PROBE_DPI").unwrap().parse().unwrap();
+        let page = crate::omr::rasterize_single_page_number_from_pdf(&pdf, page_no, dpi, false).unwrap();
+        for (i, s) in page.staves.iter().enumerate() {
+            println!("portée {i} : y {:.3}..{:.3}", s.y_top as f32 / page.height as f32, s.y_bottom as f32 / page.height as f32);
+        }
+    }
+
     /// Diagnostic manuel : `LYRICS_PROBE_PDF=… LYRICS_PROBE_MODELS=<dossier lyrics> LYRICS_PROBE_PAGE=3`.
     #[test]
     #[ignore]
