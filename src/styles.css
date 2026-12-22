@@ -3548,6 +3548,9 @@ select {
 .singing-options select {
   min-width: 150px;
 }
+.singing-speed-hint {
+  margin: 6px 0 0;
+}
 .singing-parts-preview li {
   display: flex;
   justify-content: space-between;

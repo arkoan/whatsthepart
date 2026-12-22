@@ -491,6 +491,9 @@ pub struct SingingRequest {
     #[serde(default)]
     pub language: Option<String>,
     pub parts: Vec<SingingPartRequest>,
+    /// Vitesse de génération : `fast` (défaut), `balanced` ou `eco`.
+    #[serde(default)]
+    pub speed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -591,85 +594,120 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
         }
     }
 
-    // Les pupitres sont chantés en parallèle, un fil de calcul chacun. Chaque pupitre charge sa
-    // propre copie de la voix (une voix ne peut chanter qu'une phrase à la fois). Les cœurs du
-    // processeur sont répartis selon la charge estimée : le calcul d'une phrase croît plus vite que
-    // sa longueur, donc un pupitre aux longues phrases tenues (souvent la basse) en reçoit davantage.
+    // Plusieurs pupitres sont chantés en même temps, selon la vitesse choisie et ce que la machine
+    // permet (cœurs, mémoire libre) : voir `plan_generation`. Chaque fil de calcul charge sa propre
+    // copie de la voix (une voix ne peut chanter qu'une phrase à la fois) et prend les pupitres du
+    // plus lourd au plus léger. Quand tous les pupitres sont chantés ensemble, les cœurs sont
+    // répartis selon la charge estimée : le calcul d'une phrase croît plus vite que sa longueur,
+    // donc un pupitre aux longues phrases tenues (souvent la basse) en reçoit davantage.
     let total_parts = parts.len().max(1);
+    let speed = GenerationSpeed::parse(req.speed.as_deref());
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let free_memory = available_memory_bytes();
+    let plan = plan_generation(speed, parts.len(), cores, free_memory);
+    eprintln!(
+        "[chant] vitesse {speed:?}, mémoire libre {}, {cores} cœurs : {} pupitre(s) à la fois sur {} cœurs",
+        free_memory.map_or("inconnue".to_string(), |m| format!("{:.1} Go", m as f64 / 1e9)),
+        plan.simultaneous,
+        plan.cores
+    );
     let phrases_per_part: Vec<Vec<singing::Phrase>> =
         parts.iter().map(|(_, notes)| singing::build_phrases(notes, &language, &dict)).collect();
-    let loads: Vec<f64> = phrases_per_part.iter().map(|ph| ph.iter().map(|x| phrase_load(x)).sum()).collect();
+    let loads: Vec<f64> = phrases_per_part.iter().map(|ph| ph.iter().map(phrase_load).sum()).collect();
     let total_load: f64 = loads.iter().sum::<f64>().max(1.0);
     let threads_per_part: Vec<usize> = loads
         .iter()
-        .map(|l| ((cores as f64 * l / total_load).round() as usize).clamp(2, 10))
+        .map(|l| {
+            if plan.simultaneous >= parts.len() {
+                ((plan.cores as f64 * l / total_load).round() as usize).clamp(1, 10)
+            } else {
+                (plan.cores / plan.simultaneous).clamp(2, 10)
+            }
+        })
         .collect();
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|&a, &b| loads[b].total_cmp(&loads[a]));
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     const STOPPED: &str = "Génération interrompue.";
     let (tx, rx) = std::sync::mpsc::channel::<(usize, f32, SingingProgress)>();
     let language_ref = &language;
     let out_ref = &out_dir;
     let stop_ref = &stop;
+    let (parts_ref, phrases_ref, threads_ref, order_ref, next_ref) = (&parts, &phrases_per_part, &threads_per_part, &order, &next);
 
-    let results: Vec<Result<SingingManifestPart, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = parts
-            .iter()
-            .enumerate()
-            .map(|(k, (p, _))| {
+    let results: Vec<Option<Result<SingingManifestPart, String>>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..plan.simultaneous)
+            .map(|_| {
                 let tx = tx.clone();
-                let phrases = &phrases_per_part[k];
-                let threads = threads_per_part[k];
-                scope.spawn(move || -> Result<SingingManifestPart, String> {
-                    let choice = voice_for_part(&p.label);
-                    let emit = |phase: &str, done: usize, total: usize, frac: f32| {
-                        let _ = tx.send((
-                            k,
-                            frac,
-                            SingingProgress {
-                                part_id: p.part_id.clone(),
-                                part_label: p.label.clone(),
-                                voice: choice.name.into(),
-                                phase: phase.into(),
-                                done,
-                                total,
-                                overall: 0.0,
-                                language: language_ref.clone(),
-                            },
-                        ));
-                    };
+                scope.spawn(move || -> Vec<(usize, Result<SingingManifestPart, String>)> {
+                    let mut done_parts = Vec::new();
+                    // Voix gardée d'un pupitre à l'autre quand elle est la même (sopranos puis altos).
+                    let mut loaded: Option<(&'static str, usize, Voicebank)> = None;
                     let stopped = || cancel.load(Ordering::Relaxed) || stop_ref.load(Ordering::Relaxed);
-                    let run = || -> Result<SingingManifestPart, String> {
-                        emit("load", 0, 0, 0.0);
-                        let mut vb = Voicebank::load_with_threads(&voices_dir(data_dir).join(choice.dir), choice.color, threads)?;
-                        vb.gender = 0.0;
-                        emit("lyrics", 0, 0, 0.02);
-                        let n_phr = phrases.len().max(1);
-                        let mut wave: Vec<f32> = Vec::new();
-                        for (i, ph) in phrases.iter().enumerate() {
-                            if stopped() {
-                                return Err(STOPPED.into());
-                            }
-                            emit("singing", i, n_phr, 0.05 + 0.85 * i as f32 / n_phr as f32);
-                            let w = vb.render_phrase(ph, language_ref, (20, 40, 10))?;
-                            singing::mix_phrase_into(&mut wave, ph, &w);
+                    loop {
+                        if stopped() {
+                            break;
                         }
-                        drop(vb);
-                        emit("room", n_phr, n_phr, 0.92);
-                        let mut track = add_room_reverb(&wave, 0.18);
-                        emit("level", n_phr, n_phr, 0.96);
-                        normalize_level(&mut track);
-                        emit("save", n_phr, n_phr, 0.98);
-                        let file = format!("{}.wav", sanitize(&p.part_id));
-                        singing::write_wav(&out_ref.join(&file), &track)?;
-                        emit("done", n_phr, n_phr, 1.0);
-                        Ok(SingingManifestPart { part_id: p.part_id.clone(), label: p.label.clone(), voice: choice.name.into(), file })
-                    };
-                    let r = run();
-                    if r.is_err() {
-                        stop_ref.store(true, Ordering::Relaxed);
+                        let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&k) = order_ref.get(slot) else { break };
+                        let (p, _) = &parts_ref[k];
+                        let phrases = &phrases_ref[k];
+                        let threads = threads_ref[k];
+                        let choice = voice_for_part(&p.label);
+                        let emit = |phase: &str, done: usize, total: usize, frac: f32| {
+                            let _ = tx.send((
+                                k,
+                                frac,
+                                SingingProgress {
+                                    part_id: p.part_id.clone(),
+                                    part_label: p.label.clone(),
+                                    voice: choice.name.into(),
+                                    phase: phase.into(),
+                                    done,
+                                    total,
+                                    overall: 0.0,
+                                    language: language_ref.clone(),
+                                },
+                            ));
+                        };
+                        let mut run = || -> Result<SingingManifestPart, String> {
+                            emit("load", 0, 0, 0.0);
+                            if !matches!(&loaded, Some((d, t, _)) if *d == choice.dir && *t == threads) {
+                                loaded = None; // libère la voix précédente avant d'en charger une autre
+                                let vb = Voicebank::load_with_threads(&voices_dir(data_dir).join(choice.dir), choice.color, threads)?;
+                                loaded = Some((choice.dir, threads, vb));
+                            }
+                            let vb = &mut loaded.as_mut().expect("voix chargée").2;
+                            vb.gender = 0.0;
+                            emit("lyrics", 0, 0, 0.02);
+                            let n_phr = phrases.len().max(1);
+                            let mut wave: Vec<f32> = Vec::new();
+                            for (i, ph) in phrases.iter().enumerate() {
+                                if stopped() {
+                                    return Err(STOPPED.into());
+                                }
+                                emit("singing", i, n_phr, 0.05 + 0.85 * i as f32 / n_phr as f32);
+                                let w = vb.render_phrase(ph, language_ref, (20, 40, 10))?;
+                                singing::mix_phrase_into(&mut wave, ph, &w);
+                            }
+                            emit("room", n_phr, n_phr, 0.92);
+                            let mut track = add_room_reverb(&wave, 0.18);
+                            emit("level", n_phr, n_phr, 0.96);
+                            normalize_level(&mut track);
+                            emit("save", n_phr, n_phr, 0.98);
+                            let file = format!("{}.wav", sanitize(&p.part_id));
+                            singing::write_wav(&out_ref.join(&file), &track)?;
+                            emit("done", n_phr, n_phr, 1.0);
+                            Ok(SingingManifestPart { part_id: p.part_id.clone(), label: p.label.clone(), voice: choice.name.into(), file })
+                        };
+                        let r = run();
+                        if r.is_err() {
+                            stop_ref.store(true, Ordering::Relaxed);
+                        }
+                        done_parts.push((k, r));
                     }
-                    r
+                    done_parts
                 })
             })
             .collect();
@@ -682,7 +720,21 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
             ev.overall = fracs.iter().sum::<f32>() / total_parts as f32;
             on_progress(ev);
         }
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Erreur inattendue pendant le chant.".into()))).collect()
+        let mut results: Vec<Option<Result<SingingManifestPart, String>>> = (0..parts.len()).map(|_| None).collect();
+        for w in workers {
+            match w.join() {
+                Ok(list) => {
+                    for (k, r) in list {
+                        results[k] = Some(r);
+                    }
+                }
+                Err(_) => {
+                    stop.store(true, Ordering::Relaxed);
+                    results.push(Some(Err("Erreur inattendue pendant le chant.".into())));
+                }
+            }
+        }
+        results
     });
 
     if cancel.load(Ordering::Relaxed) {
@@ -690,7 +742,7 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
     }
     let mut manifest_parts = Vec::new();
     let mut first_err: Option<String> = None;
-    for r in results {
+    for r in results.into_iter().flatten() {
         match r {
             Ok(m) => manifest_parts.push(m),
             Err(e) if e == STOPPED => {}
@@ -718,6 +770,112 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
     Ok(manifest)
 }
 
+/// Vitesse de génération choisie dans la fenêtre du chant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationSpeed {
+    /// Tout ce que la machine permet sans risque.
+    Fast,
+    /// Environ la moitié des cœurs : l'ordinateur reste fluide pendant la génération.
+    Balanced,
+    /// Un pupitre à la fois, peu de cœurs : machine modeste ou sur batterie.
+    Eco,
+}
+
+impl GenerationSpeed {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("balanced") => Self::Balanced,
+            Some("eco") => Self::Eco,
+            _ => Self::Fast,
+        }
+    }
+}
+
+/// Organisation d'une génération : pupitres chantés en même temps et cœurs utilisés en tout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationPlan {
+    pub simultaneous: usize,
+    pub cores: usize,
+}
+
+/// Mémoire estimée pour un pupitre en cours (voix chargée + calcul des longues phrases) : ~11 Go au
+/// pic pour 4 pupitres en même temps, dont une partie compressée sans gêne par le système.
+const MEMORY_PER_PART: u64 = 2_147_483_648; // 2 Gio
+/// Mémoire laissée au reste du système.
+const MEMORY_MARGIN: u64 = 536_870_912; // 0,5 Gio
+
+/// Nombre de pupitres chantés en même temps et cœurs utilisés, selon la vitesse choisie, le nombre
+/// de cœurs et la mémoire libre (`None` = inconnue : prudence, 2 pupitres au plus). Jamais plus de
+/// pupitres simultanés que la mémoire n'en permet, quelle que soit la vitesse ; au moins 2 cœurs
+/// par pupitre en cours. Chanter tous les pupitres ensemble, cœurs répartis selon la charge, est
+/// le plus rapide (aucun pupitre ne reste seul à la fin sur peu de cœurs) : c'est la règle dès que
+/// la mémoire le permet, y compris en Équilibrée qui ne fait que réduire le nombre de cœurs.
+pub fn plan_generation(speed: GenerationSpeed, n_parts: usize, cores: usize, available_memory: Option<u64>) -> GenerationPlan {
+    let n_parts = n_parts.max(1);
+    let cores = cores.max(1);
+    let memory_fit = match available_memory {
+        Some(m) => (m.saturating_sub(MEMORY_MARGIN) / MEMORY_PER_PART).max(1) as usize,
+        None => 2,
+    };
+    let budget = match speed {
+        GenerationSpeed::Fast => cores,
+        GenerationSpeed::Balanced => (cores / 2).max(2),
+        GenerationSpeed::Eco => (cores / 4).clamp(2, 4),
+    };
+    let by_cores = (budget / 2).max(1);
+    let simultaneous = match speed {
+        GenerationSpeed::Eco => 1,
+        _ => n_parts.min(memory_fit).min(by_cores),
+    };
+    GenerationPlan { simultaneous, cores: budget }
+}
+
+/// Mémoire disponible pour de nouveaux calculs (octets), si le système sait la donner.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // `mach_host_self` : suffisant ici, sans dépendance supplémentaire
+pub fn available_memory_bytes() -> Option<u64> {
+    unsafe {
+        let mut total: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = c"hw.memsize";
+        if libc::sysctlbyname(name.as_ptr(), &mut total as *mut u64 as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        if libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, &mut stats as *mut _ as libc::host_info64_t, &mut count) != 0 {
+            return None;
+        }
+        let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as u64;
+        // Comme le Moniteur d'activité : mémoire des applications + câblée + compressée.
+        let used = (stats.internal_page_count as u64).saturating_sub(stats.purgeable_count as u64)
+            + stats.wire_count as u64
+            + stats.compressor_page_count as u64;
+        Some(total.saturating_sub(used * page))
+    }
+}
+
+#[cfg(windows)]
+pub fn available_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st.ullAvailPhys)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn available_memory_bytes() -> Option<u64> {
+    let s = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
+pub fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
 /// Charge de calcul estimée d'une phrase (en trames) : un coût fixe par phrase, une part
 /// proportionnelle à sa longueur et une part qui croît avec le carré de sa longueur (sensible pour
 /// les très longues phrases tenues). Coefficients ajustés sur une génération chronométrée.
@@ -733,6 +891,38 @@ fn sanitize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_plan_follows_speed_cores_and_memory() {
+        const GB: u64 = 1_073_741_824;
+        let plan = |speed, n, cores, mem| plan_generation(speed, n, cores, mem);
+        // Grosse machine : tous les pupitres en même temps, tous les cœurs.
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 18, Some(16 * GB)), GenerationPlan { simultaneous: 4, cores: 18 });
+        // Équilibrée : moitié des cœurs, tous les pupitres ensemble.
+        assert_eq!(plan(GenerationSpeed::Balanced, 4, 18, Some(16 * GB)), GenerationPlan { simultaneous: 4, cores: 9 });
+        // Économe : un pupitre à la fois, peu de cœurs.
+        assert_eq!(plan(GenerationSpeed::Eco, 4, 18, Some(16 * GB)), GenerationPlan { simultaneous: 1, cores: 4 });
+        // La mémoire limite toujours, même en Rapide.
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 18, Some(6 * GB)).simultaneous, 2);
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 18, Some(2 * GB)).simultaneous, 1);
+        // Petite machine : au moins 2 cœurs par pupitre.
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 4, Some(16 * GB)), GenerationPlan { simultaneous: 2, cores: 4 });
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 8, Some(16 * GB)).simultaneous, 4);
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 18, Some(9 * GB)).simultaneous, 4);
+        // Mémoire inconnue : prudence.
+        assert_eq!(plan(GenerationSpeed::Fast, 4, 18, None).simultaneous, 2);
+        // Jamais plus que le nombre de pupitres.
+        assert_eq!(plan(GenerationSpeed::Fast, 1, 18, Some(16 * GB)).simultaneous, 1);
+        assert_eq!(GenerationSpeed::parse(None), GenerationSpeed::Fast);
+        assert_eq!(GenerationSpeed::parse(Some("eco")), GenerationSpeed::Eco);
+    }
+
+    #[test]
+    fn available_memory_is_plausible() {
+        if let Some(m) = available_memory_bytes() {
+            assert!(m > 64 * 1024 * 1024, "mémoire libre : {m}");
+        }
+    }
 
     #[test]
     fn sections_get_their_voice() {
@@ -805,7 +995,15 @@ mod bench {
                 Some(SingingPartRequest { label: singing::part_label(&xml, &id), part_id: id })
             })
             .collect();
-        let req = SingingRequest { musicxml: xml.clone(), bpm, transposition: 0, language: Some("auto".into()), parts };
+        let speed = std::env::var("SINGING_SPEED").ok();
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mem = available_memory_bytes();
+        println!(
+            "mémoire libre {:.1} Go, {cores} cœurs, plan {:?}",
+            mem.unwrap_or(0) as f64 / 1e9,
+            plan_generation(GenerationSpeed::parse(speed.as_deref()), parts.len(), cores, mem)
+        );
+        let req = SingingRequest { musicxml: xml.clone(), bpm, transposition: 0, language: Some("auto".into()), parts, speed };
         let dict = singing::load_cmudict(&dict_path(&data)).unwrap_or_default();
         for p in &req.parts {
             let notes = singing::extract_part_notes(&xml, &p.part_id, bpm, usize::MAX);

@@ -432,7 +432,11 @@ export interface SingingRequest {
   /** `auto`, `en` ou `fr`. */
   language: string;
   parts: SingingPartRequest[];
+  /** Vitesse de génération : `fast` (défaut), `balanced` ou `eco`. */
+  speed?: SingingSpeed;
 }
+
+export type SingingSpeed = "fast" | "balanced" | "eco";
 
 export interface SingingManifestPart {
   part_id: string;

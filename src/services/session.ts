@@ -28,6 +28,8 @@ export interface AppSession {
   sidebarOpen?: boolean;
   mixerCollapsed?: boolean;
   tempoFactor?: number;
+  /** Vitesse de génération du chant choisie en dernier. */
+  singingSpeed?: string;
   viewer?: ViewerSession;
 }
 

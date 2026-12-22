@@ -6,8 +6,33 @@ import type {
   SingingDownloadEvent,
   SingingManifest,
   SingingProgress,
+  SingingSpeed,
   SingingStatus,
 } from "../types/choral";
+import { loadSession, saveSession } from "../services/session";
+
+const SPEEDS: Array<{ id: SingingSpeed; label: string; hint: string }> = [
+  {
+    id: "fast",
+    label: "Rapide",
+    hint: "Toute la puissance de l'ordinateur : plusieurs pupitres sont chantés en même temps.",
+  },
+  {
+    id: "balanced",
+    label: "Équilibrée",
+    hint: "Environ la moitié de la puissance : l'ordinateur reste fluide si vous continuez à travailler.",
+  },
+  {
+    id: "eco",
+    label: "Économe",
+    hint: "Un pupitre à la fois, sans solliciter l'ordinateur : idéal sur batterie ou sur une machine modeste.",
+  },
+];
+
+function initialSpeed(): SingingSpeed {
+  const saved = loadSession().singingSpeed;
+  return SPEEDS.some((s) => s.id === saved) ? (saved as SingingSpeed) : "fast";
+}
 
 /**
  * Génération du chant : télécharge les voix si besoin, puis fait chanter chaque pupitre avec
@@ -71,6 +96,7 @@ export function SingingModal({
   const [status, setStatus] = useState<SingingStatus | null>(null);
   const [download, setDownload] = useState<Record<string, SingingDownloadEvent>>({});
   const [language, setLanguage] = useState<string>("auto");
+  const [speed, setSpeed] = useState<SingingSpeed>(initialSpeed);
   const [partStates, setPartStates] = useState<Record<string, PartState>>({});
   const [overall, setOverall] = useState(0);
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
@@ -157,6 +183,7 @@ export function SingingModal({
         transposition,
         language,
         parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label })),
+        speed,
       });
       onGenerated(m);
       setStage("done");
@@ -261,11 +288,31 @@ export function SingingModal({
                     <option value="fr">Français</option>
                   </select>
                 </label>
+                <label>
+                  <span>Vitesse de génération</span>
+                  <select
+                    value={speed}
+                    onChange={(e) => {
+                      const next = e.target.value as SingingSpeed;
+                      setSpeed(next);
+                      saveSession({ singingSpeed: next });
+                    }}
+                  >
+                    {SPEEDS.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <div>
                   <span>Tempo du chant</span>
                   <strong>♩ {bpm}</strong>
                 </div>
               </div>
+              <p className="muted-hint singing-speed-hint">
+                {SPEEDS.find((s) => s.id === speed)?.hint} La mémoire de l'ordinateur n'est jamais dépassée.
+              </p>
               <ul className="singing-parts-preview">
                 {singingParts.map((p) => (
                   <li key={p.part_id}>
