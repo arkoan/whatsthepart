@@ -324,7 +324,6 @@ fn voice_segments(atoms: &[&PartAtom]) -> Vec<LineSeg> {
                 if s.lyric.is_none() {
                     s.lyric = a.lyric.clone();
                 }
-                s.dur_q = s.dur_q.max(a.dur_q);
             }
             None => segs.push(LineSeg {
                 start_q: a.start_q,
@@ -394,8 +393,21 @@ pub fn extract_part_lines(xml: &str, part_id: &str, bpm: f64, max_measures: usiz
         }
         for (line, segs) in lines.iter_mut().zip([upper, lower]) {
             for (seg, midi) in segs {
-                let end_prev = line.last().map(|n: &SungNote| n.start_sec + n.dur_sec).unwrap_or(0.0);
                 let start = seg.start_q * sec;
+                // Une note d'accord plus longue que les suivantes (note tenue sous une mélodie) est
+                // coupée à l'attaque suivante : la ligne ne doit jamais se chevaucher, sinon tout
+                // ce qui suit serait chanté en retard.
+                while let Some(last) = line.last_mut() {
+                    if last.start_sec + last.dur_sec <= start + 1e-6 {
+                        break;
+                    }
+                    if start - last.start_sec > 1e-6 {
+                        last.dur_sec = start - last.start_sec;
+                        break;
+                    }
+                    line.pop();
+                }
+                let end_prev = line.last().map(|n: &SungNote| n.start_sec + n.dur_sec).unwrap_or(0.0);
                 if start > end_prev + 1e-6 {
                     line.push(SungNote { midi: None, start_sec: end_prev, dur_sec: start - end_prev, lyric: None });
                 }
@@ -1924,6 +1936,11 @@ mod tests {
                 0
             };
             println!("{id} : {} ligne(s), notes {:?}, notes différentes en haut {}", lines.len(), counts, differ);
+            let one_end = extract_part_notes(&xml, id, 60.0, usize::MAX).last().map(|n| n.start_sec + n.dur_sec).unwrap_or(0.0);
+            for l in &lines {
+                let overlaps = l.windows(2).filter(|w| w[0].start_sec + w[0].dur_sec > w[1].start_sec + 1e-6).count();
+                println!("   chevauchements {overlaps}, fin {:.2} (ligne seule {:.2})", l.last().map(|n| n.start_sec + n.dur_sec).unwrap_or(0.0), one_end);
+            }
         }
     }
 
@@ -1963,6 +1980,25 @@ mod tests {
         assert_eq!(pitches(&lines[1]), vec![65.0, 62.0]);
         assert_eq!(lines[1][0].lyric.as_ref().map(|l| l.0.as_str()), Some("do"));
         assert!((lines[0][1].start_sec - 1.0).abs() < 1e-9);
+
+        // Note d'accord tenue plus longtemps que la mélodie (la. puis sol sol la, avec un ré tenu
+        // toute la mesure) : coupée à l'attaque suivante, aucune ligne ne se chevauche et la
+        // mesure garde sa longueur.
+        let held = format!(
+            r#"<part id="P1"><measure number="1"><attributes><divisions>2</divisions></attributes>{}{}{}{}{}</measure><measure number="2">{}</measure></part>"#,
+            n("A", 4, 3, ""),
+            n("D", 4, 8, "<chord/>"),
+            n("G", 4, 1, ""),
+            n("G", 4, 2, ""),
+            n("A", 4, 2, ""),
+            n("C", 5, 8, ""),
+        );
+        for line in extract_part_lines(&held, "P1", 60.0, 10) {
+            assert!(line.windows(2).all(|w| w[0].start_sec + w[0].dur_sec <= w[1].start_sec + 1e-9));
+            let last = line.last().unwrap();
+            assert!((last.start_sec - 4.0).abs() < 1e-9, "{line:?}");
+            assert!((line[0].dur_sec - 1.5).abs() < 1e-9);
+        }
 
         // Une note à la fois : une seule ligne, comme avant.
         let single = format!(
