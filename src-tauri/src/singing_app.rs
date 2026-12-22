@@ -591,54 +591,119 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
         }
     }
 
+    // Les pupitres sont chantés en parallèle, un fil de calcul chacun. Chaque pupitre charge sa
+    // propre copie de la voix (une voix ne peut chanter qu'une phrase à la fois). Les cœurs du
+    // processeur sont répartis selon la charge estimée : le calcul d'une phrase croît plus vite que
+    // sa longueur, donc un pupitre aux longues phrases tenues (souvent la basse) en reçoit davantage.
     let total_parts = parts.len().max(1);
-    let mut cache: Vec<(&'static str, Voicebank)> = Vec::new();
-    let mut manifest_parts = Vec::new();
-    for (k, (p, notes)) in parts.iter().enumerate() {
-        let choice = voice_for_part(&p.label);
-        let base = k as f32 / total_parts as f32;
-        let emit = |phase: &str, done: usize, total: usize, frac: f32, cb: &mut dyn FnMut(SingingProgress)| {
-            cb(SingingProgress {
-                part_id: p.part_id.clone(),
-                part_label: p.label.clone(),
-                voice: choice.name.into(),
-                phase: phase.into(),
-                done,
-                total,
-                overall: base + frac / total_parts as f32,
-                language: language.clone(),
-            })
-        };
-        emit("load", 0, 0, 0.0, &mut on_progress);
-        let key_voice = choice.dir;
-        if !cache.iter().any(|(d, _)| *d == key_voice) {
-            let vb = Voicebank::load(&voices_dir(data_dir).join(choice.dir), choice.color)?;
-            cache.push((key_voice, vb));
-        }
-        let vb = &mut cache.iter_mut().find(|(d, _)| *d == key_voice).unwrap().1;
-        vb.gender = 0.0;
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let phrases_per_part: Vec<Vec<singing::Phrase>> =
+        parts.iter().map(|(_, notes)| singing::build_phrases(notes, &language, &dict)).collect();
+    let loads: Vec<f64> = phrases_per_part.iter().map(|ph| ph.iter().map(|x| phrase_load(x)).sum()).collect();
+    let total_load: f64 = loads.iter().sum::<f64>().max(1.0);
+    let threads_per_part: Vec<usize> = loads
+        .iter()
+        .map(|l| ((cores as f64 * l / total_load).round() as usize).clamp(2, 10))
+        .collect();
+    let stop = AtomicBool::new(false);
+    const STOPPED: &str = "Génération interrompue.";
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, f32, SingingProgress)>();
+    let language_ref = &language;
+    let out_ref = &out_dir;
+    let stop_ref = &stop;
 
-        emit("lyrics", 0, 0, 0.02, &mut on_progress);
-        let phrases = singing::build_phrases(notes, &language, &dict);
-        let n_phr = phrases.len().max(1);
-        let mut wave: Vec<f32> = Vec::new();
-        for (i, ph) in phrases.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Génération annulée.".into());
-            }
-            emit("singing", i, n_phr, 0.05 + 0.85 * i as f32 / n_phr as f32, &mut on_progress);
-            let w = vb.render_phrase(ph, &language, (20, 40, 10))?;
-            singing::mix_phrase_into(&mut wave, ph, &w);
+    let results: Vec<Result<SingingManifestPart, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(k, (p, _))| {
+                let tx = tx.clone();
+                let phrases = &phrases_per_part[k];
+                let threads = threads_per_part[k];
+                scope.spawn(move || -> Result<SingingManifestPart, String> {
+                    let choice = voice_for_part(&p.label);
+                    let emit = |phase: &str, done: usize, total: usize, frac: f32| {
+                        let _ = tx.send((
+                            k,
+                            frac,
+                            SingingProgress {
+                                part_id: p.part_id.clone(),
+                                part_label: p.label.clone(),
+                                voice: choice.name.into(),
+                                phase: phase.into(),
+                                done,
+                                total,
+                                overall: 0.0,
+                                language: language_ref.clone(),
+                            },
+                        ));
+                    };
+                    let stopped = || cancel.load(Ordering::Relaxed) || stop_ref.load(Ordering::Relaxed);
+                    let run = || -> Result<SingingManifestPart, String> {
+                        emit("load", 0, 0, 0.0);
+                        let mut vb = Voicebank::load_with_threads(&voices_dir(data_dir).join(choice.dir), choice.color, threads)?;
+                        vb.gender = 0.0;
+                        emit("lyrics", 0, 0, 0.02);
+                        let n_phr = phrases.len().max(1);
+                        let mut wave: Vec<f32> = Vec::new();
+                        for (i, ph) in phrases.iter().enumerate() {
+                            if stopped() {
+                                return Err(STOPPED.into());
+                            }
+                            emit("singing", i, n_phr, 0.05 + 0.85 * i as f32 / n_phr as f32);
+                            let w = vb.render_phrase(ph, language_ref, (20, 40, 10))?;
+                            singing::mix_phrase_into(&mut wave, ph, &w);
+                        }
+                        drop(vb);
+                        emit("room", n_phr, n_phr, 0.92);
+                        let mut track = add_room_reverb(&wave, 0.18);
+                        emit("level", n_phr, n_phr, 0.96);
+                        normalize_level(&mut track);
+                        emit("save", n_phr, n_phr, 0.98);
+                        let file = format!("{}.wav", sanitize(&p.part_id));
+                        singing::write_wav(&out_ref.join(&file), &track)?;
+                        emit("done", n_phr, n_phr, 1.0);
+                        Ok(SingingManifestPart { part_id: p.part_id.clone(), label: p.label.clone(), voice: choice.name.into(), file })
+                    };
+                    let r = run();
+                    if r.is_err() {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    r
+                })
+            })
+            .collect();
+        drop(tx);
+
+        // Avancement : relayé depuis ce fil (celui de l'appelant), moyenne des pupitres.
+        let mut fracs = vec![0.0f32; total_parts];
+        for (k, frac, mut ev) in rx {
+            fracs[k] = frac;
+            ev.overall = fracs.iter().sum::<f32>() / total_parts as f32;
+            on_progress(ev);
         }
-        emit("room", n_phr, n_phr, 0.92, &mut on_progress);
-        let mut track = add_room_reverb(&wave, 0.18);
-        emit("level", n_phr, n_phr, 0.96, &mut on_progress);
-        normalize_level(&mut track);
-        emit("save", n_phr, n_phr, 0.98, &mut on_progress);
-        let file = format!("{}.wav", sanitize(&p.part_id));
-        singing::write_wav(&out_dir.join(&file), &track)?;
-        manifest_parts.push(SingingManifestPart { part_id: p.part_id.clone(), label: p.label.clone(), voice: choice.name.into(), file });
-        emit("done", n_phr, n_phr, 1.0, &mut on_progress);
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Erreur inattendue pendant le chant.".into()))).collect()
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Génération annulée.".into());
+    }
+    let mut manifest_parts = Vec::new();
+    let mut first_err: Option<String> = None;
+    for r in results {
+        match r {
+            Ok(m) => manifest_parts.push(m),
+            Err(e) if e == STOPPED => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if manifest_parts.len() != parts.len() {
+        return Err(STOPPED.into());
     }
 
     let manifest = SingingManifest {
@@ -651,6 +716,14 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
     };
     fs::write(out_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(manifest)
+}
+
+/// Charge de calcul estimée d'une phrase (en trames) : un coût fixe par phrase, une part
+/// proportionnelle à sa longueur et une part qui croît avec le carré de sa longueur (sensible pour
+/// les très longues phrases tenues). Coefficients ajustés sur une génération chronométrée.
+fn phrase_load(ph: &singing::Phrase) -> f64 {
+    let frames = (ph.head_frames + ph.tail_frames + ph.syllables.iter().flat_map(|s| s.notes.iter().map(|n| n.1)).sum::<usize>()) as f64;
+    150.0 + frames + frames * frames / 8000.0
 }
 
 fn sanitize(s: &str) -> String {
@@ -733,6 +806,16 @@ mod bench {
             })
             .collect();
         let req = SingingRequest { musicxml: xml.clone(), bpm, transposition: 0, language: Some("auto".into()), parts };
+        let dict = singing::load_cmudict(&dict_path(&data)).unwrap_or_default();
+        for p in &req.parts {
+            let notes = singing::extract_part_notes(&xml, &p.part_id, bpm, usize::MAX);
+            let ph = singing::build_phrases(&notes, "en", &dict);
+            let lens: Vec<usize> = ph.iter().map(|x| x.head_frames + x.tail_frames + x.syllables.iter().flat_map(|s| s.notes.iter().map(|n| n.1)).sum::<usize>()).collect();
+            let sum: usize = lens.iter().sum();
+            let sq: f64 = lens.iter().map(|&l| (l as f64).powi(2)).sum();
+            let load: f64 = ph.iter().map(phrase_load).sum();
+            println!("{} : {} phrases, {} trames, max {}, somme carrés {:.2e}, charge {:.0}", p.label, lens.len(), sum, lens.iter().max().unwrap_or(&0), sq, load);
+        }
         let cancel = AtomicBool::new(false);
         let t = std::time::Instant::now();
         let mut last = String::new();
@@ -740,7 +823,7 @@ mod bench {
             let line = format!("{} [{}] {} {}/{}", p.part_label, p.voice, p.phase, p.done, p.total);
             if p.phase != "singing" || p.done % 20 == 0 {
                 if line != last {
-                    println!("{line}  ({:.0} %, langue {})", p.overall * 100.0, p.language);
+                    println!("{line}  ({:.0} %, langue {}) t={:.0}s", p.overall * 100.0, p.language, t.elapsed().as_secs_f32());
                     last = line;
                 }
             }

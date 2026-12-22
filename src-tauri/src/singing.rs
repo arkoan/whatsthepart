@@ -918,11 +918,11 @@ struct Stage {
 }
 
 impl Stage {
-    fn load(cfg: &DsConfig, model_key: &str, color: Option<&str>) -> Result<Self, String> {
+    fn load(cfg: &DsConfig, model_key: &str, color: Option<&str>, threads: usize) -> Result<Self, String> {
         Ok(Self {
             space: PhonemeSpace::load(cfg)?,
-            linguistic: load_session(&cfg.path("linguistic").ok_or("linguistic manquant")?)?,
-            model: load_session(&cfg.path(model_key).ok_or_else(|| format!("{model_key} manquant"))?)?,
+            linguistic: load_session(&cfg.path("linguistic").ok_or("linguistic manquant")?, threads)?,
+            model: load_session(&cfg.path(model_key).ok_or_else(|| format!("{model_key} manquant"))?, threads)?,
             emb: cfg.speaker_embedding(color)?,
         })
     }
@@ -980,9 +980,14 @@ fn read_json_map(p: &Path) -> Result<HashMap<String, i64>, String> {
     serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn load_session(p: &Path) -> Result<Session, String> {
+/// Nombre de cœurs par défaut pour une voix seule.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8)
+}
+
+fn load_session(p: &Path, threads: usize) -> Result<Session, String> {
     let env = crate::homr_onnx::get_ort_env()?;
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
+    let threads = threads.max(1);
     Session::builder(&env)
         .map_err(|e| e.to_string())?
         .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -1210,11 +1215,16 @@ fn resolve_vocoder(dir: &Path, root: &DsConfig) -> Result<PathBuf, String> {
 impl Voicebank {
     /// Charge la voix du dossier `dir` ; `color` choisit un timbre (« tiger_fresh », « canary_arc »).
     pub fn load(dir: &Path, color: Option<&str>) -> Result<Self, String> {
+        Self::load_with_threads(dir, color, default_threads())
+    }
+
+    /// Comme `load`, chaque calcul de la voix étant réparti sur `threads` cœurs.
+    pub fn load_with_threads(dir: &Path, color: Option<&str>, threads: usize) -> Result<Self, String> {
         let root = DsConfig::load(&dir.join("dsconfig.yaml"))?;
-        let dur = Stage::load(&DsConfig::load(&dir.join("dsdur/dsconfig.yaml"))?, "dur", color)?;
-        let pitch = Stage::load(&DsConfig::load(&dir.join("dspitch/dsconfig.yaml"))?, "pitch", color)?;
+        let dur = Stage::load(&DsConfig::load(&dir.join("dsdur/dsconfig.yaml"))?, "dur", color, threads)?;
+        let pitch = Stage::load(&DsConfig::load(&dir.join("dspitch/dsconfig.yaml"))?, "pitch", color, threads)?;
         let variance = match DsConfig::load(&dir.join("dsvariance/dsconfig.yaml")) {
-            Ok(cfg) => Some(Stage::load(&cfg, "variance", color)?),
+            Ok(cfg) => Some(Stage::load(&cfg, "variance", color, threads)?),
             Err(_) => None,
         };
         let emb_acoustic = root.speaker_embedding(color)?;
@@ -1226,8 +1236,8 @@ impl Voicebank {
             name,
             hidden: emb_acoustic.len() as i64,
             acoustic_space: PhonemeSpace::load(&root)?,
-            acoustic: load_session(&root.path("acoustic").ok_or("acoustic manquant")?)?,
-            vocoder: load_session(&resolve_vocoder(dir, &root)?)?,
+            acoustic: load_session(&root.path("acoustic").ok_or("acoustic manquant")?, threads)?,
+            vocoder: load_session(&resolve_vocoder(dir, &root)?, threads)?,
             max_depth: root.f32("max_depth").unwrap_or(1.0),
             emb_acoustic,
             dur,
