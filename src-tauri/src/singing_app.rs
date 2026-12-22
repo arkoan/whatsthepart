@@ -371,22 +371,60 @@ async fn install_resource(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceChoice {
+    /// Identifiant stable, choisi dans la fenêtre de génération.
+    pub id: &'static str,
     /// Dossier relatif à `voices/`.
     pub dir: &'static str,
     pub color: Option<&'static str>,
     pub name: &'static str,
 }
 
-/// Soprano / alto (et tout pupitre non reconnu) → CHiAKi ; ténor → TIGER ; baryton / basse → Canary.
+const fn voice(id: &'static str, dir: &'static str, color: Option<&'static str>, name: &'static str) -> VoiceChoice {
+    VoiceChoice { id, dir, color, name }
+}
+
+const TIGER: &str = "UFR-V1.0/TGM_TIGER";
+const CANARY: &str = "UFR-V1.0/TGM_Canary";
+
+/// Voix proposées dans la fenêtre de génération (même liste côté interface,
+/// `src/services/singingVoices.ts`) : CHiAKi (femme, sopranos / altos), les timbres de TIGER
+/// (homme, ténors) et de Canary (homme, barytons / basses). Le timbre « rap » de TIGER, parlé,
+/// n'est pas proposé.
+pub const VOICES: &[VoiceChoice] = &[
+    voice("chiaki", "Chiaki", None, "CHiAKi"),
+    voice("tiger_fresh", TIGER, Some("tiger_fresh"), "TIGER Fresh"),
+    voice("tiger_disco", TIGER, Some("tiger_disco"), "TIGER Disco"),
+    voice("tiger_electric", TIGER, Some("tiger_electric"), "TIGER Electric"),
+    voice("tiger_vinyl", TIGER, Some("tiger_vinyl"), "TIGER Vinyl"),
+    voice("tiger_mystic", TIGER, Some("tiger_mystic"), "TIGER Mystic"),
+    voice("tiger_glam", TIGER, Some("tiger_glam"), "TIGER Glam"),
+    voice("tiger_royal", TIGER, Some("tiger_royal"), "TIGER Royal"),
+    voice("canary_arc", CANARY, Some("canary_arc"), "Canary Arc"),
+    voice("canary_spark", CANARY, Some("canary_spark"), "Canary Spark"),
+    voice("canary_voltage", CANARY, Some("canary_voltage"), "Canary Voltage"),
+];
+
+pub fn voice_by_id(id: &str) -> Option<VoiceChoice> {
+    VOICES.iter().find(|v| v.id == id).cloned()
+}
+
+/// Voix par défaut d'un pupitre : soprano / alto (et tout pupitre non reconnu) → CHiAKi ;
+/// ténor → TIGER ; baryton / basse → Canary.
 pub fn voice_for_part(label: &str) -> VoiceChoice {
     let l = label.to_lowercase();
-    if ["ténor", "tenor", "tén", "ten."].iter().any(|k| l.contains(k)) {
-        VoiceChoice { dir: "UFR-V1.0/TGM_TIGER", color: Some("tiger_fresh"), name: "TIGER" }
+    let id = if ["ténor", "tenor", "tén", "ten."].iter().any(|k| l.contains(k)) {
+        "tiger_fresh"
     } else if ["baryton", "bariton", "basse", "bass"].iter().any(|k| l.contains(k)) {
-        VoiceChoice { dir: "UFR-V1.0/TGM_Canary", color: Some("canary_arc"), name: "Canary" }
+        "canary_arc"
     } else {
-        VoiceChoice { dir: "Chiaki", color: None, name: "CHiAKi" }
-    }
+        "chiaki"
+    };
+    voice_by_id(id).expect("voix par défaut au catalogue")
+}
+
+/// Voix choisie pour un pupitre, ou sa voix par défaut si aucune (ou une inconnue) n'est demandée.
+pub fn voice_for_request(part: &SingingPartRequest) -> VoiceChoice {
+    part.voice.as_deref().and_then(voice_by_id).unwrap_or_else(|| voice_for_part(&part.label))
 }
 
 /// Langue des paroles : anglais si la plupart des mots sont connus du dictionnaire anglais et
@@ -479,6 +517,9 @@ pub fn normalize_level(x: &mut [f32]) {
 pub struct SingingPartRequest {
     pub part_id: String,
     pub label: String,
+    /// Voix choisie (identifiant de `VOICES`) ; absente : voix par défaut du pupitre.
+    #[serde(default)]
+    pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,7 +695,7 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
                         let (p, _) = &parts_ref[k];
                         let phrases = &phrases_ref[k];
                         let threads = threads_ref[k];
-                        let choice = voice_for_part(&p.label);
+                        let choice = voice_for_request(p);
                         let emit = |phase: &str, done: usize, total: usize, frac: f32| {
                             let _ = tx.send((
                                 k,
@@ -673,10 +714,10 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
                         };
                         let mut run = || -> Result<SingingManifestPart, String> {
                             emit("load", 0, 0, 0.0);
-                            if !matches!(&loaded, Some((d, t, _)) if *d == choice.dir && *t == threads) {
+                            if !matches!(&loaded, Some((id, t, _)) if *id == choice.id && *t == threads) {
                                 loaded = None; // libère la voix précédente avant d'en charger une autre
                                 let vb = Voicebank::load_with_threads(&voices_dir(data_dir).join(choice.dir), choice.color, threads)?;
-                                loaded = Some((choice.dir, threads, vb));
+                                loaded = Some((choice.id, threads, vb));
                             }
                             let vb = &mut loaded.as_mut().expect("voix chargée").2;
                             vb.gender = 0.0;
@@ -926,12 +967,24 @@ mod tests {
 
     #[test]
     fn sections_get_their_voice() {
-        assert_eq!(voice_for_part("Soprano").name, "CHiAKi");
-        assert_eq!(voice_for_part("Alto 2").name, "CHiAKi");
-        assert_eq!(voice_for_part("Ténor").name, "TIGER");
-        assert_eq!(voice_for_part("Baryton").name, "Canary");
-        assert_eq!(voice_for_part("Bass").name, "Canary");
-        assert_eq!(voice_for_part("Soli").name, "CHiAKi");
+        assert_eq!(voice_for_part("Soprano").id, "chiaki");
+        assert_eq!(voice_for_part("Alto 2").id, "chiaki");
+        assert_eq!(voice_for_part("Ténor").id, "tiger_fresh");
+        assert_eq!(voice_for_part("Baryton").id, "canary_arc");
+        assert_eq!(voice_for_part("Bass").id, "canary_arc");
+        assert_eq!(voice_for_part("Soli").id, "chiaki");
+        // Voix choisie dans la fenêtre, sinon (absente ou inconnue) celle du pupitre.
+        let req = |label: &str, voice: Option<&str>| SingingPartRequest {
+            part_id: "P1".into(),
+            label: label.into(),
+            voice: voice.map(Into::into),
+        };
+        assert_eq!(voice_for_request(&req("Soprano", Some("canary_spark"))).color, Some("canary_spark"));
+        assert_eq!(voice_for_request(&req("Ténor", Some("inconnue"))).id, "tiger_fresh");
+        assert_eq!(voice_for_request(&req("Basse", None)).id, "canary_arc");
+        let mut ids: Vec<_> = VOICES.iter().map(|v| v.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), VOICES.len(), "identifiants uniques");
     }
 
     #[test]
@@ -992,7 +1045,7 @@ mod bench {
             .filter_map(|b| {
                 let i = b.find("id=\"")? + 4;
                 let id = b[i..i + b[i..].find('"')?].to_string();
-                Some(SingingPartRequest { label: singing::part_label(&xml, &id), part_id: id })
+                Some(SingingPartRequest { label: singing::part_label(&xml, &id), part_id: id, voice: None })
             })
             .collect();
         let speed = std::env::var("SINGING_SPEED").ok();

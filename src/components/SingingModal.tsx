@@ -10,6 +10,7 @@ import type {
   SingingStatus,
 } from "../types/choral";
 import { loadSession, saveSession } from "../services/session";
+import { SINGING_VOICES, defaultVoiceFor, voiceById } from "../services/singingVoices";
 
 const SPEEDS: Array<{ id: SingingSpeed; label: string; hint: string }> = [
   {
@@ -93,13 +94,6 @@ function formatDuration(ms: number): string {
   return m > 0 ? `${m} min ${String(sec).padStart(2, "0")} s` : `${sec} s`;
 }
 
-function voiceNameFor(label: string): string {
-  const l = label.toLowerCase();
-  if (["ténor", "tenor", "tén", "ten."].some((k) => l.includes(k))) return "TIGER";
-  if (["baryton", "bariton", "basse", "bass"].some((k) => l.includes(k))) return "Canary";
-  return "CHiAKi";
-}
-
 function formatSize(bytes: number): string {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1).replace(".", ",")} Go`;
   return `${Math.max(1, Math.round(bytes / 1e6))} Mo`;
@@ -127,6 +121,17 @@ export function SingingModal({
   const [download, setDownload] = useState<Record<string, SingingDownloadEvent>>({});
   const [language, setLanguage] = useState<string>("auto");
   const [speed, setSpeed] = useState<SingingSpeed>(initialSpeed);
+  // Voix choisie par nom de pupitre (« S. », « Ténor »…), gardée d'une partition à l'autre.
+  const [voiceChoices, setVoiceChoices] = useState<Record<string, string>>(() => loadSession().singingVoices ?? {});
+  const voiceFor = (label: string): string => {
+    const saved = voiceChoices[label];
+    return voiceById(saved) ? saved : defaultVoiceFor(label);
+  };
+  const chooseVoice = (label: string, id: string) => {
+    const next = { ...voiceChoices, [label]: id };
+    setVoiceChoices(next);
+    saveSession({ singingVoices: next });
+  };
   const [partStates, setPartStates] = useState<Record<string, PartState>>({});
   const [overall, setOverall] = useState(0);
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
@@ -233,7 +238,7 @@ export function SingingModal({
         bpm,
         transposition,
         language,
-        parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label })),
+        parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label, voice: voiceFor(p.label) })),
         speed,
       });
       onGenerated(m);
@@ -369,7 +374,22 @@ export function SingingModal({
                 {singingParts.map((p) => (
                   <li key={p.part_id}>
                     <span>{p.label}</span>
-                    <span className="muted-hint">voix {voiceNameFor(p.label)}</span>
+                    <select
+                      className="singing-voice-select"
+                      aria-label={`Voix pour ${p.label}`}
+                      value={voiceFor(p.label)}
+                      onChange={(e) => chooseVoice(p.label, e.target.value)}
+                    >
+                      {(["femme", "homme"] as const).map((g) => (
+                        <optgroup key={g} label={g === "femme" ? "Voix de femme" : "Voix d'homme"}>
+                          {SINGING_VOICES.filter((v) => v.gender === g).map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.name} — {v.range}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
                   </li>
                 ))}
               </ul>
@@ -405,7 +425,7 @@ export function SingingModal({
                     <li key={p.part_id}>
                       <div className="singing-track-head">
                         <strong>{p.label}</strong>
-                        <span className="muted-hint">voix {voiceNameFor(p.label)}</span>
+                        <span className="muted-hint">voix {voiceById(voiceFor(p.label))?.name}</span>
                         <span className="singing-track-time">
                           {pt ? formatDuration((pt.end ?? now) - pt.start) : "en attente"}
                         </span>

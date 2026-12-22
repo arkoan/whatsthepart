@@ -30,6 +30,8 @@ export interface AppSession {
   tempoFactor?: number;
   /** Vitesse de génération du chant choisie en dernier. */
   singingSpeed?: string;
+  /** Voix de chant choisie par nom de pupitre. */
+  singingVoices?: Record<string, string>;
   viewer?: ViewerSession;
 }
 

@@ -444,6 +444,8 @@ export interface SingingDownloadEvent {
 export interface SingingPartRequest {
   part_id: string;
   label: string;
+  /** Voix choisie (identifiant de `SINGING_VOICES`) ; absente : voix par défaut du pupitre. */
+  voice?: string;
 }
 
 export interface SingingRequest {
