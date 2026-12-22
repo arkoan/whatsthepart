@@ -188,6 +188,224 @@ pub fn extract_part_notes(xml: &str, part_id: &str, bpm: f64, max_measures: usiz
     notes
 }
 
+/// Note lue dans une portée, toutes voix confondues (accords compris), en noires.
+#[derive(Debug, Clone)]
+struct PartAtom {
+    measure: usize,
+    voice: String,
+    start_q: f64,
+    dur_q: f64,
+    midi: Option<f32>,
+    lyric: Option<(String, String)>,
+    tie_stop: bool,
+    chord: bool,
+}
+
+/// Lit toutes les notes d'une partie (toutes les voix et les notes d'accord). Renvoie aussi le
+/// début et la longueur de chaque mesure (en noires).
+fn part_atoms(xml: &str, part_id: &str, max_measures: usize) -> (Vec<PartAtom>, Vec<(f64, f64)>) {
+    let marker = format!("<part id=\"{part_id}\"");
+    let Some(pstart) = xml.find(&marker) else { return (Vec::new(), Vec::new()) };
+    let pend = xml[pstart..].find("</part>").map(|j| pstart + j).unwrap_or(xml.len());
+    let part = &xml[pstart..pend];
+    let mut divisions = 1.0f64;
+    let mut measure_start = 0.0f64;
+    let mut atoms = Vec::new();
+    let mut bounds = Vec::new();
+    for (mi, measure) in blocks(part, "measure").into_iter().enumerate() {
+        if mi >= max_measures {
+            break;
+        }
+        if let Some(d) = tag_text(measure, "divisions").and_then(|d| d.trim().parse::<f64>().ok()) {
+            divisions = d;
+        }
+        let mut cursor = 0.0f64;
+        let mut measure_len = 0.0f64;
+        let mut last_start = 0.0f64;
+        let mut pos = 0;
+        loop {
+            let next_note = measure[pos..].find("<note").map(|i| (pos + i, "note"));
+            let next_back = measure[pos..].find("<backup").map(|i| (pos + i, "backup"));
+            let next_fwd = measure[pos..].find("<forward").map(|i| (pos + i, "forward"));
+            let Some((at, kind)) = [next_note, next_back, next_fwd].into_iter().flatten().min_by_key(|(i, _)| *i) else {
+                break;
+            };
+            let close = format!("</{kind}>");
+            let Some(j) = measure[at..].find(&close) else { break };
+            let el = &measure[at..at + j + close.len()];
+            pos = at + j + close.len();
+            if kind == "note" && el.starts_with("<notehead") {
+                continue;
+            }
+            let dur_q = tag_text(el, "duration").and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0) / divisions;
+            match kind {
+                "backup" => cursor -= dur_q,
+                "forward" => {
+                    cursor += dur_q;
+                    measure_len = measure_len.max(cursor);
+                }
+                _ => {
+                    if el.contains("<grace") {
+                        continue;
+                    }
+                    let chord = el.contains("<chord");
+                    let start = if chord { last_start } else { cursor };
+                    let midi = if el.contains("<rest") {
+                        None
+                    } else {
+                        let step = tag_text(el, "step").and_then(step_semitone);
+                        let octave = tag_text(el, "octave").and_then(|o| o.trim().parse::<i32>().ok());
+                        let alter = tag_text(el, "alter").and_then(|a| a.trim().parse::<f32>().ok()).unwrap_or(0.0);
+                        match (step, octave) {
+                            (Some(s), Some(o)) => Some(((o + 1) * 12 + s) as f32 + alter),
+                            _ => None,
+                        }
+                    };
+                    let tie_stop = el.contains("<tie type=\"stop\"");
+                    let lyric = if midi.is_some() && !tie_stop {
+                        let lyrics = blocks(el, "lyric");
+                        let chosen = lyrics.iter().find(|l| l.contains("number=\"1\"")).or_else(|| lyrics.first());
+                        chosen.and_then(|l| {
+                            let text = tag_text(l, "text")?.trim().to_string();
+                            if text.is_empty() {
+                                return None;
+                            }
+                            let syl = tag_text(l, "syllabic").unwrap_or("single").trim().to_string();
+                            Some((xml_unescape(&text), syl))
+                        })
+                    } else {
+                        None
+                    };
+                    atoms.push(PartAtom {
+                        measure: mi,
+                        voice: tag_text(el, "voice").unwrap_or("1").trim().to_string(),
+                        start_q: measure_start + start,
+                        dur_q,
+                        midi,
+                        lyric,
+                        tie_stop,
+                        chord,
+                    });
+                    if !chord {
+                        last_start = cursor;
+                        cursor += dur_q;
+                        measure_len = measure_len.max(cursor);
+                    }
+                }
+            }
+        }
+        bounds.push((measure_start, measure_len));
+        measure_start += measure_len;
+    }
+    (atoms, bounds)
+}
+
+/// Note d'une ligne en cours de construction (en noires).
+#[derive(Debug, Clone)]
+struct LineSeg {
+    start_q: f64,
+    dur_q: f64,
+    top: f32,
+    bottom: f32,
+    lyric: Option<(String, String)>,
+    tie_stop: bool,
+}
+
+/// Notes chantées d'une voix dans une mesure : une par attaque, accord réduit à sa note la plus
+/// haute et la plus basse ; les silences ne sont pas gardés (ce sont les trous entre les notes).
+fn voice_segments(atoms: &[&PartAtom]) -> Vec<LineSeg> {
+    let mut segs: Vec<LineSeg> = Vec::new();
+    for a in atoms {
+        let Some(m) = a.midi else { continue };
+        match segs.iter_mut().find(|s| (s.start_q - a.start_q).abs() < 1e-6) {
+            Some(s) => {
+                s.top = s.top.max(m);
+                s.bottom = s.bottom.min(m);
+                if s.lyric.is_none() {
+                    s.lyric = a.lyric.clone();
+                }
+                s.dur_q = s.dur_q.max(a.dur_q);
+            }
+            None => segs.push(LineSeg {
+                start_q: a.start_q,
+                dur_q: a.dur_q,
+                top: m,
+                bottom: m,
+                lyric: a.lyric.clone(),
+                tie_stop: a.tie_stop,
+            }),
+        }
+    }
+    segs.sort_by(|a, b| a.start_q.total_cmp(&b.start_q));
+    segs
+}
+
+/// Une ligne : les notes de `primary`, et pendant ses silences celles de `secondary` qui y
+/// commencent (coupées au retour de `primary`) : là où un seul chanteur a une note, l'autre la
+/// chante aussi.
+fn merge_line(primary: &[LineSeg], secondary: &[LineSeg], upper: bool, measure_end: f64) -> Vec<(LineSeg, f32)> {
+    let pitch = |s: &LineSeg| if upper { s.top } else { s.bottom };
+    let mut out: Vec<(LineSeg, f32)> = primary.iter().map(|s| (s.clone(), pitch(s))).collect();
+    let covered = |t: f64| primary.iter().any(|p| t >= p.start_q - 1e-6 && t < p.start_q + p.dur_q - 1e-6);
+    for s in secondary {
+        if covered(s.start_q) {
+            continue;
+        }
+        let next_primary = primary.iter().map(|p| p.start_q).filter(|&t| t > s.start_q + 1e-6).fold(measure_end, f64::min);
+        let mut seg = s.clone();
+        seg.dur_q = seg.dur_q.min(next_primary - s.start_q).max(0.0);
+        if seg.dur_q > 1e-6 {
+            out.push((seg, pitch(s)));
+        }
+    }
+    out.sort_by(|a, b| a.0.start_q.total_cmp(&b.0.start_q));
+    out
+}
+
+/// Lignes chantées d'une partie. Une seule ligne si la portée ne porte qu'une note à la fois ;
+/// sinon (accords, deux voix) deux lignes : celle du haut et celle du bas. Là où la portée n'a
+/// qu'une note, les deux lignes la chantent. Une note de la ligne du bas sans parole reprend
+/// celle de la ligne du haut attaquée au même instant.
+pub fn extract_part_lines(xml: &str, part_id: &str, bpm: f64, max_measures: usize) -> Vec<Vec<SungNote>> {
+    let (atoms, bounds) = part_atoms(xml, part_id, max_measures);
+    let Some(main_voice) = atoms.iter().find(|a| !a.chord).map(|a| a.voice.clone()) else {
+        return vec![extract_part_notes(xml, part_id, bpm, max_measures)];
+    };
+    let second_voice = atoms.iter().find(|a| a.voice != main_voice && a.midi.is_some()).map(|a| a.voice.clone());
+    let doubled = atoms.iter().any(|a| a.chord && a.midi.is_some() && a.voice == main_voice)
+        || second_voice.is_some();
+    if !doubled {
+        return vec![extract_part_notes(xml, part_id, bpm, max_measures)];
+    }
+    let sec = 60.0 / bpm;
+    let mut lines: [Vec<SungNote>; 2] = [Vec::new(), Vec::new()];
+    for (mi, &(m_start, m_len)) in bounds.iter().enumerate() {
+        let m_end = m_start + m_len;
+        let of = |v: &str| -> Vec<&PartAtom> { atoms.iter().filter(|a| a.measure == mi && a.voice == v).collect() };
+        let a = voice_segments(&of(&main_voice));
+        let b = second_voice.as_deref().map(|v| voice_segments(&of(v))).filter(|b| !b.is_empty());
+        let b = b.unwrap_or_else(|| a.clone());
+        let upper = merge_line(&a, &b, true, m_end);
+        let mut lower = merge_line(&b, &a, false, m_end);
+        for (seg, _) in lower.iter_mut() {
+            if seg.lyric.is_none() && !seg.tie_stop {
+                seg.lyric = a.iter().find(|u| (u.start_q - seg.start_q).abs() < 1e-6).and_then(|u| u.lyric.clone());
+            }
+        }
+        for (line, segs) in lines.iter_mut().zip([upper, lower]) {
+            for (seg, midi) in segs {
+                let end_prev = line.last().map(|n: &SungNote| n.start_sec + n.dur_sec).unwrap_or(0.0);
+                let start = seg.start_q * sec;
+                if start > end_prev + 1e-6 {
+                    line.push(SungNote { midi: None, start_sec: end_prev, dur_sec: start - end_prev, lyric: None });
+                }
+                line.push(SungNote { midi: Some(midi), start_sec: start, dur_sec: seg.dur_q * sec, lyric: seg.lyric });
+            }
+        }
+    }
+    lines.into_iter().collect()
+}
+
 fn xml_unescape(s: &str) -> String {
     s.replace("&apos;", "'")
         .replace("&quot;", "\"")
@@ -1690,6 +1908,69 @@ mod tests {
         assert_eq!(g2p_en_syllables(&s(&["lo", "ve"]), &d), vec![s(&["l", "ah", "v"]), Vec::<String>::new()]);
         // « changin' » → prononciation de « changing » avec « n » final.
         assert_eq!(g2p_en_syllables(&s(&["chan", "gin'"]), &d), vec![s(&["ch", "ey"]), s(&["n", "jh", "ih", "n"])]);
+    }
+
+    /// Diagnostic manuel : lignes chantées de chaque pupitre d'un MusicXML (`DIVISI_XML=…`).
+    #[test]
+    #[ignore]
+    fn probe_divisi_lines() {
+        let xml = std::fs::read_to_string(std::env::var("DIVISI_XML").unwrap()).unwrap();
+        for id in ["P1", "P2", "P3", "P4", "P5"] {
+            let lines = extract_part_lines(&xml, id, 60.0, usize::MAX);
+            let counts: Vec<usize> = lines.iter().map(|l| l.iter().filter(|n| n.midi.is_some()).count()).collect();
+            let differ = if lines.len() == 2 {
+                lines[0].iter().filter(|a| a.midi.is_some() && !lines[1].iter().any(|b| b.midi == a.midi && (b.start_sec - a.start_sec).abs() < 1e-6)).count()
+            } else {
+                0
+            };
+            println!("{id} : {} ligne(s), notes {:?}, notes différentes en haut {}", lines.len(), counts, differ);
+        }
+    }
+
+    #[test]
+    fn divisi_part_is_sung_as_two_lines() {
+        let n = |step: &str, oct: u8, dur: u8, extra: &str| {
+            format!("<note>{extra}<pitch><step>{step}</step><octave>{oct}</octave></pitch><duration>{dur}</duration><voice>1</voice></note>")
+        };
+        let lyr = |t: &str| format!("<lyric number=\"1\"><syllabic>single</syllabic><text>{t}</text></lyric>");
+        // Accord do-mi (« la ») puis sol seul (« li ») : deux lignes, le sol chanté par les deux.
+        let chord = format!(
+            r#"<part id="P1"><measure number="1"><attributes><divisions>1</divisions></attributes>{}{}{}</measure></part>"#,
+            n("C", 5, 1, "").replace("</note>", &format!("{}</note>", lyr("la"))),
+            n("E", 5, 1, "<chord/>"),
+            n("G", 4, 1, "").replace("</note>", &format!("{}</note>", lyr("li"))),
+        );
+        let lines = extract_part_lines(&chord, "P1", 60.0, 10);
+        assert_eq!(lines.len(), 2);
+        let pitches = |l: &Vec<SungNote>| l.iter().filter_map(|x| x.midi).collect::<Vec<_>>();
+        assert_eq!(pitches(&lines[0]), vec![76.0, 67.0]);
+        assert_eq!(pitches(&lines[1]), vec![72.0, 67.0]);
+        assert_eq!(lines[1][0].lyric.as_ref().map(|l| l.0.as_str()), Some("la"));
+
+        // Deux voix : la (« do ») puis silence en voix 1 ; fa puis ré en voix 2. La voix 1 reprend
+        // le ré pendant son silence ; le fa de la voix 2 prend la parole « do ».
+        let v2 = |step: &str, oct: u8| {
+            format!("<note><pitch><step>{step}</step><octave>{oct}</octave></pitch><duration>1</duration><voice>2</voice></note>")
+        };
+        let two = format!(
+            r#"<part id="P1"><measure number="1"><attributes><divisions>1</divisions></attributes>{}<note><rest/><duration>1</duration><voice>1</voice></note><backup><duration>2</duration></backup>{}{}</measure></part>"#,
+            n("A", 4, 1, "").replace("</note>", &format!("{}</note>", lyr("do"))),
+            v2("F", 4),
+            v2("D", 4),
+        );
+        let lines = extract_part_lines(&two, "P1", 60.0, 10);
+        assert_eq!(pitches(&lines[0]), vec![69.0, 62.0]);
+        assert_eq!(pitches(&lines[1]), vec![65.0, 62.0]);
+        assert_eq!(lines[1][0].lyric.as_ref().map(|l| l.0.as_str()), Some("do"));
+        assert!((lines[0][1].start_sec - 1.0).abs() < 1e-9);
+
+        // Une note à la fois : une seule ligne, comme avant.
+        let single = format!(
+            r#"<part id="P1"><measure number="1"><attributes><divisions>1</divisions></attributes>{}{}</measure></part>"#,
+            n("C", 5, 1, ""),
+            n("D", 5, 1, ""),
+        );
+        assert_eq!(extract_part_lines(&single, "P1", 60.0, 10).len(), 1);
     }
 
     #[test]

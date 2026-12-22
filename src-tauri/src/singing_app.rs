@@ -610,6 +610,22 @@ pub fn load_render_tracks(data_dir: &Path, manifest: &SingingManifest) -> Result
         .collect()
 }
 
+/// Mixe les lignes d'un pupitre en divisi : chacune à moitié volume (une seule : inchangée).
+fn mix_lines(mut waves: Vec<Vec<f32>>) -> Vec<f32> {
+    if waves.len() <= 1 {
+        return waves.pop().unwrap_or_default();
+    }
+    let gain = 1.0 / waves.len() as f32;
+    let len = waves.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = vec![0.0f32; len];
+    for w in &waves {
+        for (o, x) in out.iter_mut().zip(w) {
+            *o += x * gain;
+        }
+    }
+    out
+}
+
 /// Génère toutes les pistes chantées. `on_progress` est appelé à chaque étape ; `cancel` est
 /// vérifié entre deux phrases.
 pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut on_progress: impl FnMut(SingingProgress)) -> Result<SingingManifest, String> {
@@ -630,31 +646,35 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
     let _ = fs::remove_dir_all(&out_dir);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    // Notes de chaque pupitre (transposées) et langue.
-    let mut parts: Vec<(SingingPartRequest, Vec<singing::SungNote>)> = req
+    // Lignes de chaque pupitre (transposées) et langue : une ligne, ou deux quand la portée est
+    // en divisi (accords, deux voix), chantées séparément puis mixées à moitié volume chacune.
+    let mut parts: Vec<(SingingPartRequest, Vec<Vec<singing::SungNote>>)> = req
         .parts
         .iter()
         .map(|p| {
-            let mut notes = singing::extract_part_notes(&req.musicxml, &p.part_id, req.bpm, usize::MAX);
-            for n in notes.iter_mut() {
+            let mut lines = singing::extract_part_lines(&req.musicxml, &p.part_id, req.bpm, usize::MAX);
+            for n in lines.iter_mut().flatten() {
                 if let Some(m) = n.midi.as_mut() {
                     *m += req.transposition as f32;
                 }
             }
-            (p.clone(), notes)
+            (p.clone(), lines)
         })
-        .filter(|(_, notes)| notes.iter().any(|n| n.midi.is_some()))
+        .filter(|(_, lines)| lines.iter().flatten().any(|n| n.midi.is_some()))
         .collect();
     let language = match req.language.as_deref() {
         Some("en") => "en",
         Some("fr") => "fr",
         _ => {
-            let words: Vec<String> = parts.iter().flat_map(|(_, n)| n.iter().filter_map(|x| x.lyric.as_ref().map(|l| l.0.clone()))).collect();
+            let words: Vec<String> = parts
+                .iter()
+                .flat_map(|(_, lines)| lines[0].iter().filter_map(|x| x.lyric.as_ref().map(|l| l.0.clone())))
+                .collect();
             detect_language(&words, &dict)
         }
     }
     .to_string();
-    for (_, notes) in parts.iter_mut() {
+    for notes in parts.iter_mut().flat_map(|(_, lines)| lines.iter_mut()) {
         if notes.iter().all(|n| n.lyric.is_none()) {
             let syl = if language == "en" { "loo" } else { "lou" };
             for n in notes.iter_mut().filter(|n| n.midi.is_some()) {
@@ -680,9 +700,19 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
         plan.simultaneous,
         plan.cores
     );
-    let phrases_per_part: Vec<Vec<singing::Phrase>> =
-        parts.iter().map(|(_, notes)| singing::build_phrases(notes, &language, &dict)).collect();
-    let loads: Vec<f64> = phrases_per_part.iter().map(|ph| ph.iter().map(phrase_load).sum()).collect();
+    // Phrases de chaque pupitre, avec l'indice de leur ligne.
+    let phrases_per_part: Vec<Vec<(usize, singing::Phrase)>> = parts
+        .iter()
+        .map(|(_, lines)| {
+            lines
+                .iter()
+                .enumerate()
+                .flat_map(|(li, notes)| singing::build_phrases(notes, &language, &dict).into_iter().map(move |ph| (li, ph)))
+                .collect()
+        })
+        .collect();
+    let lines_per_part: Vec<usize> = parts.iter().map(|(_, lines)| lines.len()).collect();
+    let loads: Vec<f64> = phrases_per_part.iter().map(|ph| ph.iter().map(|(_, p)| phrase_load(p)).sum()).collect();
     let total_load: f64 = loads.iter().sum::<f64>().max(1.0);
     let threads_per_part: Vec<usize> = loads
         .iter()
@@ -704,6 +734,7 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
     let out_ref = &out_dir;
     let stop_ref = &stop;
     let (parts_ref, phrases_ref, threads_ref, order_ref, next_ref) = (&parts, &phrases_per_part, &threads_per_part, &order, &next);
+    let lines_ref = &lines_per_part;
 
     let results: Vec<Option<Result<SingingManifestPart, String>>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..plan.simultaneous)
@@ -751,15 +782,16 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
                             vb.gender = 0.0;
                             emit("lyrics", 0, 0, 0.02);
                             let n_phr = phrases.len().max(1);
-                            let mut wave: Vec<f32> = Vec::new();
-                            for (i, ph) in phrases.iter().enumerate() {
+                            let mut waves: Vec<Vec<f32>> = vec![Vec::new(); lines_ref[k].max(1)];
+                            for (i, (li, ph)) in phrases.iter().enumerate() {
                                 if stopped() {
                                     return Err(STOPPED.into());
                                 }
                                 emit("singing", i, n_phr, 0.05 + 0.85 * i as f32 / n_phr as f32);
                                 let w = vb.render_phrase(ph, language_ref, (20, 40, 10))?;
-                                singing::mix_phrase_into(&mut wave, ph, &w);
+                                singing::mix_phrase_into(&mut waves[*li], ph, &w);
                             }
+                            let wave = mix_lines(waves);
                             emit("room", n_phr, n_phr, 0.92);
                             let mut track = add_room_reverb(&wave, 0.18);
                             emit("level", n_phr, n_phr, 0.96);
@@ -960,6 +992,13 @@ fn sanitize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divisi_lines_are_mixed_at_half_volume() {
+        assert_eq!(mix_lines(vec![vec![0.4, 0.2]]), vec![0.4, 0.2]);
+        // Deux lignes : moitié chacune, la plus courte complétée par du silence.
+        assert_eq!(mix_lines(vec![vec![0.4, 0.2], vec![0.2, 0.2, 0.6]]), vec![0.3, 0.2, 0.3]);
+    }
 
     #[test]
     fn generation_plan_follows_speed_cores_and_memory() {
