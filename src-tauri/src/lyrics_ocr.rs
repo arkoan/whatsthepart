@@ -181,7 +181,7 @@ fn row_text_ink(gray: &[u8], w: u32, y: u32, x0: u32, x1: u32, max_run: u32) -> 
     total
 }
 
-/// Repère la 1re ligne de texte sous la portée (une seule ligne de paroles par portée).
+/// Repère la 1re ligne de texte candidate sous la portée (voir `find_lyric_line_candidates`).
 pub fn find_lyric_line(
     gray: &[u8],
     w: u32,
@@ -189,11 +189,25 @@ pub fn find_lyric_line(
     staff: &DetectedStaff,
     next_staff_top: Option<u32>,
 ) -> Option<LyricLineRegion> {
+    find_lyric_line_candidates(gray, w, h, staff, next_staff_top).into_iter().next()
+}
+
+/// Lignes de texte candidates sous la portée, de haut en bas (4 au plus). Plusieurs bandes
+/// d'encre peuvent ressembler à du texte : têtes de notes et lignes supplémentaires sous la
+/// portée (notes graves d'une voix aiguë), nuances, paroles. La lecture de chacune départage
+/// ensuite (`LyricsOcr::read_page_tokens`).
+pub fn find_lyric_line_candidates(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    staff: &DetectedStaff,
+    next_staff_top: Option<u32>,
+) -> Vec<LyricLineRegion> {
     let unit = staff.unit_size();
     let x0 = staff.x_min.min(w.saturating_sub(1));
     let x1 = staff.x_max.min(w.saturating_sub(1));
     if x1 <= x0 + 10 {
-        return None;
+        return Vec::new();
     }
     let band_top = (staff.y_bottom as f32 + 0.9 * unit) as u32;
     let mut band_bottom = (staff.y_bottom as f32 + 9.0 * unit) as u32;
@@ -202,43 +216,57 @@ pub fn find_lyric_line(
     }
     band_bottom = band_bottom.min(h.saturating_sub(1));
     if band_bottom <= band_top + 4 {
-        return None;
+        return Vec::new();
     }
 
     let max_run = (2.5 * unit).max(6.0) as u32;
     let profile: Vec<u32> = (band_top..=band_bottom)
         .map(|y| row_text_ink(gray, w, y, x0, x1, max_run))
         .collect();
-    let peak = *profile.iter().max()?;
     let staff_width = (x1 - x0) as f32;
-    // Une vraie ligne de paroles couvre une bonne part de la largeur (pas une nuance isolée).
-    if (peak as f32) < 0.015 * staff_width {
-        return None;
-    }
+    // Encre minimale d'une ligne de texte (un mot court suffit : « huh », « oh »).
+    let min_peak = (0.006 * staff_width).max(4.0);
 
-    // Groupes de lignes de pixels denses (cœur des lettres, hauteur d'x).
-    let core_threshold = (peak as f32 * 0.32).max(3.0) as u32;
+    // Bandes denses, de la plus encrée à la moins encrée : chacune est grandie autour de son pic
+    // (seuil relatif à ce pic), puis retirée avant de chercher la suivante.
+    let mut used = vec![false; profile.len()];
     let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut current: Option<(usize, usize)> = None; // (début, dernière ligne dense)
-    for (i, &v) in profile.iter().enumerate() {
-        if v >= core_threshold {
-            current = Some(match current {
-                Some((s, _)) => (s, i),
-                None => (i, i),
-            });
-        } else if let Some((s, last)) = current {
-            // Tolère 2 lignes claires (interlettrage) avant de clore le groupe.
-            if i - last > 2 {
-                groups.push((s, last));
-                current = None;
-            }
+    for _ in 0..6 {
+        let Some((pi, &pv)) = profile.iter().enumerate().filter(|(i, _)| !used[*i]).max_by_key(|(_, v)| **v) else {
+            break;
+        };
+        if (pv as f32) < min_peak {
+            break;
         }
+        let thr = (pv as f32 * 0.32).max(3.0) as u32;
+        let grow = |dir: isize| -> usize {
+            let mut last = pi as isize;
+            let mut i = pi as isize + dir;
+            while i >= 0 && (i as usize) < profile.len() && !used[i as usize] {
+                if profile[i as usize] >= thr {
+                    last = i;
+                } else if (i - last).abs() > 2 {
+                    // Tolère 2 lignes claires (interlettrage) avant de clore la bande.
+                    break;
+                }
+                i += dir;
+            }
+            last as usize
+        };
+        let (g0, g1) = (grow(-1), grow(1));
+        let lo = g0.saturating_sub(2);
+        let hi = (g1 + 2).min(profile.len() - 1);
+        for u in used.iter_mut().take(hi + 1).skip(lo) {
+            *u = true;
+        }
+        groups.push((g0, g1));
     }
-    if let Some(g) = current {
-        groups.push(g);
-    }
+    groups.sort();
 
-    for (g0, g1) in groups {
+    let mut out = Vec::new();
+    // Bas de la dernière bande retenue (têtes de notes graves au-dessus des paroles, par exemple).
+    let mut prev_kept_bottom: Option<u32> = None;
+    for &(g0, g1) in groups.iter() {
         let core_h = (g1 - g0 + 1) as f32;
         if core_h < 0.45 * unit || core_h > 3.2 * unit {
             continue;
@@ -258,13 +286,19 @@ pub fn find_lyric_line(
             }
         }
         let Some(first) = first else { continue };
-        if (ink_cols as f32) < 0.06 * staff_width {
+        if (ink_cols as f32) < 0.02 * staff_width {
             continue;
         }
         let pad_x = (0.6 * unit) as u32;
-        let y0 = (c0 as f32 - 1.0 * core_h).max(band_top.saturating_sub((0.3 * unit) as u32) as f32) as u32;
+        let mut y0 = (c0 as f32 - 1.0 * core_h).max(band_top.saturating_sub((0.3 * unit) as u32) as f32) as u32;
         let y1 = ((c1 as f32 + 0.75 * core_h) as u32).min(band_bottom.max(c1 + 1));
-        return Some(LyricLineRegion {
+        // La zone lue ne remonte pas sur la bande retenue au-dessus (têtes de notes) : son encre
+        // fausserait la lecture. Le haut des lettres (hampes des d, l…) reste compris.
+        if let Some(pb) = prev_kept_bottom {
+            y0 = y0.max(pb + 1).min(c0);
+        }
+        prev_kept_bottom = Some(y1);
+        out.push(LyricLineRegion {
             x0: first.saturating_sub(pad_x),
             x1: (last + pad_x).min(w - 1),
             y0,
@@ -272,8 +306,11 @@ pub fn find_lyric_line(
             baseline: c1 as f32 + 0.5,
             font_px: (core_h * 2.0).max(unit),
         });
+        if out.len() == 4 {
+            break;
+        }
     }
-    None
+    out
 }
 
 // ============================================================================
@@ -605,20 +642,62 @@ impl LyricsOcr {
                 .map(|s| s.y_top)
                 .filter(|&y| y > staff.y_bottom)
                 .min();
-            let Some(region) = find_lyric_line(&page.gray, page.width, page.height, staff, next_top)
-            else {
-                continue;
-            };
-            let Ok((chars, conf)) = self.read_region(&page.gray, page.width, &region) else {
-                continue;
-            };
-            // Ligne illisible (bruit, nuances, ornements) : écartée.
-            if conf < 0.5 || chars.len() < 2 {
-                continue;
+            // Une seule ligne de paroles par portée : parmi les bandes candidates (têtes de notes
+            // graves, nuances, paroles…), celle qui se lit le mieux comme du texte.
+            let mut best: Option<(f32, Vec<ReadChar>, LyricLineRegion)> = None;
+            for region in find_lyric_line_candidates(&page.gray, page.width, page.height, staff, next_top) {
+                let Ok((chars, conf)) = self.read_region(&page.gray, page.width, &region) else {
+                    continue;
+                };
+                let letters = chars.iter().filter(|c| c.text.chars().any(char::is_alphabetic)).count();
+                // Ligne illisible (bruit, nuances, ornements) : écartée.
+                if conf < 0.5 || letters < 2 {
+                    continue;
+                }
+                let score = conf * letters as f32;
+                if best.as_ref().map(|(b, _, _)| score > *b).unwrap_or(true) {
+                    best = Some((score, chars, region));
+                }
             }
-            tokens.extend(chars_to_tokens(&chars, region.baseline, region.font_px));
+            if let Some((_, chars, region)) = best {
+                tokens.extend(chars_to_tokens(&chars, region.baseline, region.font_px));
+            }
         }
         tokens
+    }
+}
+
+#[cfg(test)]
+mod scan_probe {
+    use super::*;
+
+    /// Diagnostic manuel : `LYRICS_PROBE_PDF=… LYRICS_PROBE_MODELS=<dossier lyrics> LYRICS_PROBE_PAGE=3`.
+    #[test]
+    #[ignore]
+    fn probe_scanned_page_lyrics() {
+        let pdf = std::fs::read(std::env::var("LYRICS_PROBE_PDF").unwrap()).unwrap();
+        let page_no: usize = std::env::var("LYRICS_PROBE_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
+        let mut reader = LyricsOcr::load(Path::new(&std::env::var("LYRICS_PROBE_MODELS").unwrap())).unwrap();
+        let pages = crate::omr::rasterize_and_analyze_pdf_bytes_with_options(&pdf, 300, 4, false, &mut |_| {}).unwrap();
+        let page = &pages[page_no - 1];
+        println!("page {page_no} : {}×{}, {} portées, systèmes {:?}", page.width, page.height, page.staves.len(), page.systems);
+        for (i, staff) in page.staves.iter().enumerate() {
+            let next_top = page.staves.iter().map(|s| s.y_top).filter(|&y| y > staff.y_bottom).min();
+            print!("portée {i} y {}..{} unit {:.1} x {}..{} : ", staff.y_top, staff.y_bottom, staff.unit_size(), staff.x_min, staff.x_max);
+            println!();
+            for r in find_lyric_line_candidates(&page.gray, page.width, page.height, staff, next_top) {
+                let (chars, conf) = reader.read_region(&page.gray, page.width, &r).unwrap();
+                let txt: String = chars.iter().map(|c| c.text.as_str()).collect();
+                println!("    ligne y {}..{} x {}..{} conf {conf:.2} « {txt} »", r.y0, r.y1, r.x0, r.x1);
+            }
+            let kept: String = reader
+                .read_page_tokens(&crate::omr::RasterizedPage { staves: vec![staff.clone()], text_tokens: Vec::new(), ..page.clone() })
+                .iter()
+                .map(|t| t.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("    → gardé : « {kept} »");
+        }
     }
 }
 
