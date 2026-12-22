@@ -200,9 +200,12 @@ fn fix_ufr_vocoders(voices: &Path) {
 }
 
 /// Télécharge et installe les ressources manquantes (empreintes vérifiées quand elles sont connues).
-pub async fn download_missing<F>(data_dir: &Path, cancel: Arc<AtomicBool>, mut on_progress: F) -> Result<SingingStatus, String>
+/// Chaque ressource a sa propre tâche : les téléchargements se font en parallèle et la
+/// vérification / l'installation de chacune tourne sur son propre thread dès qu'elle est arrivée.
+/// À la première erreur, les autres ressources s'arrêtent.
+pub async fn download_missing<F>(data_dir: &Path, cancel: Arc<AtomicBool>, on_progress: F) -> Result<SingingStatus, String>
 where
-    F: FnMut(SingingDownloadEvent),
+    F: Fn(SingingDownloadEvent) + Send + Sync + 'static,
 {
     let base = singing_dir(data_dir);
     let tmp = base.join("tmp");
@@ -213,97 +216,153 @@ where
         .build()
         .map_err(|e| format!("Client HTTP : {e}"))?;
     let current = status(data_dir);
+    let on_progress = Arc::new(on_progress);
+    let abort = Arc::new(AtomicBool::new(false));
 
+    let mut tasks = tokio::task::JoinSet::new();
     for r in RESOURCES {
         if current.resources.iter().any(|s| s.id == r.id && s.installed) {
             continue;
         }
-        let ev = |phase: &str, done: u64, total: u64| SingingDownloadEvent {
-            resource_id: r.id.into(),
-            label: r.label.into(),
-            phase: phase.into(),
-            downloaded_bytes: done,
-            total_bytes: total,
-        };
-        on_progress(ev("download", 0, r.size_bytes));
-        let request = match r.source {
-            Source::Get(url) => client.get(url),
-            Source::UfrPack(folders) => {
-                let mut form: Vec<(&str, &str)> = vec![("action", "ufr_build_pack")];
-                form.extend(folders.iter().map(|f| ("folders[]", *f)));
-                client
-                    .post("https://utaufrance.com/wp-admin/admin-post.php")
-                    .header("Referer", "https://utaufrance.com/telechargement-du-pack-diffsinger-ufr/")
-                    .form(&form)
+        let (client, cancel, abort, on_progress) = (client.clone(), Arc::clone(&cancel), Arc::clone(&abort), Arc::clone(&on_progress));
+        let (tmp, voices, dict) = (tmp.clone(), voices_dir(data_dir), dict_path(data_dir));
+        tasks.spawn(async move {
+            let res = install_resource(r, &client, &tmp, &voices, &dict, &cancel, &abort, &*on_progress).await;
+            if res.is_err() {
+                abort.store(true, Ordering::Relaxed);
             }
-        };
-        let mut response = request.send().await.map_err(|e| format!("{} : {e}", r.label))?;
-        if !response.status().is_success() {
-            return Err(format!("{} : téléchargement impossible (HTTP {}).", r.label, response.status()));
-        }
-        let total = response.content_length().unwrap_or(r.size_bytes);
-        let part = tmp.join(format!("{}.part", r.id));
-        let mut file = File::create(&part).map_err(|e| e.to_string())?;
-        let mut done = 0u64;
-        let mut last_report = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(|e| format!("{} : {e}", r.label))? {
-            if cancel.load(Ordering::Relaxed) {
-                drop(file);
-                let _ = fs::remove_file(&part);
-                return Err("Téléchargement annulé.".into());
-            }
-            file.write_all(&chunk).map_err(|e| e.to_string())?;
-            done += chunk.len() as u64;
-            if done - last_report >= 2_000_000 {
-                last_report = done;
-                on_progress(ev("download", done, total));
+            res
+        });
+    }
+    let mut first_error: Option<String> = None;
+    while let Some(joined) = tasks.join_next().await {
+        let res = joined.map_err(|e| e.to_string()).and_then(|r| r);
+        if let Err(e) = res {
+            // Une erreur « arrêté » n'est que la conséquence d'une autre : on garde la vraie cause.
+            if first_error.is_none() || first_error.as_deref() == Some(STOPPED) {
+                first_error = Some(e);
             }
         }
-        drop(file);
-        on_progress(ev("verify", done, total));
-        if let Some(expected) = r.sha256 {
-            let part_c = part.clone();
-            let got = tokio::task::spawn_blocking(move || sha256_file(&part_c)).await.map_err(|e| e.to_string())??;
-            if got != expected {
-                let _ = fs::remove_file(&part);
-                return Err(format!("{} : fichier altéré (empreinte invalide), rien n'a été installé.", r.label));
-            }
-        }
-        on_progress(ev("install", done, total));
-        let (part_c, voices, kind, id, dict) = (part.clone(), voices_dir(data_dir), r.kind, r.id, dict_path(data_dir));
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            match kind {
-                Kind::Dict => {
-                    fs::create_dir_all(dict.parent().unwrap()).map_err(|e| e.to_string())?;
-                    fs::rename(&part_c, &dict).map_err(|e| e.to_string())
-                }
-                Kind::ZipToVoices => {
-                    extract_zip(&part_c, &voices, |name| {
-                        let s = name.to_string_lossy();
-                        // Modules complémentaires d'OpenUtau : inutiles ici.
-                        if s.contains("0_PHONEMIZERS") {
-                            return None;
-                        }
-                        Some(name.to_path_buf())
-                    })?;
-                    if id == "men" || id == "men-core" {
-                        fix_ufr_vocoders(&voices);
-                    }
-                    let _ = fs::remove_file(&part_c);
-                    Ok(())
-                }
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        on_progress(ev("done", done, total));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("Téléchargement annulé.".into());
+    }
+    if let Some(e) = first_error {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
     }
     let _ = fs::remove_dir_all(&tmp);
+    // Les deux paquets d'hommes s'installent dans le même dossier en parallèle : le vocodeur
+    // n'est corrigé qu'une fois les deux en place (idempotent si déjà fait).
+    let voices = voices_dir(data_dir);
+    tokio::task::spawn_blocking(move || fix_ufr_vocoders(&voices)).await.map_err(|e| e.to_string())?;
     let st = status(data_dir);
     if !st.ready {
         return Err("Installation incomplète des voix.".into());
     }
     Ok(st)
+}
+
+const STOPPED: &str = "Téléchargement interrompu.";
+
+#[allow(clippy::too_many_arguments)]
+async fn install_resource(
+    r: &'static ResourceDef,
+    client: &reqwest::Client,
+    tmp: &Path,
+    voices: &Path,
+    dict: &Path,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+    on_progress: &(dyn Fn(SingingDownloadEvent) + Send + Sync),
+) -> Result<(), String> {
+    let ev = |phase: &str, done: u64, total: u64| SingingDownloadEvent {
+        resource_id: r.id.into(),
+        label: r.label.into(),
+        phase: phase.into(),
+        downloaded_bytes: done,
+        total_bytes: total,
+    };
+    let stopped = || cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed);
+    on_progress(ev("download", 0, r.size_bytes));
+    let request = match r.source {
+        Source::Get(url) => client.get(url),
+        Source::UfrPack(folders) => {
+            let mut form: Vec<(&str, &str)> = vec![("action", "ufr_build_pack")];
+            form.extend(folders.iter().map(|f| ("folders[]", *f)));
+            client
+                .post("https://utaufrance.com/wp-admin/admin-post.php")
+                .header("Referer", "https://utaufrance.com/telechargement-du-pack-diffsinger-ufr/")
+                .form(&form)
+        }
+    };
+    let mut response = request.send().await.map_err(|e| format!("{} : {e}", r.label))?;
+    if !response.status().is_success() {
+        return Err(format!("{} : téléchargement impossible (HTTP {}).", r.label, response.status()));
+    }
+    let total = response.content_length().unwrap_or(r.size_bytes);
+    let part = tmp.join(format!("{}.part", r.id));
+    let mut file = File::create(&part).map_err(|e| e.to_string())?;
+    let mut done = 0u64;
+    let mut last_report = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("{} : {e}", r.label))? {
+        if stopped() {
+            drop(file);
+            let _ = fs::remove_file(&part);
+            return Err(STOPPED.into());
+        }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        if done - last_report >= 2_000_000 {
+            last_report = done;
+            on_progress(ev("download", done, total));
+        }
+    }
+    drop(file);
+    if stopped() {
+        let _ = fs::remove_file(&part);
+        return Err(STOPPED.into());
+    }
+    on_progress(ev("verify", done, total));
+    if let Some(expected) = r.sha256 {
+        let part_c = part.clone();
+        let got = tokio::task::spawn_blocking(move || sha256_file(&part_c)).await.map_err(|e| e.to_string())??;
+        if got != expected {
+            let _ = fs::remove_file(&part);
+            return Err(format!("{} : fichier altéré (empreinte invalide), rien n'a été installé.", r.label));
+        }
+    }
+    if stopped() {
+        let _ = fs::remove_file(&part);
+        return Err(STOPPED.into());
+    }
+    on_progress(ev("install", done, total));
+    let (part_c, voices, kind, dict) = (part.clone(), voices.to_path_buf(), r.kind, dict.to_path_buf());
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        match kind {
+            Kind::Dict => {
+                fs::create_dir_all(dict.parent().unwrap()).map_err(|e| e.to_string())?;
+                fs::rename(&part_c, &dict).map_err(|e| e.to_string())
+            }
+            Kind::ZipToVoices => {
+                extract_zip(&part_c, &voices, |name| {
+                    let s = name.to_string_lossy();
+                    // Modules complémentaires d'OpenUtau : inutiles ici.
+                    if s.contains("0_PHONEMIZERS") {
+                        return None;
+                    }
+                    Some(name.to_path_buf())
+                })?;
+                let _ = fs::remove_file(&part_c);
+                Ok(())
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    on_progress(ev("done", done, total));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
