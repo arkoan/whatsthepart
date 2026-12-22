@@ -26,6 +26,14 @@ const VELOCITY_DEFAULT: i32 = 100;
 const VELOCITY_CHORD_PRIMARY: i32 = 104;
 const VELOCITY_CHORD_BACKGROUND: i32 = 74;
 
+/// Vélocité d'une note de lecture d'après son niveau (`1/√n` pour n notes du pupitre à la fois).
+/// Les banques de sons atténuent à peu près selon le carré de la vélocité : la racine du niveau
+/// donne une amplitude proportionnelle au niveau.
+fn note_velocity(level: Option<f32>) -> i32 {
+    let level = level.unwrap_or(1.0).clamp(0.05, 1.0);
+    ((VELOCITY_DEFAULT as f32) * level.sqrt()).round().clamp(1.0, 127.0) as i32
+}
+
 const DEFAULT_CHORD_DURATION_MS: u32 = 1800;
 /// Marge de sécurité ajoutée à chaque événement planifié (absorbe la latence IPC + tampon).
 const SCHEDULE_SAFETY_MS: f64 = 12.0;
@@ -456,7 +464,7 @@ impl AudioEngine {
                         action: TimedAction::NoteOn {
                             channel,
                             key,
-                            velocity: VELOCITY_DEFAULT,
+                            velocity: note_velocity(ev.level),
                             duration_frames: ms_to_frames(ev.duration_ms.unwrap_or(500) as f64).max(1),
                         },
                     });
@@ -1539,6 +1547,20 @@ where
         err_fn,
         None,
     )
+}
+
+#[cfg(test)]
+mod doubled_note_tests {
+    use super::*;
+
+    #[test]
+    fn doubled_notes_are_softer() {
+        assert_eq!(note_velocity(None), VELOCITY_DEFAULT);
+        assert_eq!(note_velocity(Some(1.0)), VELOCITY_DEFAULT);
+        // Deux notes à 1/√2 : chacune à ~84, pour la même puissance qu'une note seule.
+        assert_eq!(note_velocity(Some(std::f32::consts::FRAC_1_SQRT_2)), 84);
+        assert!(note_velocity(Some(0.5)) < note_velocity(Some(0.7)));
+    }
 }
 
 #[cfg(test)]

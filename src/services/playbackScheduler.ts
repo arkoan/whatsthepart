@@ -89,6 +89,8 @@ interface CountIn {
 
 export class PlaybackScheduler {
   private notes: NoteEntry[] = [];
+  /** Niveau de chaque note (même indice que `notes`) : réduit quand le pupitre joue plusieurs notes à la fois. */
+  private noteLevels: number[] = [];
   private measures: TimedMeasure[] = [];
   private structure: MeasureStructure[] = [];
   /**
@@ -142,6 +144,7 @@ export class PlaybackScheduler {
       .filter((n) => !n.isTiedContinuation)
       .slice()
       .sort((a, b) => a.beatPosition - b.beatPosition);
+    this.noteLevels = doubledNoteLevels(this.notes);
     this.measures = measures;
     this.structure = structure;
     this.writtenStart = [];
@@ -570,6 +573,7 @@ export class PlaybackScheduler {
           midi_pitch: note.midiPitch,
           delay_ms: delayFor(perf),
           duration_ms: Math.max(MIN_NOTE_MS, Math.round((beats / this.anchor.rate) * ARTICULATION)),
+          ...(this.noteLevels[ni] < 1 ? { level: this.noteLevels[ni] } : {}),
         });
       }
 
@@ -591,4 +595,31 @@ export class PlaybackScheduler {
       }
     }
   }
+}
+
+/**
+ * Niveau de chaque note (triées par position) : quand un pupitre joue plusieurs notes à la fois
+ * (accord, divisi, deux voix sur la portée), chacune est baissée à 1/√n, n étant le nombre de
+ * notes du pupitre qui sonnent à son attaque. Le pupitre garde ainsi la même puissance qu'avec
+ * une seule note et ne couvre pas les autres.
+ */
+export function doubledNoteLevels(notes: NoteEntry[]): number[] {
+  const EPS_BEAT = 1e-4;
+  const levels: number[] = [];
+  // Notes encore tenues, par pupitre : fins (en temps écrit).
+  const sounding = new Map<string, number[]>();
+  for (let i = 0; i < notes.length; i += 1) {
+    const n = notes[i];
+    const at = n.beatPosition;
+    const ends = (sounding.get(n.partId) ?? []).filter((end) => end > at + EPS_BEAT);
+    let count = ends.length + 1;
+    // Notes du même pupitre attaquées au même instant (accord), y compris les suivantes.
+    for (let j = i + 1; j < notes.length && notes[j].beatPosition <= at + EPS_BEAT; j += 1) {
+      if (notes[j].partId === n.partId) count += 1;
+    }
+    levels.push(1 / Math.sqrt(count));
+    ends.push(at + (n.soundDurationBeats ?? n.durationBeats));
+    sounding.set(n.partId, ends);
+  }
+  return levels;
 }

@@ -395,7 +395,7 @@ export interface PlaybackEvent {
   delay_ms: number;
   duration_ms?: number;
   accent?: boolean;
-  /** Niveau sonore d'un clic (0 à 1). */
+  /** Niveau sonore d'un clic, ou d'une note jouée avec d'autres du même pupitre (0 à 1). */
   level?: number;
   /** Son du clic. */
   sound?: MetronomeSound;

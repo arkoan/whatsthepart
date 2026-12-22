@@ -362,7 +362,7 @@ export class WebAdapter implements PlatformAdapter {
   }
 
   /** Voix planifiée sur l'horloge audio : attaque à `startAt`, relâchement à `startAt + durSec`. */
-  private scheduleVoiceAt(partId: string, midiPitch: number, startAt: number, durSec: number): void {
+  private scheduleVoiceAt(partId: string, midiPitch: number, startAt: number, durSec: number, level = 1): void {
     const part = this.parts.find((p) => p.part_id === partId);
     const shifted = clampMidi(
       midiPitch + (part?.octave_offset ?? 0) * 12 + this.transpositionSemitones,
@@ -371,7 +371,7 @@ export class WebAdapter implements PlatformAdapter {
       partId,
       shifted,
       part?.gm_program ?? 0,
-      1.0,
+      Math.min(1, Math.max(0, level)),
       startAt,
     );
     const releaseAt = startAt + Math.max(0.03, durSec);
@@ -749,7 +749,7 @@ export class WebAdapter implements PlatformAdapter {
       if (ev.kind === "click") {
         this.scheduleClickAt(at, Boolean(ev.accent), ev.level ?? 1, ev.sound ?? "beep");
       } else if (ev.part_id && typeof ev.midi_pitch === "number") {
-        this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000);
+        this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000, ev.level ?? 1);
       }
     }
   }

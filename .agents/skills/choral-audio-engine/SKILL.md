@@ -73,3 +73,8 @@ cargo test --lib singing          # moteur de chant, ressources, réverbération
 # render_part_to_wav, measure_wav_pitch, download_missing_resources
 cd .. && npm test   # déroulé des reprises + séquenceur (horloge simulée)
 ```
+
+## Notes doublées sur une portée
+- `doubledNoteLevels` (`src/services/playbackScheduler.ts`) : chaque note d'un pupitre qui sonne avec d'autres notes du même pupitre (accord, divisi, deux voix, note tenue) reçoit `level = 1/√n` (n = notes du pupitre qui sonnent à son attaque) dans l'événement `note`.
+- Natif : `note_velocity(level)` = 100·√level (les banques de sons atténuent ≈ au carré de la vélocité → amplitude ∝ level). Web : `level` = facteur de gain linéaire de `scheduleVoiceAt`.
+- Chant : `extract_part_notes` ne chante que la voix principale (notes `<chord>` et 2e voix ignorées), donc pas de doublement dans les pistes chantées.

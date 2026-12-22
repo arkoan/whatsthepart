@@ -278,3 +278,42 @@ describe("séquenceur de lecture", () => {
     expect(t0).toBeLessThan(tBack);
   });
 });
+
+describe("notes doublées sur une portée", () => {
+  it("baisse chaque note d'un accord sans toucher aux autres pupitres", () => {
+    const clock = new FakeClock();
+    const sink = new RecordingSink(clock);
+    const scheduler = new PlaybackScheduler(sink, clock);
+    const note = (id: string, partId: string, beat: number, dur: number, pitch: number): NoteEntry => ({
+      id,
+      partId,
+      measureNumber: 1,
+      beatPosition: beat,
+      durationBeats: dur,
+      midiPitch: pitch,
+    });
+    scheduler.setScore(
+      [
+        note("a", "P1", 0, 1, 72), // accord de deux notes (divisi des sopranos)
+        note("b", "P1", 0, 1, 67),
+        note("c", "P2", 0, 1, 60), // altos seuls
+        note("d", "P1", 1, 2, 72), // ronde tenue…
+        note("e", "P1", 2, 1, 64), // …pendant qu'une autre note du pupitre attaque
+        note("f", "P1", 3, 1, 65), // seule à nouveau
+      ],
+      [{ startBeat: 0, endBeat: 4 }],
+      parseMeasureStructure(musicxml([TIME_44])),
+    );
+    scheduler.setBpm(120);
+    scheduler.start(0);
+    clock.advance(3000);
+    const level = (pitch: number, beat: number) =>
+      sink.notes().find((p) => p.ev.midi_pitch === pitch && Math.round((p.at - 1000) / 500) === beat)?.ev.level ?? 1;
+    expect(level(72, 0)).toBeCloseTo(1 / Math.SQRT2);
+    expect(level(67, 0)).toBeCloseTo(1 / Math.SQRT2);
+    expect(level(60, 0)).toBe(1);
+    expect(level(72, 1)).toBe(1);
+    expect(level(64, 2)).toBeCloseTo(1 / Math.SQRT2);
+    expect(level(65, 3)).toBe(1);
+  });
+});
