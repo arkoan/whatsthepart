@@ -1,6 +1,6 @@
 [package]
 name = "choral-reader"
-version = "1.1.0"
+version = "1.2.0"
 description = "ChoralReader — Application multiplateforme de lecture et répétition de partitions chorales"
 authors = ["ChoralReader"]
 edition = "2021"

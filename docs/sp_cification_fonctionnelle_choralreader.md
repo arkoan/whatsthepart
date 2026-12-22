@@ -1,4 +1,4 @@
-# Spécification Fonctionnelle — What's The Part! (`v1.1.0`)
+# Spécification Fonctionnelle — What's The Part! (`v1.2.0`)
 
 ## 1. Vision produit
 Offrir aux choristes et chefs de chœur une application **simple, légère, autonome et sans abonnement** (**macOS, Windows, Android** et **Web PWA**) au vocabulaire **100 % musicien** (sans jargon technique) pour importer une partition PDF, répéter sa propre voix avec un mixage fin, vérifier une note à l'oreille au simple clic, suivre le rythme réel d'une répétition, corriger rapidement une mesure sur portée interactive et organiser ses programmes en **Books**.
@@ -13,7 +13,7 @@ Offrir aux choristes et chefs de chœur une application **simple, légère, auto
 
 ---
 
-## 3. Fonctionnalités implémentées (`v1.1.0`)
+## 3. Fonctionnalités implémentées (`v1.2.0`)
 
 ### F1 — Import PDF hors ligne & ouverture de partitions
 * **Popup d'import PDF compacte** avec info-bulles explicatives (`?`) :
