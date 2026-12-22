@@ -88,6 +88,7 @@ export default function App() {
   const [totalBeats, setTotalBeats] = useState<number>(16);
   const [verovioVersion, setVerovioVersion] = useState<string | null>(null);
   const [isRenderingScore, setIsRenderingScore] = useState<boolean>(true);
+  const lastRenderKeyRef = useRef<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [continuousMode, setContinuousMode] = useState<boolean>(
     initialSession.continuousMode ?? true,
@@ -343,9 +344,16 @@ export default function App() {
       setMeasures([]);
       setTotalBeats(16);
       setIsRenderingScore(false);
+      lastRenderKeyRef.current = null;
       return;
     }
-    setIsRenderingScore(true);
+    // Même partition réaffichée (mesure corrigée) : l'ancien rendu reste visible jusqu'au nouveau,
+    // pour garder la position de lecture à l'écran au lieu de revenir au début.
+    const renderKey = `${activeProjectPath ?? "none"}#${projectLoadNonce}#${continuousMode}`;
+    if (lastRenderKeyRef.current !== renderKey) {
+      setIsRenderingScore(true);
+    }
+    lastRenderKeyRef.current = renderKey;
 
     void renderMusicXmlWithVerovio(musicxml, {
       continuous: continuousMode,
@@ -1680,6 +1688,7 @@ export default function App() {
             notes={notes}
             measures={measures}
             currentBeat={tempo.currentBeat}
+            isPlaying={tempo.isRunning}
             touchMode={touchMode}
             isLoading={isRenderingScore}
             error={renderError}

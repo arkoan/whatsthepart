@@ -41,6 +41,8 @@ export interface ScoreViewerProps {
   notes: NoteEntry[];
   measures: MeasureEntry[];
   currentBeat: number;
+  /** Lecture en cours : la ligne lue est alors gardée au centre de la fenêtre. */
+  isPlaying?: boolean;
   touchMode: TouchMode;
   isLoading: boolean;
   error: string | null;
@@ -148,6 +150,7 @@ export function ScoreViewer({
   notes,
   measures,
   currentBeat,
+  isPlaying = false,
   touchMode,
   isLoading,
   error,
@@ -265,9 +268,10 @@ export function ScoreViewer({
     return map;
   }, [measures]);
 
+  // Nouvelle partition : retour à la première page. Un simple réaffichage (mesure corrigée) garde la page.
   useEffect(() => {
     setCurrentPageIndex(0);
-  }, [pages]);
+  }, [sourcePdfKey]);
 
   // En mode paginé, bascule automatiquement sur la page contenant le curseur lorsque la position change.
   useEffect(() => {
@@ -594,18 +598,23 @@ export function ScoreViewer({
   }, [beatAnchors, currentBeat]);
 
   // Garde automatiquement le système courant visible lorsque le marqueur change de ligne (sauf pendant un glisser manuel).
+  // Pendant la lecture, la ligne lue est centrée dans la fenêtre (aussi dès le départ de la lecture).
+  const wasPlayingRef = useRef<boolean>(isPlaying);
   useEffect(() => {
+    const justStarted = isPlaying && !wasPlayingRef.current;
+    wasPlayingRef.current = isPlaying;
     if (!cursorOverlay || isDraggingCursorRef.current) return;
-    if (lastScrolledSystemRef.current === cursorOverlay.systemKey) return;
+    const systemChanged = lastScrolledSystemRef.current !== cursorOverlay.systemKey;
+    if (!systemChanged && !justStarted) return;
     const isInitial = lastScrolledSystemRef.current === null;
     lastScrolledSystemRef.current = cursorOverlay.systemKey;
-    if (isInitial) return;
+    if (isInitial && !justStarted) return;
     cursorElRef.current?.scrollIntoView({
       behavior: "smooth",
-      block: "nearest",
+      block: isPlaying ? "center" : "nearest",
       inline: "nearest",
     });
-  }, [cursorOverlay]);
+  }, [cursorOverlay, isPlaying]);
 
   useEffect(() => {
     const activeIds = new Set<string>();
@@ -767,6 +776,7 @@ export function ScoreViewer({
     host: Element,
     clientX: number,
     clientY: number,
+    reach = 1,
   ): Element | null => {
     const direct = target?.closest("g.note");
     if (direct) return direct;
@@ -777,8 +787,8 @@ export function ScoreViewer({
       const head = note.querySelector("g.notehead") ?? note;
       const r = head.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      const rx = Math.max(r.width * 1.6, 10);
-      const ry = Math.max(r.height * 1.3, 9);
+      const rx = Math.max(r.width * 1.6, 10) * reach;
+      const ry = Math.max(r.height * 1.3, 9) * reach;
       const dx = (clientX - (r.left + r.width / 2)) / rx;
       const dy = (clientY - (r.top + r.height / 2)) / ry;
       const d = dx * dx + dy * dy;
@@ -889,7 +899,14 @@ export function ScoreViewer({
     const target = event.target as Element | null;
     if (!target || target.closest(".cursor-grab-handle")) return;
 
-    const noteGroup = target.closest("g.note");
+    // Zone d'édition large autour de chaque note : pas besoin de viser la tête de note au pixel près.
+    const noteGroup = findNoteGroupNear(
+      target,
+      event.currentTarget,
+      event.clientX,
+      event.clientY,
+      1.8,
+    );
     if (noteGroup) {
       const noteId = noteGroup.getAttribute("id");
       const entry = noteId ? noteIndex.get(noteId) : undefined;
