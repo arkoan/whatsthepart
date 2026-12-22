@@ -2062,6 +2062,12 @@ select {
   gap: 10px;
 }
 
+/* Les sections gardent leur hauteur : le corps défile au lieu d'écraser la relecture
+   approfondie (masquée par son overflow) quand l'extrait de l'original se charge. */
+.repair-modal-body > * {
+  flex-shrink: 0;
+}
+
 .repair-section {
   display: flex;
   flex-direction: column;
