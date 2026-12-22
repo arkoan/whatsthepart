@@ -227,6 +227,31 @@ describe("séquenceur de lecture", () => {
     ]);
   });
 
+  it("cale les pistes chantées sur la partition écrite quand le rendu déplie les reprises", () => {
+    // Smalltown Boy : |: 1-4 :| |: 5-8 :| 9-10. Le rendu compte le temps reprises dépliées :
+    // la mesure 5 commence à 32 (et non 16), la mesure 9 à 64.
+    const clock = new FakeClock();
+    const sink = new RecordingSink(clock);
+    const scheduler = new PlaybackScheduler(sink, clock);
+    const FWD = '<barline location="left"><repeat direction="forward"/></barline>';
+    const bodies = [TIME_44, "", "", BWD, FWD, "", "", BWD, "", ""];
+    const starts = [0, 4, 8, 12, 32, 36, 40, 44, 64, 68];
+    const measures = starts.map((s) => ({ startBeat: s, endBeat: s + 4 }));
+    scheduler.setScore([], measures, parseMeasureStructure(musicxml(bodies)));
+    scheduler.setBpm(120);
+    scheduler.setVoiceTrack({ bpm: 120, partIds: ["P1"] });
+    const t0 = clock.t;
+    scheduler.start(0);
+    clock.advance(40_000);
+    const voices = sink.played.filter((p) => p.ev.kind === "voice").map((p) => [p.at - t0, p.ev.offset_ms, p.ev.duration_ms]);
+    // Piste chantée = mesures écrites bout à bout (2 s chacune) : la mesure 5 y est à 8 s.
+    expect(voices).toEqual([
+      [0, 0, 8000], // 1-4
+      [8000, 0, 16000], // 1-4 bis puis 5-8
+      [24000, 8000, 12000], // 5-8 bis puis 9-10
+    ]);
+  });
+
   it("revient aux instruments si le tempo change, et au chant au tempo de génération", () => {
     const { clock, sink, scheduler } = setup([TIME_44, "", ""], 12);
     scheduler.setVoiceTrack({ bpm: 120, partIds: ["P1"] });

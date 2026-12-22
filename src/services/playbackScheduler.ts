@@ -8,6 +8,7 @@ import {
   scoreToPerf,
   type ClickPosition,
   type MeasureStructure,
+  type PerfSegment,
   type PerformanceTimeline,
   type TimedMeasure,
 } from "./performance";
@@ -90,6 +91,13 @@ export class PlaybackScheduler {
   private notes: NoteEntry[] = [];
   private measures: TimedMeasure[] = [];
   private structure: MeasureStructure[] = [];
+  /**
+   * Début de chaque mesure en temps « écrit » (mesures mises bout à bout, sans déplier les
+   * reprises) : c'est le temps des pistes chantées. Les positions partition, elles, viennent de
+   * la carte temporelle du rendu, qui déplie déjà les reprises (la mesure après `:||` ne commence
+   * pas à la fin de la précédente).
+   */
+  private writtenStart: number[] = [];
   private fullTimeline: PerformanceTimeline = { segments: [], totalPerfBeats: 0 };
   private loopTimeline: PerformanceTimeline | null = null;
   private loopRange: LoopRange | null = null;
@@ -136,6 +144,12 @@ export class PlaybackScheduler {
       .sort((a, b) => a.beatPosition - b.beatPosition);
     this.measures = measures;
     this.structure = structure;
+    this.writtenStart = [];
+    let written = 0;
+    for (const m of measures) {
+      this.writtenStart.push(written);
+      written += Math.max(0, m.endBeat - m.startBeat);
+    }
     this.fullTimeline = buildPerformanceTimeline(measures, structure);
     this.loopTimeline = this.loopRange
       ? buildLoopTimeline(measures, this.loopRange.fromMeasure, this.loopRange.toMeasure)
@@ -473,6 +487,16 @@ export class PlaybackScheduler {
     return lo;
   }
 
+  /** Début d'un segment en temps écrit (voir `writtenStart`). */
+  private writtenBeat(seg: PerfSegment): number {
+    return this.writtenStart[seg.measureIndex] ?? seg.scoreStart;
+  }
+
+  /** `b` suit directement `a` dans la partition écrite (pas de saut de reprise entre les deux). */
+  private writtenFollows(a: PerfSegment, b: PerfSegment): boolean {
+    return b.measureIndex === a.measureIndex + 1;
+  }
+
   /** Ajoute à `out` les événements dont le temps d'exécution est dans `[p0, p1)`. */
   private collect(p0: number, p1: number, now: number, out: PlaybackEvent[]): void {
     if (p1 <= p0 + EPS) return;
@@ -513,17 +537,21 @@ export class PlaybackScheduler {
 
       if (voice) {
         // Les pistes chantées démarrent au début de la lecture et à chaque saut (reprise, boucle) ;
-        // elles jouent d'un seul tenant jusqu'au prochain saut.
+        // elles jouent d'un seul tenant jusqu'au prochain saut, repéré en temps écrit.
         const portionStart = Math.max(lo, seg.perfStart);
-        const jump = si === 0 || Math.abs(seg.scoreStart - segs[si - 1].scoreEnd) > EPS;
+        const jump = si === 0 || !this.writtenFollows(segs[si - 1], seg);
         const startsHere = seg.perfStart >= lo - EPS && seg.perfStart < p1 - EPS && jump;
         if ((this.voicePending && portionStart < p1 - EPS) || startsHere) {
-          const scoreAt = seg.scoreStart + (portionStart - seg.perfStart);
+          let voiceEndPerf = segEndPerf;
+          for (let k = si + 1; k < segs.length && this.writtenFollows(segs[k - 1], segs[k]); k += 1) {
+            voiceEndPerf = segs[k].perfStart + (segs[k].scoreEnd - segs[k].scoreStart);
+          }
+          const writtenAt = this.writtenBeat(seg) + (portionStart - seg.perfStart);
           out.push({
             kind: "voice",
             delay_ms: delayFor(portionStart),
-            offset_ms: (scoreAt * 60_000) / voice.bpm,
-            duration_ms: Math.max(1, Math.round((contiguousEndPerf - portionStart) / this.anchor.rate)),
+            offset_ms: (writtenAt * 60_000) / voice.bpm,
+            duration_ms: Math.max(1, Math.round((voiceEndPerf - portionStart) / this.anchor.rate)),
           });
           this.voicePending = false;
           this.voicePlaying = true;
