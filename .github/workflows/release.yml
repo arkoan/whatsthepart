@@ -83,18 +83,21 @@ jobs:
           HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           if [ -n "$UPDATER_PUBKEY" ] && [ -n "$UPDATER_ENDPOINT" ] && [ "$HAS_KEY" = "true" ]; then
+            # Écrit directement dans tauri.conf.json (copie du runner) : tauri-action ne lit que
+            # ce fichier pour décider de publier latest.json (un --config séparé est ignoré).
             node -e '
               const fs = require("fs");
-              fs.writeFileSync("src-tauri/tauri.updater.json", JSON.stringify({
-                bundle: { createUpdaterArtifacts: true },
-                plugins: { updater: {
-                  pubkey: process.env.UPDATER_PUBKEY.trim(),
-                  endpoints: [process.env.UPDATER_ENDPOINT.trim()],
-                  windows: { installMode: "passive" }
-                } }
-              }, null, 2));
+              const path = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(path, "utf8"));
+              conf.bundle = { ...conf.bundle, createUpdaterArtifacts: true };
+              conf.plugins = { ...conf.plugins, updater: {
+                pubkey: process.env.UPDATER_PUBKEY.trim(),
+                endpoints: [process.env.UPDATER_ENDPOINT.trim()],
+                windows: { installMode: "passive" }
+              } };
+              fs.writeFileSync(path, JSON.stringify(conf, null, 2));
             '
-            echo "UPDATER_ARGS=--config src-tauri/tauri.updater.json" >> "$GITHUB_ENV"
+            echo "UPDATER_ARGS=" >> "$GITHUB_ENV"
             echo "Mise à jour automatique activée."
           else
             echo "UPDATER_ARGS=" >> "$GITHUB_ENV"
@@ -118,6 +121,8 @@ jobs:
             - **Windows** : lancer le fichier -setup.exe (ou le .msi). Si SmartScreen s'affiche : « Informations complémentaires » > « Exécuter quand même ».
           releaseDraft: true
           prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
           args: ${{ matrix.tauri_args }} ${{ env.UPDATER_ARGS }}
 
       - name: Build (lancement manuel)

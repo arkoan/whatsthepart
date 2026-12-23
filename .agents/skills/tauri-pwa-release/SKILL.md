@@ -44,7 +44,8 @@ description: >-
 ## Mise à jour automatique (`src-tauri/src/app_update.rs`, `AppUpdateModal`)
 
 - `tauri-plugin-updater` (bureau seulement) **enregistré uniquement si la config contient `plugins.updater`** : un build local / `tauri dev` n'en a pas (aucune clé requise), la vérification répond « pas de mise à jour ».
-- Le workflow génère `src-tauri/tauri.updater.json` (ignoré par git : `createUpdaterArtifacts`, `pubkey`, `endpoints`, Windows `passive`) et le passe en `--config` quand les variables `UPDATER_PUBKEY`, `UPDATER_ENDPOINT` et le secret `TAURI_SIGNING_PRIVATE_KEY` (+ `_PASSWORD`) existent ; `tauri-action` publie alors `.app.tar.gz` / `-setup.exe` + `.sig` et `latest.json`.
+- Le workflow écrit `createUpdaterArtifacts`, `pubkey`, `endpoints` et Windows `passive` **directement dans `src-tauri/tauri.conf.json`** du runner quand les variables `UPDATER_PUBKEY`, `UPDATER_ENDPOINT` et le secret `TAURI_SIGNING_PRIVATE_KEY` (+ `_PASSWORD`) existent ; `tauri-action` (`includeUpdaterJson: true`) publie alors `.app.tar.gz` / `-setup.exe` + `.sig` et `latest.json`.
+- Piège (v1.2.0 et v1.2.1) : avec un `--config` séparé, les mises à jour étaient bien signées mais `latest.json` n'était pas publié, donc aucune mise à jour proposée. Vérifier après chaque release que `releases/latest/download/latest.json` répond (clés `darwin-aarch64`, `windows-x86_64`).
 - L'endpoint doit être **public** (dépôt privé : releases illisibles sans jeton → dépôt public ou serveur à part).
 - Interface : vérification 5 s après le lancement, menu *Rechercher des mises à jour…* (menu application sur macOS, *Aide* ailleurs), fenêtre « Nouvelle version disponible » (nouveautés, progression, redémarrage via `AppHandle::restart`).
 - Essai local : `npx tauri signer generate --ci -p … -w key` puis build avec `TAURI_SIGNING_PRIVATE_KEY`, `--config` contenant `dangerousInsecureTransportProtocol: true` et un `latest.json` servi en local (`darwin-aarch64`).
