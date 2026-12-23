@@ -1,6 +1,6 @@
 {
   "name": "choral-reader",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "ChoralReader — Lecteur de partitions chorales multiplateforme (Tauri v2 + Web PWA)",
