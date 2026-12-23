@@ -1402,17 +1402,6 @@ select {
 }
 
 /* ---------------- Superposition & Côte à côte PDF original ---------------- */
-.raster-overlay-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  padding: 4px 10px;
-  background: var(--accent-soft);
-  border-bottom: 1px solid var(--accent-border);
-  font-size: 0.74rem;
-}
-
 .slider-control {
   display: inline-flex;
   align-items: center;
@@ -1423,24 +1412,6 @@ select {
 .slider-control input[type="range"] {
   width: 96px;
   accent-color: var(--accent-strong);
-}
-
-.raster-overlay-layer {
-  position: absolute;
-  inset: 8px;
-  pointer-events: none;
-  z-index: 6;
-  transform-origin: top center;
-  mix-blend-mode: multiply;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.raster-overlay-layer img {
-  width: 100%;
-  height: auto;
-  display: block;
 }
 
 .score-single-flow {

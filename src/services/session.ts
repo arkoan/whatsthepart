@@ -12,8 +12,6 @@ export interface ViewerSession {
   rasterMode?: string;
   syncSplitScroll?: boolean;
   darkStandMode?: boolean;
-  overlayOpacity?: number;
-  overlayScale?: number;
   showRasterGuides?: boolean;
 }
 

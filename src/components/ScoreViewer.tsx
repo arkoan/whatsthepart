@@ -6,7 +6,6 @@ import {
   Columns2,
   Eye,
   FileImage,
-  Layers,
   Link2,
   Link2Off,
   Moon,
@@ -29,7 +28,7 @@ import type {
   TouchMode,
 } from "../types/choral";
 
-export type RasterViewMode = "score" | "overlay" | "split";
+export type RasterViewMode = "score" | "split";
 
 const MIN_ZOOM = 50;
 const MAX_ZOOM = 300;
@@ -141,7 +140,7 @@ function ZoomControlBar({ label, zoom, onChange }: ZoomControlBarProps) {
 
 /**
  * Visionneuse de partition Verovio WASM (SVG interactif en système ouvert)
- * avec vue de comparaison Raster PDF (Superposé à opacité réglable ou Côte à côte),
+ * avec vue de comparaison Raster PDF (Côte à côte),
  * barres de zoom différenciées par vue et support du pincement trackpad/tactile.
  */
 export function ScoreViewer({
@@ -183,13 +182,8 @@ export function ScoreViewer({
 
   // Contrôles de superposition / comparaison du raster PDF original
   const [rasterMode, setRasterMode] = useState<RasterViewMode>(
-    savedView.rasterMode === "overlay" || savedView.rasterMode === "split"
-      ? (savedView.rasterMode as RasterViewMode)
-      : "score",
+    savedView.rasterMode === "split" ? "split" : "score",
   );
-  const [overlayOpacity, setOverlayOpacity] = useState<number>(savedView.overlayOpacity ?? 45);
-  const [overlayOffsetY, setOverlayOffsetY] = useState<number>(0);
-  const [overlayScale, setOverlayScale] = useState<number>(savedView.overlayScale ?? 100);
 
   useEffect(() => {
     saveSession({
@@ -199,11 +193,9 @@ export function ScoreViewer({
         syncSplitScroll,
         darkStandMode,
         rasterMode,
-        overlayOpacity,
-        overlayScale,
       },
     });
-  }, [verovioZoom, rasterZoom, syncSplitScroll, darkStandMode, rasterMode, overlayOpacity, overlayScale]);
+  }, [verovioZoom, rasterZoom, syncSplitScroll, darkStandMode, rasterMode]);
 
   // Le mode sombre s'applique à toute l'interface (et inverse les pages de papier).
   useEffect(() => {
@@ -1159,30 +1151,6 @@ export function ScoreViewer({
               )}
             </div>
 
-            {rasterMode === "overlay" && hasSourcePdf && (
-              <div
-                className="raster-overlay-layer"
-                style={{
-                  opacity: overlayOpacity / 100,
-                  transform: `translateY(${overlayOffsetY}px) scale(${overlayScale / 100})`,
-                }}
-              >
-                {continuousMode ? (
-                  sourcePdfPages.map((pdfPage) => (
-                    <img
-                      key={pdfPage.page_number}
-                      src={pdfPage.image_data_url}
-                      alt={`Raster superposé page ${pdfPage.page_number}`}
-                    />
-                  ))
-                ) : sourcePdfPages[pageIdx] ? (
-                  <img
-                    src={sourcePdfPages[pageIdx].image_data_url}
-                    alt={`Raster superposé page ${pageIdx + 1}`}
-                  />
-                ) : null}
-              </div>
-            )}
           </div>
         );
       })}
@@ -1259,14 +1227,6 @@ export function ScoreViewer({
                 </button>
                 <button
                   type="button"
-                  className={`seg-btn ${rasterMode === "overlay" ? "active" : ""}`}
-                  onClick={() => setRasterMode("overlay")}
-                  title="Superposer le PDF original sur la partition interactive"
-                >
-                  <Layers size={13} /> Superposé
-                </button>
-                <button
-                  type="button"
                   className={`seg-btn ${rasterMode === "split" ? "active" : ""}`}
                   onClick={() => setRasterMode("split")}
                   title="Afficher le PDF original à côté de la partition interactive"
@@ -1275,17 +1235,6 @@ export function ScoreViewer({
                 </button>
               </div>
 
-              {rasterMode === "overlay" && (
-                <button
-                  type="button"
-                  className={`btn-secondary-sm ${showRasterGuides ? "active-pill" : ""}`}
-                  onClick={() => onToggleRasterGuides(!showRasterGuides)}
-                  title="Afficher les repères de portées détectées sur le PDF original"
-                >
-                  <ScanLine size={13} />
-                  Repères
-                </button>
-              )}
             </>
           )}
 
@@ -1342,58 +1291,6 @@ export function ScoreViewer({
         </div>
       </div>
 
-      {hasSourcePdf && rasterMode === "overlay" && (
-        <div className="raster-overlay-toolbar">
-          <span className="pane-toolbar-title">
-            <FileImage size={13} /> Calque PDF
-          </span>
-
-          <label className="slider-control">
-            <span>Opacité : {overlayOpacity} %</span>
-            <input
-              type="range"
-              min={10}
-              max={90}
-              value={overlayOpacity}
-              onChange={(e) => setOverlayOpacity(Number(e.target.value))}
-            />
-          </label>
-
-          <label className="slider-control">
-            <span>Décalage Y : {overlayOffsetY} px</span>
-            <input
-              type="range"
-              min={-240}
-              max={240}
-              value={overlayOffsetY}
-              onChange={(e) => setOverlayOffsetY(Number(e.target.value))}
-            />
-          </label>
-
-          <label className="slider-control">
-            <span>Échelle PDF : {overlayScale} %</span>
-            <input
-              type="range"
-              min={60}
-              max={150}
-              value={overlayScale}
-              onChange={(e) => setOverlayScale(Number(e.target.value))}
-            />
-          </label>
-
-          <button
-            type="button"
-            className="status-dismiss"
-            onClick={() => {
-              setOverlayOpacity(45);
-              setOverlayOffsetY(0);
-              setOverlayScale(100);
-            }}
-          >
-            Réinitialiser
-          </button>
-        </div>
-      )}
 
       {isLoading && (
         <div className="score-scroll-area">

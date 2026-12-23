@@ -32,7 +32,6 @@ Offrir aux choristes et chefs de chœur une application **simple, légère, auto
 ### F2 — Visualisation de la partition & comparaison avec l'original
 * Modes d'affichage **Continu** et **Paginé**, mode sombre / pupitre optionnel.
 * Mode **Côte à côte** (*Partition* + *Original*) avec **défilement synchronisé** par interpolation des mesures et barres de zoom indépendantes compatibles **pinch-to-zoom** au trackpad.
-* Mode **Superposition** avec réglage de transparence et d'échelle, plus bascule d'affichage des repères sur l'original.
 * **Curseur vertical rouge invariant au zoom** :
   * Déplacement par glisser-déposer **uniquement via la poignée ronde rouge** en haut de la barre (pour ne pas gêner le clic sur les notes).
   * **Double-clic** sur la partition pour replacer le curseur à la position voulue.

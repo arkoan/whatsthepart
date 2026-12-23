@@ -108,7 +108,7 @@ whatsthepart/
 ### 5.1 Partition `.choral` (archive ZIP)
 * `score.musicxml` : partition MusicXML 3.1.
 * `meta.json` : métadonnées (`schema_version`, `title`, `bpm`, `transposition_semitones`, `parts[]` avec `part_id`, `label`, `midi_channel`, `gm_program`, `octave_offset`, `mix_mode`, `volume`).
-* `source.pdf` *(optionnel)* : PDF d'origine conservé pour la vue *Côte à côte*, *Superposition* et la réanalyse localisée.
+* `source.pdf` *(optionnel)* : PDF d'origine conservé pour la vue *Côte à côte* et la réanalyse localisée.
 * `omr_map.json` *(optionnel)* : index géométrique normalisé `(page, système, portée, mesure, x0..x1, y_top..y_bottom, clef, armure, chiffrage)`.
 
 ### 5.2 Book (`book.json` et archive `.choralbook`)
