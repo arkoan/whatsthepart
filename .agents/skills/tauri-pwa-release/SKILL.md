@@ -18,8 +18,9 @@ description: >-
 
 - **Menu natif complet** :
   - Menu application : *Préférences…* (`CmdOrCtrl+,`, action `"preferences"`).
-  - *Fichier* : Ouvrir (`CmdOrCtrl+O`), Importer un PDF (`CmdOrCtrl+I`), Sauvegarder (`CmdOrCtrl+S`), Sauvegarder sous… (`CmdOrCtrl+Shift+S`).
-  - *Book* : Nouveau Book, Propriétés du Book…, Importer un Book, Exporter le Book.
+  - *Fichier* : Nouveau Book (`CmdOrCtrl+N`), Ouvrir (`CmdOrCtrl+O`), Ouvrir récent (sous-menu rempli par `set_recent_documents`, choix → évènement `menu-open-recent`), Importer un PDF (`CmdOrCtrl+I`), Enregistrer (`CmdOrCtrl+S`), Enregistrer sous… (`CmdOrCtrl+Shift+S`), Exporter la partition….
+  - *Book* : Propriétés du Book….
+  - Un Book est un document `.choralbook` relié à son fichier (`BookPayload.document_path`) : *Enregistrer* réécrit ce fichier via `export_choralbook`, *Ouvrir* l'importe dans la bibliothèque puis le relie.
   - *Lecture* : Lecture / Pause, Revenir au début, Accord de départ.
 - **Icônes multiplateformes & Dock macOS** :
   - Générer l'ensemble complet depuis le logo source (`src/assets/whatsthepart-logo.png`) :

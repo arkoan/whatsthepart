@@ -345,8 +345,12 @@ pub fn export_choralbook(data_dir: &Path, book_id: &str, dest_path: &Path) -> Re
     writer
         .start_file("book.json", options)
         .map_err(|err| format!("Écriture book.json dans .choralbook : {err}"))?;
+    // Le fichier où ce Book est enregistré n'a de sens que sur cet ordinateur.
+    let shared = BookPayload { document_path: None, ..book.clone() };
+    let shared_raw = serde_json::to_string_pretty(&shared)
+        .map_err(|err| format!("Sérialisation book.json : {err}"))?;
     writer
-        .write_all(book_raw.as_bytes())
+        .write_all(shared_raw.as_bytes())
         .map_err(|err| format!("Écriture book.json dans .choralbook : {err}"))?;
 
     for item in &book.items {

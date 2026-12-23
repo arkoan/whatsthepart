@@ -79,6 +79,15 @@ export default function App() {
     initialSession.bookId ?? "",
   );
   const [activeScoreId, setActiveScoreId] = useState<string>("");
+  const [recentBooks, setRecentBooks] = useState<string[]>(
+    initialSession.recentBooks ?? [],
+  );
+  const addRecentBook = (path: string) =>
+    setRecentBooks((prev) => [path, ...prev.filter((p) => p !== path)].slice(0, 10));
+  useEffect(() => {
+    saveSession({ recentBooks });
+    void adapter.setRecentDocuments(recentBooks).catch(() => {});
+  }, [adapter, recentBooks]);
 
   const [meta, setMeta] = useState<ProjectMeta>(EMPTY_META);
   const [musicxml, setMusicxml] = useState<string>("");
@@ -754,18 +763,7 @@ export default function App() {
       if (!selected || Array.isArray(selected)) return;
 
       if (selected.toLowerCase().endsWith(".choralbook")) {
-        const summary = await adapter.importChoralbook(selected);
-        const refreshed = await adapter.listBooks();
-        setBooks(refreshed);
-        setActiveBookId(summary.book_id);
-        const imported = refreshed.find((b) => b.book_id === summary.book_id);
-        if (imported && imported.items.length > 0) {
-          const sorted = [...imported.items].sort((a, b) => a.order - b.order);
-          await openBookItem(sorted[0]);
-        }
-        setStatusMessage(
-          `Book « ${summary.title} » ouvert (${summary.item_count} morceaux).`,
-        );
+        await openBookDocument(selected);
         return;
       }
 
@@ -785,38 +783,37 @@ export default function App() {
     }
   };
 
-  const handleImportBookNative = async () => {
+  /** Ouvre un Book enregistré dans un fichier .choralbook et le relie à ce fichier. */
+  const openBookDocument = async (path: string) => {
     try {
-      const selected = await openNativeDialog({
-        multiple: false,
-        filters: [
-          {
-            name: "Book What's The Part! (.choralbook)",
-            extensions: ["choralbook", "zip"],
-          },
-        ],
-      });
-      if (!selected || Array.isArray(selected)) return;
-      const summary = await adapter.importChoralbook(selected);
+      const summary = await adapter.importChoralbook(path);
       const refreshed = await adapter.listBooks();
-      setBooks(refreshed);
-      setActiveBookId(summary.book_id);
       const imported = refreshed.find((b) => b.book_id === summary.book_id);
-      if (imported && imported.items.length > 0) {
-        const sorted = [...imported.items].sort((a, b) => a.order - b.order);
-        await openBookItem(sorted[0]);
+      if (imported) {
+        const linked: BookPayload = { ...imported, document_path: path };
+        await adapter.saveBook(linked);
+        const next = refreshed.map((b) => (b.book_id === linked.book_id ? linked : b));
+        booksRef.current = next;
+        setBooks(next);
+        setActiveBookId(linked.book_id);
+        if (linked.items.length > 0) {
+          const sorted = [...linked.items].sort((x, y) => x.order - y.order);
+          await openBookItem(sorted[0]);
+        }
       }
+      addRecentBook(path);
       setStatusMessage(
-        `Book « ${summary.title} » importé (${summary.item_count} morceaux).`,
+        `Book « ${summary.title} » ouvert (${summary.item_count} morceaux).`,
       );
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Impossible d'importer ce Book.",
+        err instanceof Error ? err.message : "Impossible d'ouvrir ce Book.",
       );
     }
   };
 
-  const handleSaveAs = async () => {
+  /** Fichier > Exporter la partition… : le morceau seul (.choral ou MusicXML). */
+  const handleExportScore = async () => {
     const roundedBpm = Math.round(tempo.bpm);
     const updatedMeta: ProjectMeta = { ...meta, bpm: roundedBpm };
     const slug =
@@ -835,10 +832,6 @@ export default function App() {
               extensions: ["choral"],
             },
             {
-              name: "Book complet (.choralbook)",
-              extensions: ["choralbook"],
-            },
-            {
               name: "Partition MusicXML (.musicxml)",
               extensions: ["musicxml"],
             },
@@ -846,16 +839,6 @@ export default function App() {
         });
         if (!dest) return;
 
-        if (dest.toLowerCase().endsWith(".choralbook")) {
-          if (!activeBook) {
-            setStatusMessage("Aucun Book actif à sauvegarder.");
-            return;
-          }
-          await persistBook(activeBook);
-          await adapter.exportChoralbook(activeBook.book_id, dest);
-          setStatusMessage(`Book sauvegardé sous : ${dest}`);
-          return;
-        }
 
         const savedPath = await adapter.saveProjectAs(
           activeProjectPath,
@@ -900,7 +883,8 @@ export default function App() {
     }
   };
 
-  const handleSave = async () => {
+  /** Enregistre le morceau ouvert (partition, tempo) et le Book dans la bibliothèque. */
+  const saveCurrentScore = async (): Promise<BookPayload | null> => {
     if (bpmSaveTimerRef.current !== null) {
       window.clearTimeout(bpmSaveTimerRef.current);
       bpmSaveTimerRef.current = null;
@@ -911,9 +895,11 @@ export default function App() {
     const updatedMeta: ProjectMeta = { ...meta, bpm: roundedBpm };
     setMeta(updatedMeta);
 
-    try {
-      if (activeBook) {
-        const updatedItems = activeBook.items.map((item) =>
+    let book: BookPayload | null = null;
+    if (activeBook) {
+      book = {
+        ...activeBook,
+        items: activeBook.items.map((item) =>
           item.score_id === activeScoreId
             ? {
                 ...item,
@@ -921,25 +907,81 @@ export default function App() {
                 override_transposition: updatedMeta.transposition_semitones,
               }
             : item,
-        );
-        await persistBook({ ...activeBook, items: updatedItems });
-      }
+        ),
+      };
+      await persistBook(book);
+    }
+    if (activeProjectPath) {
+      await adapter.saveProject(activeProjectPath, updatedMeta, musicxml);
+    }
+    return book;
+  };
 
-      if (activeProjectPath) {
-        await adapter.saveProject(activeProjectPath, updatedMeta, musicxml);
-        setStatusMessage(
-          `Sauvegardé : « ${updatedMeta.title} » (♩=${roundedBpm}) et Book mis à jour.`,
-        );
-      } else if (activeBook) {
-        setStatusMessage(`Book « ${activeBook.title} » sauvegardé.`);
+  const fileNameOf = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+  /** Écrit le Book dans un fichier .choralbook choisi par le musicien, et l'y relie. */
+  const saveBookAs = async (book: BookPayload) => {
+    const slug =
+      (book.title || "book")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/(^-|-$)/g, "") || "book";
+    const dest = await saveNativeDialog({
+      defaultPath: book.document_path ?? `${slug}.choralbook`,
+      filters: [{ name: "Book What's The Part! (.choralbook)", extensions: ["choralbook"] }],
+    });
+    if (!dest) return;
+    await persistBook({ ...book, document_path: dest });
+    await adapter.exportChoralbook(book.book_id, dest);
+    addRecentBook(dest);
+    setStatusMessage(`Book « ${book.title} » enregistré dans ${fileNameOf(dest)}.`);
+  };
+
+  /** Fichier > Enregistrer : le Book dans son fichier (demandé la première fois). */
+  const handleSave = async () => {
+    try {
+      const book = await saveCurrentScore();
+      if (adapter.capabilities.runtime === "tauri" && book) {
+        if (book.document_path) {
+          await adapter.exportChoralbook(book.book_id, book.document_path);
+          addRecentBook(book.document_path);
+          setStatusMessage(
+            `Book « ${book.title} » enregistré dans ${fileNameOf(book.document_path)}.`,
+          );
+        } else {
+          await saveBookAs(book);
+        }
+      } else if (book) {
+        setStatusMessage(`Book « ${book.title} » enregistré.`);
+      } else if (activeProjectPath) {
+        setStatusMessage(`Partition « ${meta.title} » enregistrée.`);
       } else {
-        await handleSaveAs();
+        await handleExportScore();
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error
-          ? err.message
-          : "Échec de la sauvegarde.",
+        err instanceof Error ? err.message : "Échec de l'enregistrement.",
+      );
+    }
+  };
+
+  /** Fichier > Enregistrer sous… : le Book dans un nouveau fichier. */
+  const handleSaveAs = async () => {
+    try {
+      const book = await saveCurrentScore();
+      if (!book) {
+        await handleExportScore();
+      } else if (adapter.capabilities.runtime === "tauri") {
+        await saveBookAs(book);
+      } else {
+        await adapter.exportChoralbook(book.book_id);
+        setStatusMessage(`Book « ${book.title} » téléchargé.`);
+      }
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error ? err.message : "Échec de l'enregistrement.",
       );
     }
   };
@@ -1423,37 +1465,23 @@ export default function App() {
     await persistBook({ ...targetBook, items: remaining });
   };
 
+  /** Bouton « Enregistrer sous… » du panneau Books. */
   const handleExportBook = async (bookId: string) => {
     try {
       const targetBook = books.find((b) => b.book_id === bookId);
-      if (targetBook) {
-        await persistBook(targetBook);
-      }
-      if (adapter.capabilities.runtime === "tauri") {
-        const slug =
-          (targetBook?.title || bookId)
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "-")
-            .replace(/(^-|-$)/g, "") || "book";
-        const dest = await saveNativeDialog({
-          defaultPath: `${slug}.choralbook`,
-          filters: [
-            {
-              name: "Archive Book (.choralbook)",
-              extensions: ["choralbook"],
-            },
-          ],
-        });
-        if (!dest) return;
-        await adapter.exportChoralbook(bookId, dest);
-        setStatusMessage(`Book exporté : ${dest}`);
+      if (!targetBook) return;
+      if (targetBook.book_id === activeBook?.book_id) {
+        await handleSaveAs();
+      } else if (adapter.capabilities.runtime === "tauri") {
+        await saveBookAs(targetBook);
       } else {
+        await persistBook(targetBook);
         await adapter.exportChoralbook(bookId);
-        setStatusMessage("Book exporté.");
+        setStatusMessage(`Book « ${targetBook.title} » téléchargé.`);
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Impossible d'exporter le Book.",
+        err instanceof Error ? err.message : "Impossible d'enregistrer le Book.",
       );
     }
   };
@@ -1505,13 +1533,11 @@ export default function App() {
       case "save-as":
         void handleSaveAs();
         break;
-      case "import-book":
-        void handleImportBookNative();
+      case "export-score":
+        void handleExportScore();
         break;
-      case "export-book":
-        if (activeBook) {
-          void handleExportBook(activeBook.book_id);
-        }
+      case "recent-clear":
+        setRecentBooks([]);
         break;
       case "book-properties":
         if (activeBook) {
@@ -1547,6 +1573,21 @@ export default function App() {
       .onMenuAction((action) => {
         menuHandlersRef.current(action);
       })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [adapter]);
+
+  // Fichier > Ouvrir récent.
+  const openRecentRef = useRef<(path: string) => void>(() => {});
+  openRecentRef.current = (path: string) => void openBookDocument(path);
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void adapter
+      .onOpenRecent((path) => openRecentRef.current(path))
       .then((fn) => {
         unlisten = fn;
       });
@@ -1605,7 +1646,7 @@ export default function App() {
         onExportBook={(bookId) => void handleExportBook(bookId)}
         onImportBookNative={
           adapter.capabilities.runtime === "tauri"
-            ? () => void handleImportBookNative()
+            ? () => void handleOpenScoreNative()
             : undefined
         }
         onImportChoralbookFile={

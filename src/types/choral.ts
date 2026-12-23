@@ -87,6 +87,8 @@ export interface BookPayload {
   season?: string | null;
   updated_at: string;
   items: BookItem[];
+  /** Fichier `.choralbook` auquel ce Book est enregistré (Fichier > Enregistrer). */
+  document_path?: string | null;
 }
 
 export type AppMenuAction =
@@ -94,8 +96,8 @@ export type AppMenuAction =
   | "import-pdf"
   | "save"
   | "save-as"
-  | "import-book"
-  | "export-book"
+  | "export-score"
+  | "recent-clear"
   | "book-properties"
   | "new-book"
   | "preferences"

@@ -82,7 +82,7 @@ cd src-tauri && cargo test --lib
 - `Clic droit` (ou 2 doigts sur Mac) sur une mesure : Modifier la mesure sur portée interactive
 - `Double-clic` sur la partition : Déplacer le curseur de lecture
 - `⌘,` : Préférences de l'application (pupitre par défaut)
-- `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Ouvrir / Importer PDF / Sauvegarder / Sauvegarder sous…
+- `⌘N` / `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Nouveau Book / Ouvrir / Importer un PDF / Enregistrer / Enregistrer sous… (un Book s'ouvre et s'enregistre comme un document `.choralbook`)
 
 ---
 

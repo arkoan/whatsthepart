@@ -88,6 +88,9 @@ export interface PlatformAdapter {
     musicxml?: string | null,
   ): Promise<string>;
   onMenuAction(listener: (action: AppMenuAction) => void): Promise<() => void>;
+  /** Fichier > Ouvrir récent : liste affichée et choix d'un fichier. */
+  setRecentDocuments(paths: string[]): Promise<void>;
+  onOpenRecent(listener: (path: string) => void): Promise<() => void>;
 
   // Audio temps réel & mixage par pupitre
   syncParts(parts: PartConfig[], transpositionSemitones: number): Promise<void>;

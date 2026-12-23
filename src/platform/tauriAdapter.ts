@@ -173,6 +173,16 @@ export class TauriAdapter implements PlatformAdapter {
     });
   }
 
+  async setRecentDocuments(paths: string[]): Promise<void> {
+    await invoke<void>("set_recent_documents", { paths });
+  }
+
+  async onOpenRecent(listener: (path: string) => void): Promise<() => void> {
+    return listen<string>("menu-open-recent", (evt) => {
+      listener(evt.payload);
+    });
+  }
+
   async syncParts(
     parts: PartConfig[],
     transpositionSemitones: number,

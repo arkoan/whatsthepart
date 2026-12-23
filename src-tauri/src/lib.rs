@@ -665,37 +665,103 @@ async fn gdrive_share_book(
         .await
 }
 
+/// Sous-menu « Ouvrir récent » et la liste des Books qu'il propose.
+#[cfg(desktop)]
+struct RecentMenu {
+    submenu: Mutex<Option<tauri::menu::Submenu<tauri::Wry>>>,
+    paths: Mutex<Vec<String>>,
+}
+
+#[cfg(desktop)]
+fn fill_recent_menu<M: tauri::Manager<tauri::Wry>>(
+    manager: &M,
+    submenu: &tauri::menu::Submenu<tauri::Wry>,
+    paths: &[String],
+) -> tauri::Result<()> {
+    use tauri::menu::{MenuItem, PredefinedMenuItem};
+    while submenu.remove_at(0)?.is_some() {}
+    if paths.is_empty() {
+        submenu.append(&MenuItem::new(manager, "Aucun fichier récent", false, None::<&str>)?)?;
+        return Ok(());
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        submenu.append(&MenuItem::with_id(
+            manager,
+            format!("recent:{index}"),
+            name,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    submenu.append(&PredefinedMenuItem::separator(manager)?)?;
+    submenu.append(&MenuItem::with_id(
+        manager,
+        "recent-clear",
+        "Effacer la liste",
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(())
+}
+
+/// Met à jour le sous-menu « Ouvrir récent » (chemins des Books, du plus récent au plus ancien).
+#[tauri::command]
+fn set_recent_documents(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(recent) = app.try_state::<RecentMenu>() {
+            *recent.paths.lock().map_err(|e| e.to_string())? = paths.clone();
+            if let Some(submenu) = recent.submenu.lock().map_err(|e| e.to_string())?.as_ref() {
+                fill_recent_menu(&app, submenu, &paths).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = (app, paths);
+    Ok(())
+}
+
 #[cfg(desktop)]
 fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
+    let new_book_item = MenuItem::with_id(
+        app,
+        "new-book",
+        "Nouveau Book…",
+        true,
+        Some("CmdOrCtrl+N"),
+    )?;
     let open_item = MenuItem::with_id(app, "open", "Ouvrir…", true, Some("CmdOrCtrl+O"))?;
+    let recent_menu = Submenu::with_id(app, "recent", "Ouvrir récent", true)?;
+    fill_recent_menu(app.handle(), &recent_menu, &[])?;
+    app.manage(RecentMenu {
+        submenu: Mutex::new(Some(recent_menu.clone())),
+        paths: Mutex::new(Vec::new()),
+    });
     let import_pdf_item = MenuItem::with_id(
         app,
         "import-pdf",
-        "Importer un PDF (OMR)…",
+        "Importer un PDF…",
         true,
         Some("CmdOrCtrl+I"),
     )?;
-    let save_item = MenuItem::with_id(app, "save", "Sauvegarder", true, Some("CmdOrCtrl+S"))?;
+    let save_item = MenuItem::with_id(app, "save", "Enregistrer", true, Some("CmdOrCtrl+S"))?;
     let save_as_item = MenuItem::with_id(
         app,
         "save-as",
-        "Sauvegarder sous…",
+        "Enregistrer sous…",
         true,
         Some("CmdOrCtrl+Shift+S"),
     )?;
-    let import_book_item = MenuItem::with_id(
+    let export_score_item = MenuItem::with_id(
         app,
-        "import-book",
-        "Importer un Book (.choralbook)…",
-        true,
-        None::<&str>,
-    )?;
-    let export_book_item = MenuItem::with_id(
-        app,
-        "export-book",
-        "Exporter le Book (.choralbook)…",
+        "export-score",
+        "Exporter la partition…",
         true,
         None::<&str>,
     )?;
@@ -705,14 +771,15 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
         "Fichier",
         true,
         &[
+            &new_book_item,
             &open_item,
+            &recent_menu,
+            &PredefinedMenuItem::separator(app)?,
             &import_pdf_item,
             &PredefinedMenuItem::separator(app)?,
             &save_item,
             &save_as_item,
-            &PredefinedMenuItem::separator(app)?,
-            &import_book_item,
-            &export_book_item,
+            &export_score_item,
         ],
     )?;
 
@@ -723,25 +790,8 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
         true,
         Some("CmdOrCtrl+,"),
     )?;
-    let new_book_item = MenuItem::with_id(
-        app,
-        "new-book",
-        "Nouveau Book…",
-        true,
-        Some("CmdOrCtrl+N"),
-    )?;
 
-    let book_menu = Submenu::with_items(
-        app,
-        "Book",
-        true,
-        &[
-            &book_props_item,
-            &new_book_item,
-            &PredefinedMenuItem::separator(app)?,
-            &export_book_item,
-        ],
-    )?;
+    let book_menu = Submenu::with_items(app, "Book", true, &[&book_props_item])?;
 
     let edit_menu = Submenu::with_items(
         app,
@@ -954,8 +1004,8 @@ pub fn run() {
                     | "import-pdf"
                     | "save"
                     | "save-as"
-                    | "import-book"
-                    | "export-book"
+                    | "export-score"
+                    | "recent-clear"
                     | "book-properties"
                     | "new-book"
                     | "preferences"
@@ -965,6 +1015,16 @@ pub fn run() {
                     | "check-updates"
             ) {
                 let _ = app.emit("menu-action", id);
+            } else if let Some(index) = id.strip_prefix("recent:") {
+                #[cfg(desktop)]
+                if let (Ok(index), Some(recent)) =
+                    (index.parse::<usize>(), app.try_state::<RecentMenu>())
+                {
+                    let path = recent.paths.lock().ok().and_then(|p| p.get(index).cloned());
+                    if let Some(path) = path {
+                        let _ = app.emit("menu-open-recent", path);
+                    }
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -972,6 +1032,7 @@ pub fn run() {
             omr_set_settings,
             omr_download_models,
             import_pdf,
+            set_recent_documents,
             get_project_source_pdf_pages,
             get_project_measure_map,
             omr_reanalyze_measure,

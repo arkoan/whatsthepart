@@ -676,6 +676,14 @@ export class WebAdapter implements PlatformAdapter {
     return () => {};
   }
 
+  async setRecentDocuments(_paths: string[]): Promise<void> {
+    return;
+  }
+
+  async onOpenRecent(_listener: (path: string) => void): Promise<() => void> {
+    return () => {};
+  }
+
   async syncParts(
     parts: PartConfig[],
     transpositionSemitones: number,

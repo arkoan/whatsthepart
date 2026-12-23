@@ -326,7 +326,7 @@ export function BookSidebar({
             onClick={() => onExportBook(activeBook.book_id)}
           >
             <Download size={12} />
-            Exporter le Book
+            Enregistrer sous…
           </button>
         )}
 
@@ -337,14 +337,14 @@ export function BookSidebar({
             onClick={onImportBookNative}
           >
             <Upload size={12} />
-            Importer un Book
+            Ouvrir un Book…
           </button>
         )}
 
         {onImportChoralbookFile && (
           <label className="btn-secondary-sm file-upload-btn">
             <Upload size={12} />
-            Importer un Book
+            Ouvrir un Book…
             <input
               type="file"
               accept=".choralbook,.zip"

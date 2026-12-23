@@ -108,6 +108,9 @@ pub struct BookPayload {
     pub updated_at: String,
     #[serde(default)]
     pub items: Vec<BookItem>,
+    /// Fichier `.choralbook` auquel ce Book est enregistré (Fichier > Enregistrer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
