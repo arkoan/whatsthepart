@@ -985,6 +985,12 @@ export class WebAdapter implements PlatformAdapter {
     }
 
     localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
+    // Les chemins du Book sont ceux de l'ordinateur qui l'a exporté : on les repointe vers
+    // les partitions qui viennent d'être extraites.
+    book.items = book.items.map((item) => {
+      const name = item.file_path.split(/[\\/]/).pop() ?? "";
+      return projects[`scores/${name}`] ? { ...item, file_path: `scores/${name}` } : item;
+    });
     await this.saveBook(book);
 
     return {

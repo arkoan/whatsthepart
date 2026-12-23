@@ -296,7 +296,10 @@ pub fn list_books(data_dir: &Path) -> Result<Vec<BookPayload>, String> {
             .map_err(|err| err.to_string())
             .and_then(|raw| serde_json::from_str::<BookPayload>(&raw).map_err(|e| e.to_string()))
         {
-            Ok(book) => books.push(book),
+            Ok(mut book) => {
+                relocate_book_items(data_dir, &mut book);
+                books.push(book)
+            }
             Err(err) => log::warn!("Book ignoré ({}): {err}", path.display()),
         }
     }
@@ -421,6 +424,13 @@ pub fn import_choralbook(data_dir: &Path, src_path: &Path) -> Result<BookSummary
         }
     }
 
+    let mut book = book;
+    for item in &mut book.items {
+        let name = score_file_name(&item.file_path);
+        if !name.is_empty() {
+            item.file_path = scores_dir.join(name).to_string_lossy().into_owned();
+        }
+    }
     save_book(data_dir, &book)?;
 
     Ok(BookSummary {
@@ -447,6 +457,31 @@ fn sanitize_id(id: &str) -> Result<String, String> {
         return Err("Identifiant de Book invalide".to_string());
     }
     Ok(sanitized)
+}
+
+/// Nom du fichier `.choral` d'un chemin enregistré, quel que soit le système qui l'a écrit
+/// (séparateurs `/` ou `\\`).
+fn score_file_name(file_path: &str) -> &str {
+    file_path.rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+/// Repointe vers `scores/` les partitions d'un Book dont le chemin n'existe plus sur cette
+/// machine (Book importé d'un autre ordinateur avant la correction de l'import).
+fn relocate_book_items(data_dir: &Path, book: &mut BookPayload) {
+    let scores_dir = data_dir.join(SCORES_SUBDIR);
+    for item in &mut book.items {
+        if resolve_score_path(data_dir, &item.file_path).is_file() {
+            continue;
+        }
+        let name = score_file_name(&item.file_path);
+        if name.is_empty() {
+            continue;
+        }
+        let candidate = scores_dir.join(name);
+        if candidate.is_file() {
+            item.file_path = candidate.to_string_lossy().into_owned();
+        }
+    }
 }
 
 fn resolve_score_path(data_dir: &Path, file_path: &str) -> PathBuf {
@@ -525,4 +560,61 @@ fn default_satb_parts() -> Vec<PartConfig> {
             volume: 1.0,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wtp-books-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Un Book exporté sur un ordinateur puis importé sur un autre retrouve ses partitions,
+    /// même si les chemins d'origine (absolus, d'un autre système) n'existent pas ici.
+    #[test]
+    fn imported_book_points_to_extracted_scores() {
+        let src = fresh_dir("src");
+        let dst = fresh_dir("dst");
+        let scores = ensure_subdir(&src, SCORES_SUBDIR).unwrap();
+        fs::write(scores.join("chant-a.choral"), b"A").unwrap();
+        fs::write(scores.join("chant-b.choral"), b"B").unwrap();
+        let book: BookPayload = serde_json::from_value(serde_json::json!({
+            "book_id": "repertoire",
+            "title": "Répertoire",
+            "updated_at": "2026-12-23",
+            "items": [
+                { "score_id": "a", "file_path": scores.join("chant-a.choral").to_string_lossy(), "order": 0 },
+                { "score_id": "b", "file_path": scores.join("chant-b.choral").to_string_lossy(), "order": 1 }
+            ]
+        }))
+        .unwrap();
+        save_book(&src, &book).unwrap();
+        let archive = src.join("repertoire.choralbook");
+        export_choralbook(&src, "repertoire", &archive).unwrap();
+        fs::remove_dir_all(src.join(SCORES_SUBDIR)).unwrap();
+
+        import_choralbook(&dst, &archive).unwrap();
+        let books = list_books(&dst).unwrap();
+        assert_eq!(books.len(), 1);
+        for item in &books[0].items {
+            let path = PathBuf::from(&item.file_path);
+            assert!(path.starts_with(dst.join(SCORES_SUBDIR)), "{}", item.file_path);
+            assert!(path.is_file());
+        }
+
+        // Book déjà importé avec des chemins d'un autre ordinateur (Windows ici) : réparé à la lecture.
+        let mut broken = books[0].clone();
+        broken.book_id = "ancien".into();
+        broken.items[0].file_path = r"C:\Users\x\AppData\Roaming\app\scores\chant-a.choral".into();
+        save_book(&dst, &broken).unwrap();
+        let repaired = list_books(&dst).unwrap().into_iter().find(|b| b.book_id == "ancien").unwrap();
+        assert!(PathBuf::from(&repaired.items[0].file_path).is_file());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
 }
