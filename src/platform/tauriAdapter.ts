@@ -183,6 +183,18 @@ export class TauriAdapter implements PlatformAdapter {
     });
   }
 
+  async setUnsavedChanges(unsaved: boolean): Promise<void> {
+    await invoke<void>("set_unsaved_changes", { unsaved });
+  }
+
+  async onQuitRequested(listener: () => void): Promise<() => void> {
+    return listen("app-quit-requested", () => listener());
+  }
+
+  async quitApp(): Promise<void> {
+    await invoke<void>("quit_app");
+  }
+
   async syncParts(
     parts: PartConfig[],
     transpositionSemitones: number,

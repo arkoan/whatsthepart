@@ -24,6 +24,7 @@ import { useTempoTap } from "./hooks/useTempoTap";
 import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
 import { SingingModal } from "./components/SingingModal";
 import { AppUpdateModal } from "./components/AppUpdateModal";
+import { UnsavedChangesModal, type UnsavedChoice } from "./components/UnsavedChangesModal";
 import { WhatsThePartLogo } from "./components/WhatsThePartLogo";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
@@ -79,6 +80,33 @@ export default function App() {
     initialSession.bookId ?? "",
   );
   const [activeScoreId, setActiveScoreId] = useState<string>("");
+  // Books modifiés depuis leur dernier enregistrement dans leur fichier.
+  const [dirtyBooks, setDirtyBooks] = useState<Set<string>>(() => new Set());
+  const dirtyBooksRef = useRef(dirtyBooks);
+  dirtyBooksRef.current = dirtyBooks;
+  const markDirty = useCallback((ids: string[]) => {
+    setDirtyBooks((prev) => {
+      if (ids.every((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      ids.forEach((id) => next.add(id));
+      return next;
+    });
+  }, []);
+  const markClean = useCallback((ids: string[]) => {
+    setDirtyBooks((prev) => {
+      if (!ids.some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    void adapter.setUnsavedChanges(dirtyBooks.size > 0).catch(() => {});
+  }, [adapter, dirtyBooks]);
+  const [unsavedPrompt, setUnsavedPrompt] = useState<{
+    titles: string[];
+    resolve: (choice: UnsavedChoice) => void;
+  } | null>(null);
   const [recentBooks, setRecentBooks] = useState<string[]>(
     initialSession.recentBooks ?? [],
   );
@@ -225,6 +253,7 @@ export default function App() {
       if (booksToSave.length > 0) {
         booksRef.current = updatedBooks;
         setBooks(updatedBooks);
+        markDirty(booksToSave.map((b) => b.book_id));
       }
 
       pendingBpmSaveRef.current = {
@@ -240,7 +269,7 @@ export default function App() {
         flushPendingBpmSave();
       }, 380);
     },
-    [flushPendingBpmSave],
+    [flushPendingBpmSave, markDirty],
   );
 
   useEffect(() => {
@@ -483,7 +512,8 @@ export default function App() {
   );
 
   const persistBook = useCallback(
-    async (updatedBook: BookPayload) => {
+    async (updatedBook: BookPayload, opts?: { clean?: boolean }) => {
+      if (!opts?.clean) markDirty([updatedBook.book_id]);
       const stamped: BookPayload = {
         ...updatedBook,
         updated_at: new Date().toISOString(),
@@ -496,7 +526,7 @@ export default function App() {
       });
       await adapter.saveBook(stamped);
     },
-    [adapter],
+    [adapter, markDirty],
   );
 
   const applyVoicePreference = useCallback(
@@ -785,6 +815,7 @@ export default function App() {
 
   /** Ouvre un Book enregistré dans un fichier .choralbook et le relie à ce fichier. */
   const openBookDocument = async (path: string) => {
+    if (!(await confirmLeave([activeBook?.book_id]))) return;
     try {
       const summary = await adapter.importChoralbook(path);
       const refreshed = await adapter.listBooks();
@@ -795,6 +826,7 @@ export default function App() {
         const next = refreshed.map((b) => (b.book_id === linked.book_id ? linked : b));
         booksRef.current = next;
         setBooks(next);
+        markClean([linked.book_id]);
         setActiveBookId(linked.book_id);
         if (linked.items.length > 0) {
           const sorted = [...linked.items].sort((x, y) => x.order - y.order);
@@ -932,11 +964,77 @@ export default function App() {
       defaultPath: book.document_path ?? `${slug}.choralbook`,
       filters: [{ name: "Book What's The Part! (.choralbook)", extensions: ["choralbook"] }],
     });
-    if (!dest) return;
-    await persistBook({ ...book, document_path: dest });
+    if (!dest) return false;
+    await persistBook({ ...book, document_path: dest }, { clean: true });
     await adapter.exportChoralbook(book.book_id, dest);
+    markClean([book.book_id]);
     addRecentBook(dest);
     setStatusMessage(`Book « ${book.title} » enregistré dans ${fileNameOf(dest)}.`);
+    return true;
+  };
+
+  /** Écrit un Book dans son fichier (le demande s'il n'en a pas). Faux si abandonné. */
+  const saveBookToFile = async (target: BookPayload): Promise<boolean> => {
+    const book =
+      target.book_id === activeBook?.book_id ? ((await saveCurrentScore()) ?? target) : target;
+    if (!book.document_path) return saveBookAs(book);
+    await adapter.exportChoralbook(book.book_id, book.document_path);
+    markClean([book.book_id]);
+    addRecentBook(book.document_path);
+    return true;
+  };
+
+  /** « Ignorer » : revient à la version enregistrée dans le fichier du Book. */
+  const revertBookFromFile = async (book: BookPayload) => {
+    if (!book.document_path) return;
+    try {
+      await adapter.importChoralbook(book.document_path);
+      const refreshed = await adapter.listBooks();
+      const next = refreshed.map((b) =>
+        b.book_id === book.book_id ? { ...b, document_path: book.document_path } : b,
+      );
+      const restored = next.find((b) => b.book_id === book.book_id);
+      if (restored) await adapter.saveBook(restored);
+      booksRef.current = next;
+      setBooks(next);
+      if (restored && book.book_id === activeBook?.book_id) {
+        const current = restored.items.find((i) => i.score_id === activeScoreId);
+        if (current) await openBookItem(current);
+      }
+    } catch {
+      // Fichier déplacé ou illisible : on garde la version de la bibliothèque.
+    }
+  };
+
+  /**
+   * Avant de quitter un Book (changer de Book, en ouvrir un autre, quitter) : propose
+   * d'enregistrer ses modifications. Faux si le musicien annule.
+   */
+  const confirmLeave = async (ids: (string | null | undefined)[]): Promise<boolean> => {
+    if (adapter.capabilities.runtime !== "tauri") return true;
+    const targets = booksRef.current.filter(
+      (b) => ids.includes(b.book_id) && dirtyBooksRef.current.has(b.book_id),
+    );
+    if (targets.length === 0) return true;
+    const choice = await new Promise<UnsavedChoice>((resolve) =>
+      setUnsavedPrompt({ titles: targets.map((b) => b.title), resolve }),
+    );
+    setUnsavedPrompt(null);
+    if (choice === "cancel") return false;
+    try {
+      if (choice === "ignore") {
+        for (const b of targets) await revertBookFromFile(b);
+        markClean(targets.map((b) => b.book_id));
+        return true;
+      }
+      for (const b of targets) {
+        if (!(await saveBookToFile(b))) return false;
+      }
+      return true;
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Échec de l'enregistrement.");
+      return false;
+    }
   };
 
   /** Fichier > Enregistrer : le Book dans son fichier (demandé la première fois). */
@@ -946,6 +1044,7 @@ export default function App() {
       if (adapter.capabilities.runtime === "tauri" && book) {
         if (book.document_path) {
           await adapter.exportChoralbook(book.book_id, book.document_path);
+          markClean([book.book_id]);
           addRecentBook(book.document_path);
           setStatusMessage(
             `Book « ${book.title} » enregistré dans ${fileNameOf(book.document_path)}.`,
@@ -1055,6 +1154,7 @@ export default function App() {
       }
       booksRef.current = updated;
       setBooks(updated);
+      markDirty(toSave.map((b) => b.book_id));
       for (const book of toSave) {
         void adapter.saveBook(book).catch((err) => {
           setStatusMessage(err instanceof Error ? err.message : String(err));
@@ -1062,7 +1162,7 @@ export default function App() {
       }
       return true;
     },
-    [adapter, isCurrentScoreItem],
+    [adapter, isCurrentScoreItem, markDirty],
   );
 
   const handleAddMarker = useCallback(
@@ -1394,6 +1494,7 @@ export default function App() {
   const handleChangeTransposition = async (semitones: number) => {
     const clamped = Math.max(-12, Math.min(12, semitones));
     setMeta((prev) => ({ ...prev, transposition_semitones: clamped }));
+    if (activeBook) markDirty([activeBook.book_id]);
     await adapter.setTransposition(clamped);
   };
 
@@ -1405,6 +1506,7 @@ export default function App() {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/(^-|-$)/g, "");
+    if (!(await confirmLeave([activeBook?.book_id]))) return;
     const newBook: BookPayload = {
       schema_version: 1,
       book_id: `book-${slug || Date.now()}`,
@@ -1581,6 +1683,24 @@ export default function App() {
     };
   }, [adapter]);
 
+  // Fermeture de la fenêtre / Quitter avec des modifications non enregistrées.
+  const quitRef = useRef<() => void>(() => {});
+  quitRef.current = () =>
+    void (async () => {
+      if (await confirmLeave([...dirtyBooksRef.current])) await adapter.quitApp();
+    })();
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void adapter
+      .onQuitRequested(() => quitRef.current())
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [adapter]);
+
   // Fichier > Ouvrir récent.
   const openRecentRef = useRef<(path: string) => void>(() => {});
   openRecentRef.current = (path: string) => void openBookDocument(path);
@@ -1630,7 +1750,12 @@ export default function App() {
           />
         }
         onClose={() => setIsSidebarOpen(false)}
-        onSelectBook={setActiveBookId}
+        onSelectBook={(id) =>
+          void (async () => {
+            if (id !== activeBook?.book_id && !(await confirmLeave([activeBook?.book_id]))) return;
+            setActiveBookId(id);
+          })()
+        }
         onSelectItem={(item) => void openBookItem(item)}
         onCreateBook={(title) => void handleCreateBook(title)}
         onOpenBookProperties={() =>
@@ -1859,6 +1984,13 @@ export default function App() {
         onExportBook={(bookId) => void handleExportBook(bookId)}
       />
 
+      {unsavedPrompt && (
+        <UnsavedChangesModal
+          titles={unsavedPrompt.titles}
+          onChoice={(choice) => unsavedPrompt.resolve(choice)}
+        />
+      )}
+
       {appUpdate && (
         <AppUpdateModal adapter={adapter} update={appUpdate} onClose={() => setAppUpdate(null)} />
       )}
@@ -1901,6 +2033,7 @@ export default function App() {
           onClose={() => setRepairTarget(null)}
           onMeasureApplied={(updatedXml, partLabel, mNum) => {
             setMusicxml(updatedXml);
+            if (activeBook) markDirty([activeBook.book_id]);
             setStatusMessage(
               `Mesure ${mNum} (${partLabel}) corrigée et enregistrée.`,
             );

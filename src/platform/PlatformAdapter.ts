@@ -91,6 +91,10 @@ export interface PlatformAdapter {
   /** Fichier > Ouvrir récent : liste affichée et choix d'un fichier. */
   setRecentDocuments(paths: string[]): Promise<void>;
   onOpenRecent(listener: (path: string) => void): Promise<() => void>;
+  /** Modifications non enregistrées : la fermeture demande alors confirmation à l'interface. */
+  setUnsavedChanges(unsaved: boolean): Promise<void>;
+  onQuitRequested(listener: () => void): Promise<() => void>;
+  quitApp(): Promise<void>;
 
   // Audio temps réel & mixage par pupitre
   syncParts(parts: PartConfig[], transpositionSemitones: number): Promise<void>;

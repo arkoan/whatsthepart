@@ -665,6 +665,27 @@ async fn gdrive_share_book(
         .await
 }
 
+/// Des modifications d'un Book ne sont pas encore écrites dans son fichier : la fermeture de la
+/// fenêtre et « Quitter » passent alors par la fenêtre « Enregistrer / Ignorer » de l'interface.
+static UNSAVED_CHANGES: AtomicBool = AtomicBool::new(false);
+static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn set_unsaved_changes(unsaved: bool) {
+    UNSAVED_CHANGES.store(unsaved, Ordering::SeqCst);
+}
+
+/// Quitte après la réponse du musicien (enregistré ou ignoré).
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    QUIT_CONFIRMED.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+fn quit_needs_confirmation() -> bool {
+    UNSAVED_CHANGES.load(Ordering::SeqCst) && !QUIT_CONFIRMED.load(Ordering::SeqCst)
+}
+
 /// Sous-menu « Ouvrir récent » et la liste des Books qu'il propose.
 #[cfg(desktop)]
 struct RecentMenu {
@@ -872,7 +893,7 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
                 &PredefinedMenuItem::hide_others(app, Some("Masquer les autres"))?,
                 &PredefinedMenuItem::show_all(app, Some("Tout afficher"))?,
                 &PredefinedMenuItem::separator(app)?,
-                &PredefinedMenuItem::quit(app, Some("Quitter What's The Part!"))?,
+                &MenuItem::with_id(app, "quit", "Quitter What's The Part!", true, Some("CmdOrCtrl+Q"))?,
             ],
         )?;
         Menu::with_items(
@@ -996,8 +1017,24 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if quit_needs_confirmation() {
+                    api.prevent_close();
+                    let _ = window.emit("app-quit-requested", ());
+                }
+            }
+        })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
+            if id == "quit" {
+                if quit_needs_confirmation() {
+                    let _ = app.emit("app-quit-requested", ());
+                } else {
+                    app.exit(0);
+                }
+                return;
+            }
             if matches!(
                 id,
                 "open"
@@ -1033,6 +1070,8 @@ pub fn run() {
             omr_download_models,
             import_pdf,
             set_recent_documents,
+            set_unsaved_changes,
+            quit_app,
             get_project_source_pdf_pages,
             get_project_measure_map,
             omr_reanalyze_measure,

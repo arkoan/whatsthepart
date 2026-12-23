@@ -684,6 +684,18 @@ export class WebAdapter implements PlatformAdapter {
     return () => {};
   }
 
+  async setUnsavedChanges(_unsaved: boolean): Promise<void> {
+    return;
+  }
+
+  async onQuitRequested(_listener: () => void): Promise<() => void> {
+    return () => {};
+  }
+
+  async quitApp(): Promise<void> {
+    return;
+  }
+
   async syncParts(
     parts: PartConfig[],
     transpositionSemitones: number,
