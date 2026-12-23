@@ -25,7 +25,7 @@ Application multiplateforme **hors ligne et sans abonnement** conçue pour les c
 
 ## Installation
 
-Les installeurs sont publiés dans les [releases GitHub](https://github.com/arkoan/whatsthepart/releases).
+**Télécharger la dernière version : <https://github.com/arkoan/whatsthepart/releases/latest>** (rubrique *Assets* en bas de la page).
 
 - **macOS 11 ou plus récent, Mac Apple Silicon (M1 et suivants)** : ouvrir le `.dmg` et glisser *What's The Part!* dans Applications. L'application n'est pas signée par Apple : au premier lancement, macOS la bloque ; ouvrir *Réglages Système > Confidentialité et sécurité* et cliquer sur « Ouvrir quand même ».
 - **Windows 10/11** : lancer `…-setup.exe` (installation pour l'utilisateur, sans droits administrateur) ou le `.msi`. Si SmartScreen s'affiche : « Informations complémentaires » > « Exécuter quand même ».
