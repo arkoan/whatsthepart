@@ -1,4 +1,4 @@
-# Spécification Fonctionnelle — What's The Part! (`v1.2.1`)
+# Spécification Fonctionnelle — What's The Part! (`v1.2.2`)
 
 ## 1. Vision produit
 Offrir aux choristes et chefs de chœur une application **simple, légère, autonome et sans abonnement** (**macOS, Windows, Android** et **Web PWA**) au vocabulaire **100 % musicien** (sans jargon technique) pour importer une partition PDF, répéter sa propre voix avec un mixage fin, vérifier une note à l'oreille au simple clic, suivre le rythme réel d'une répétition, corriger rapidement une mesure sur portée interactive et organiser ses programmes en **Books**.
@@ -13,7 +13,7 @@ Offrir aux choristes et chefs de chœur une application **simple, légère, auto
 
 ---
 
-## 3. Fonctionnalités implémentées (`v1.2.1`)
+## 3. Fonctionnalités implémentées (`v1.2.2`)
 
 ### F1 — Import PDF hors ligne & ouverture de partitions
 * **Popup d'import PDF compacte** avec info-bulles explicatives (`?`) :
@@ -87,7 +87,7 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
 ### F7 — Chant avec les paroles (application de bureau)
 * Bouton **Chant** dans les outils de répétition : une fenêtre propose d'installer les voix (une fois, ~1,1 Go : voix de femme CHiAKi, voix d'hommes TIGER et Canary, prononciation anglaise), puis de **générer le chant** au tempo effectif actuel, langue *Automatique / Anglais / Français*.
 * Avancement visible **piste par piste** (préparation de la voix, paroles et syllabes, chant phrase par phrase, effet de salle, mise à niveau, enregistrement) ; annulable.
-* Voix par pupitre : *Soprano / Alto* → CHiAKi ; *Ténor* → TIGER ; *Baryton / Basse* → Canary. Chant **juste et stable** (expressivité de hauteur neutralisée) avec une légère réverbération de salle ; un pupitre sans paroles est chanté sur « loo / lou ».
+* Voix par pupitre : *Soprano / Alto* → CHiAKi ; *Ténor* → TIGER ; *Baryton / Basse* → Canary. Chant **juste** avec une légère réverbération de salle. **Interprétation** réglable par pupitre sur 5 niveaux (*Droit, Sobre, Naturel, Expressif, Très expressif* ; *Naturel* par défaut, mémorisé par nom de pupitre) : vibrato, attaques et liaisons de plus en plus présents, le centre de chaque note restant juste à tous les niveaux ; un pupitre sans paroles est chanté sur « loo / lou ».
 * Lecture : les pistes chantées remplacent les instruments des pupitres concernés et sont **mixées en temps réel** (En avant, Solo, Égal, Muet, volume). Si le tempo diffère du tempo de génération, la lecture repasse aux instruments ; elle revient au chant dès que le tempo d'origine est rétabli. Une modification de la partition (notes, paroles) ou de la transposition demande une nouvelle génération.
 
 ---

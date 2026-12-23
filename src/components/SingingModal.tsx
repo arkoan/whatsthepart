@@ -10,7 +10,7 @@ import type {
   SingingStatus,
 } from "../types/choral";
 import { loadSession, saveSession } from "../services/session";
-import {
+import { DEFAULT_EXPRESSION, EXPRESSION_LEVELS,
   COMMON_SINGING_RESOURCES,
   SINGING_VOICES,
   defaultVoiceFor,
@@ -150,6 +150,14 @@ export function SingingModal({
     setVoiceChoices(next);
     saveSession({ singingVoices: next });
   };
+  // Interprétation choisie par nom de pupitre, gardée elle aussi d'une partition à l'autre.
+  const [expressions, setExpressions] = useState<Record<string, number>>(() => loadSession().singingExpressions ?? {});
+  const expressionFor = (label: string): number => expressions[label] ?? DEFAULT_EXPRESSION;
+  const chooseExpression = (label: string, level: number) => {
+    const next = { ...expressions, [label]: level };
+    setExpressions(next);
+    saveSession({ singingExpressions: next });
+  };
   const [partStates, setPartStates] = useState<Record<string, PartState>>({});
   const [overall, setOverall] = useState(0);
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
@@ -271,7 +279,9 @@ export function SingingModal({
         bpm,
         transposition,
         language,
-        parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label, voice: voiceFor(p.label) })),
+        parts: singingParts.map((p) => ({ part_id: p.part_id, label: p.label, voice: voiceFor(p.label),
+          expression: expressionFor(p.label),
+        })),
         speed,
       });
       onGenerated(m);
@@ -428,6 +438,19 @@ export function SingingModal({
                     ) : (
                       <span className="muted-hint">aucune voix pour cette langue</span>
                     )}
+                    <select
+                      className="singing-expression-select"
+                      aria-label={`Interprétation pour ${p.label}`}
+                      title="Interprétation : de la ligne droite au chant le plus expressif (vibrato, attaques, liaisons). Les notes restent justes à tous les niveaux."
+                      value={expressionFor(p.label)}
+                      onChange={(e) => chooseExpression(p.label, Number(e.target.value))}
+                    >
+                      {EXPRESSION_LEVELS.map((x) => (
+                        <option key={x.level} value={x.level}>
+                          {x.label}
+                        </option>
+                      ))}
+                    </select>
                   </li>
                 ))}
               </ul>

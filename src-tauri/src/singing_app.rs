@@ -540,6 +540,16 @@ pub struct SingingPartRequest {
     /// Voix choisie (identifiant de `VOICES`) ; absente : voix par défaut du pupitre.
     #[serde(default)]
     pub voice: Option<String>,
+    /// Interprétation, de 0 (droit) à 4 (très expressif) ; absente : 2 (naturel).
+    #[serde(default)]
+    pub expression: Option<u8>,
+}
+
+/// Expressivité transmise au modèle de hauteur pour un niveau d'interprétation (0 à 4) : de la
+/// ligne droite (0) à l'expressivité complète de la voix (1). Mesuré : le centre des notes reste
+/// à moins de 5 centièmes de demi-ton de la note écrite à tous les niveaux.
+pub fn expressiveness_for_level(level: Option<u8>) -> f32 {
+    f32::from(level.unwrap_or(2).min(4)) * 0.25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -780,6 +790,7 @@ pub fn generate(data_dir: &Path, req: &SingingRequest, cancel: &AtomicBool, mut 
                             }
                             let vb = &mut loaded.as_mut().expect("voix chargée").2;
                             vb.gender = 0.0;
+                            vb.expressiveness = expressiveness_for_level(p.expression);
                             emit("lyrics", 0, 0, 0.02);
                             let n_phr = phrases.len().max(1);
                             let mut waves: Vec<Vec<f32>> = vec![Vec::new(); lines_ref[k].max(1)];
@@ -1033,6 +1044,14 @@ mod tests {
     }
 
     #[test]
+    fn expression_levels_map_to_expressiveness() {
+        assert_eq!(expressiveness_for_level(None), 0.5);
+        assert_eq!(expressiveness_for_level(Some(0)), 0.0);
+        assert_eq!(expressiveness_for_level(Some(4)), 1.0);
+        assert_eq!(expressiveness_for_level(Some(9)), 1.0);
+    }
+
+    #[test]
     fn sections_get_their_voice() {
         assert_eq!(voice_for_part("Soprano").id, "chiaki");
         assert_eq!(voice_for_part("Alto 2").id, "chiaki");
@@ -1045,6 +1064,7 @@ mod tests {
             part_id: "P1".into(),
             label: label.into(),
             voice: voice.map(Into::into),
+            expression: None,
         };
         assert_eq!(voice_for_request(&req("Soprano", Some("canary_spark"))).color, Some("canary_spark"));
         assert_eq!(voice_for_request(&req("Ténor", Some("inconnue"))).id, "tiger_fresh");
@@ -1116,7 +1136,7 @@ mod bench {
             .filter_map(|b| {
                 let i = b.find("id=\"")? + 4;
                 let id = b[i..i + b[i..].find('"')?].to_string();
-                Some(SingingPartRequest { label: singing::part_label(&xml, &id), part_id: id, voice: None })
+                Some(SingingPartRequest { label: singing::part_label(&xml, &id), part_id: id, voice: None, expression: None })
             })
             .collect();
         let speed = std::env::var("SINGING_SPEED").ok();

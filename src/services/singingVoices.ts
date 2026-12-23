@@ -51,3 +51,18 @@ export function voiceSingsLanguage(voice: SingingVoice, language: string): boole
   if (language === "en" || language === "fr") return voice.languages.includes(language);
   return voice.languages.includes("en") && voice.languages.includes("fr");
 }
+
+/**
+ * Niveaux d'interprétation proposés pour chaque pupitre : de la ligne parfaitement droite au
+ * chant le plus expressif (vibrato, attaques, liaisons). Le centre de chaque note reste juste à
+ * tous les niveaux.
+ */
+export const EXPRESSION_LEVELS = [
+  { level: 0, label: "Droit" },
+  { level: 1, label: "Sobre" },
+  { level: 2, label: "Naturel" },
+  { level: 3, label: "Expressif" },
+  { level: 4, label: "Très expressif" },
+] as const;
+
+export const DEFAULT_EXPRESSION = 2;

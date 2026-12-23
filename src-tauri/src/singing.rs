@@ -2112,6 +2112,9 @@ mod tests {
         if let Some(k) = std::env::var("SINGING_STEADY").ok().and_then(|v| v.parse().ok()) {
             vb.steadiness = k;
         }
+        if let Some(e) = std::env::var("SINGING_EXPR").ok().and_then(|v| v.parse().ok()) {
+            vb.expressiveness = e;
+        }
         println!("pupitre « {label} » → timbre {}", if vb.gender > 0.0 { format!("homme ({:.1})", vb.gender) } else { "femme".into() });
         println!("chargement : {:.1}s", t.elapsed().as_secs_f32());
         let t = std::time::Instant::now();

@@ -448,6 +448,8 @@ export interface SingingPartRequest {
   label: string;
   /** Voix choisie (identifiant de `SINGING_VOICES`) ; absente : voix par défaut du pupitre. */
   voice?: string;
+  /** Interprétation, de 0 (droit) à 4 (très expressif) ; absente : 2 (naturel). */
+  expression?: number;
 }
 
 export interface SingingRequest {

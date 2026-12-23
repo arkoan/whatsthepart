@@ -30,6 +30,8 @@ export interface AppSession {
   singingSpeed?: string;
   /** Voix de chant choisie par nom de pupitre. */
   singingVoices?: Record<string, string>;
+  /** Interprétation du chant (0 à 4) choisie par nom de pupitre. */
+  singingExpressions?: Record<string, number>;
   /** Books (.choralbook) ouverts ou enregistrés récemment, du plus récent au plus ancien. */
   recentBooks?: string[];
   viewer?: ViewerSession;

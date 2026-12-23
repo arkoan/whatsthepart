@@ -3676,6 +3676,19 @@ select {
   font: inherit;
   font-size: 0.82rem;
 }
+.singing-parts-preview li > span:first-child {
+  flex: 1;
+}
+.singing-expression-select {
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 0.82rem;
+}
+.singing-expression-select:focus,
 .singing-voice-select:focus {
   outline: 2px solid #10b981;
   outline-offset: 1px;
