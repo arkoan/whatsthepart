@@ -46,6 +46,7 @@ import {
   defaultPitchForClef,
   keySignatureRelSteps,
 } from "../services/measureEditing";
+import { DurationIcon } from "./DurationIcon";
 
 interface MeasureRepairModalProps {
   isOpen: boolean;
@@ -1155,14 +1156,14 @@ export function MeasureRepairModal({
                           rx={6}
                           className="staff-selection-halo"
                         />
-                        <text
-                          x={x}
-                          y={STAFF_Y_TOP + 36}
-                          textAnchor="middle"
+                        <DurationIcon
+                          noteType={restInfo.noteType}
+                          rest
+                          size={30}
+                          x={x - 12}
+                          y={STAFF_Y_TOP + 12}
                           className="staff-rest-glyph"
-                        >
-                          {restInfo.restSymbol}
-                        </text>
+                        />
                         {ev.dots > 0 && (
                           <circle
                             cx={x + 12}
@@ -1556,7 +1557,7 @@ export function MeasureRepairModal({
                       }
                       title={d.label}
                     >
-                      {d.symbol}
+                      <DurationIcon noteType={d.noteType} size={16} />
                     </button>
                   ))}
 

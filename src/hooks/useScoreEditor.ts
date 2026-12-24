@@ -15,6 +15,7 @@ import {
   nextSungIndex,
   pitchFromStaffStep,
   removeEvent,
+  replaceRestWithNote,
   setAlter,
   setDuration,
   setLyric,
@@ -236,6 +237,20 @@ export function useScoreEditor({
           const ev = ctx.events[hit.eventIndex];
           if (tool === "note" && hit.altKey && !hit.onLyric) {
             await applyResult(ctx, addChordNote(ctx.events, hit.eventIndex, pitch), { sound: true });
+            return;
+          }
+          // Outil Note sur un silence : il devient la note (le reste du silence est conservé).
+          if (tool === "note" && ev?.is_rest && !hit.onLyric) {
+            await applyResult(
+              ctx,
+              replaceRestWithNote(ctx.events, hit.eventIndex, makeEvent(duration, pitch)),
+              { sound: true },
+            );
+            return;
+          }
+          // Outil Silence sur une note : elle devient un silence de même durée.
+          if (tool === "rest" && ev && !ev.is_rest && !hit.onLyric) {
+            await applyResult(ctx, toggleRest(ctx.events, hit.eventIndex, pitch));
             return;
           }
           select(hit.eventIndex);

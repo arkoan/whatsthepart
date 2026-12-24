@@ -29,6 +29,8 @@ description: >-
    - **Mode édition** (`src/hooks/useScoreEditor.ts`, `src/components/EditToolbar.tsx`, opérations pures dans `src/services/measureEditing.ts`) :
      - `ScoreViewer` traduit un clic en `EditHit` (pupitre, mesure, note visée, indice d'insertion d'après l'abscisse, hauteur en demi-interlignes d'après les 5 `path` de `g.staff`). Les événements d'une mesure correspondent aux `g.note, g.rest, g.mRest` de sa portée **dans l'ordre du dessin** ; si leur nombre diffère (voix superposées, notes d'ornement), l'édition renvoie vers *Mesure détaillée…*.
      - Lecture de la mesure : `omrReanalyzeMeasure("", …, musicxml)` (sans PDF) ; écriture : `replaceMeasureInProject(projectPath, …)` à chaque modification (enregistrement immédiat), pile d'annulation de MusicXML (`saveProject` pour annuler / rétablir).
+     - Outil *Note* sur un silence : `replaceRestWithNote` (la fin du silence reste en silences) ; outil *Silence* sur une note : `toggleRest`. Zone de clic des silences élargie (≈ 2 interlignes) ; mesure à pause unique : tout clic sur la portée la vise.
+     - Figures de durée des boutons dessinées en SVG (`DurationIcon`) : les caractères Unicode de notes et silences (𝅝 𝅗𝅥 𝄻 𝄼 𝄽…) manquent dans les polices d'interface.
      - Sélection surlignée (`choral-edit-selected`, bleu, prime sur le survol) ; champ de paroles positionné sous la note (`.score-lyric-input`), `Entrée` / `Tab` / `Maj+Tab` / `Échap`.
      - Clavier en phase de capture (prioritaire sur les raccourcis de lecture, sauf `Espace`).
    - **Vue côte à côte (Partition + Original)** :

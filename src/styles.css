@@ -2958,13 +2958,11 @@ select {
 }
 
 .staff-rest-glyph {
-  font-size: 32px;
-  fill: var(--staff-ink-soft);
-  font-family: "Bravura", "Apple Symbols", "Segoe UI Symbol", serif;
+  color: var(--staff-ink-soft);
 }
 
 .staff-event-group.selected .staff-rest-glyph {
-  fill: var(--accent-strong);
+  color: var(--accent-strong);
 }
 
 .staff-triplet-label {

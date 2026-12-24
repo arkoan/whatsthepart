@@ -479,3 +479,35 @@ export function formatBeats(ticks: number, timeBeatType: number): string {
   if (found) return whole > 0 ? `${whole} ${found[1]}` : found[1];
   return value.toFixed(2).replace(".", ",");
 }
+
+/** Décompose une durée en silences usuels (du plus long au plus court). */
+export function restsForTicks(ticks: number): EditableMeasureEvent[] {
+  const out: EditableMeasureEvent[] = [];
+  let left = ticks;
+  for (const d of DURATION_CHOICES) {
+    while (left >= d.baseTicks) {
+      out.push(makeEvent({ noteType: d.noteType, dots: 0, triplet: false }, null));
+      left -= d.baseTicks;
+    }
+  }
+  return out;
+}
+
+/**
+ * Remplace le silence `idx` par la note `ev` : si la note est plus courte, la fin du silence
+ * reste en silences, et la mesure garde sa longueur.
+ */
+export function replaceRestWithNote(
+  events: EditableMeasureEvent[],
+  idx: number,
+  ev: EditableMeasureEvent,
+): EditResult {
+  const head = groupHead(events, idx);
+  const restEv = events[head];
+  if (!restEv || !restEv.is_rest) return insertEvent(events, idx, ev);
+  const next = cloneEvents(events);
+  const remainder = restEv.duration_ticks - ev.duration_ticks;
+  const filler = remainder > 0 ? restsForTicks(remainder) : [];
+  next.splice(head, 1, { ...ev, is_chord: false }, ...filler);
+  return { events: next, index: head };
+}

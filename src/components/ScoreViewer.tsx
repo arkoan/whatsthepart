@@ -1037,13 +1037,27 @@ export function ScoreViewer({
       const direct = target?.closest("g.note, g.rest, g.mRest, g.multiRest");
       if (direct && els.includes(direct)) hitEl = direct;
     }
+    const gap = ys.length >= 2 ? (ys[ys.length - 1] - ys[0]) / (ys.length - 1) : 8;
+    // Mesure qui ne contient qu'un silence (pause) : tout clic dans la portée le vise.
+    if (
+      !hitEl &&
+      els.length === 1 &&
+      !els[0].classList.contains("note") &&
+      ys.length >= 2 &&
+      clientY >= ys[0] - gap * 3 &&
+      clientY <= ys[ys.length - 1] + gap * 3
+    ) {
+      hitEl = els[0];
+    }
     if (!hitEl) {
       let bestD = Infinity;
       for (const el of els) {
         const r = headRect(el);
         if (r.width === 0 || r.height === 0) continue;
-        const rx = Math.max(r.width * 1.6, 10);
-        const ry = Math.max(r.height * 1.3, 9);
+        // Les silences sont petits (une pause fait une demi-interligne) : zone élargie.
+        const isRest = !el.classList.contains("note");
+        const rx = isRest ? Math.max(r.width * 1.8, gap * 2.2) : Math.max(r.width * 1.6, 10);
+        const ry = isRest ? Math.max(r.height * 1.5, gap * 2.2) : Math.max(r.height * 1.3, 9);
         const dx = (clientX - (r.left + r.width / 2)) / rx;
         const dy = (clientY - (r.top + r.height / 2)) / ry;
         const d = dx * dx + dy * dy;

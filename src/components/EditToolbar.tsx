@@ -13,6 +13,7 @@ import {
 import type { EditTool } from "../services/measureEditing";
 import { DURATION_CHOICES, formatBeats, isTripletEvent } from "../services/measureEditing";
 import type { useScoreEditor } from "../hooks/useScoreEditor";
+import { DurationIcon } from "./DurationIcon";
 
 type Editor = ReturnType<typeof useScoreEditor>;
 
@@ -33,7 +34,7 @@ const TOOLS: { id: EditTool; label: string; title: string; icon: React.ReactNode
     id: "rest",
     label: "Silence",
     title: "Clic sur la portée : ajouter un silence de la durée choisie à cet endroit",
-    icon: <span className="edit-tool-glyph">𝄽</span>,
+    icon: <DurationIcon noteType="quarter" rest size={14} />,
   },
   {
     id: "lyrics",
@@ -84,11 +85,14 @@ export function EditToolbar({ editor }: { editor: Editor }) {
           <button
             key={d.noteType}
             type="button"
-            className={`edit-btn music ${duration.noteType === d.noteType ? "active" : ""}`}
+            className={`edit-btn ${duration.noteType === d.noteType ? "active" : ""}`}
             onClick={() => editor.chooseDuration({ noteType: d.noteType })}
             title={`${d.label} (touche ${DURATION_KEY_HINT[d.noteType] ?? ""})`}
           >
-            {tool === "rest" || selectedEvent?.is_rest ? d.restSymbol : d.symbol}
+            <DurationIcon
+              noteType={d.noteType}
+              rest={tool === "rest" || Boolean(selectedEvent?.is_rest)}
+            />
           </button>
         ))}
         <button
@@ -145,7 +149,7 @@ export function EditToolbar({ editor }: { editor: Editor }) {
           onClick={editor.toggleRestSelection}
           title={selectedEvent?.is_rest ? "Changer le silence en note" : "Changer la note en silence"}
         >
-          {selectedEvent?.is_rest ? "♩" : "𝄽"}
+          <DurationIcon noteType="quarter" rest={!selectedEvent?.is_rest} size={16} />
         </button>
         <button
           type="button"

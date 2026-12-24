@@ -10,6 +10,7 @@ import {
   nextSungIndex,
   pitchFromStaffStep,
   removeEvent,
+  replaceRestWithNote,
   setDuration,
   setLyric,
   toggleRest,
@@ -85,5 +86,25 @@ describe("mode édition : opérations sur une mesure", () => {
     expect(formatBeats(168, 4)).toBe("3 ½");
     expect(formatBeats(192, 4)).toBe("4");
     expect(formatBeats(24, 8)).toBe("1");
+  });
+});
+
+describe("mode édition : silences", () => {
+  it("une note posée sur une pause garde la mesure complète", () => {
+    const pause = makeEvent({ noteType: "whole", dots: 0, triplet: false }, null);
+    const r = replaceRestWithNote([pause], 0, note("C"));
+    expect(r.index).toBe(0);
+    expect(r.events.map((e) => (e.is_rest ? `R${e.note_type}` : e.step))).toEqual([
+      "C",
+      "Rhalf",
+      "Rquarter",
+    ]);
+    expect(measureTicks(r.events)).toBe(192);
+  });
+
+  it("une note plus longue que le silence le remplace simplement", () => {
+    const r = replaceRestWithNote([rest()], 0, makeEvent({ noteType: "half", dots: 0, triplet: false }, { step: "D", alter: 0, octave: 4 }));
+    expect(r.events).toHaveLength(1);
+    expect(r.events[0].step).toBe("D");
   });
 });
