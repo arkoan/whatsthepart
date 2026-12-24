@@ -233,16 +233,18 @@ async fn replace_measure_in_project(
     events: Vec<EditableMeasureEvent>,
     attributes: Option<MeasureAttributeOverride>,
     musicxml_fallback: Option<String>,
+    sync_adjacent: Option<bool>,
 ) -> Result<String, String> {
     if path.trim().is_empty() {
         let xml = musicxml_fallback
             .ok_or_else(|| "Aucun projet actif ou MusicXML fourni.".to_string())?;
-        return homr_musicxml::replace_measure_in_musicxml_with_attributes(
+        return homr_musicxml::replace_measure_in_musicxml_with_options(
             &xml,
             &part_id,
             measure_number,
             &events,
             attributes.as_ref(),
+            sync_adjacent.unwrap_or(true),
         );
     }
 

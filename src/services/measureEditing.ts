@@ -226,7 +226,7 @@ export function keySignatureRelSteps(clef: string, keyFifths: number): number[] 
 // Une « position » est une note seule, un silence ou un accord (la tête et ses notes ajoutées).
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type EditTool = "select" | "note" | "rest" | "lyrics";
+export type EditTool = "select" | "note" | "rest" | "lyrics" | "link";
 
 export interface InputDuration {
   noteType: string;
@@ -427,11 +427,31 @@ export function setAlter(events: EditableMeasureEvent[], idx: number, alter: num
 }
 
 /** Liaison de tenue vers la note suivante (même hauteur), sur toute la position. */
+/**
+ * Liaison de prolongation au départ de la note `idx`. Une liaison a deux bouts : dans la même
+ * mesure, la note suivante de même hauteur reçoit (ou perd) l'arrivée de la liaison ; sans elle,
+ * l'enregistrement effacerait la liaison incomplète. Depuis la dernière note de la mesure,
+ * l'arrivée est posée dans la mesure suivante à l'enregistrement.
+ */
 export function toggleTieStart(events: EditableMeasureEvent[], idx: number): EditResult {
   const ev = events[idx];
   if (!ev || ev.is_rest) return { events, index: idx };
+  const on = !ev.tie_start;
   const next = cloneEvents(events);
-  next[idx] = { ...ev, tie_start: !ev.tie_start };
+  next[idx] = { ...ev, tie_start: on };
+  const following = groupEnd(events, groupHead(events, idx));
+  if (following < events.length && !events[following].is_rest) {
+    const end = groupEnd(events, following);
+    const sameStep = (e: EditableMeasureEvent) => e.step === ev.step && e.octave === ev.octave;
+    let target = -1;
+    for (let i = following; i < end; i += 1) {
+      if (sameStep(events[i])) {
+        target = i;
+        break;
+      }
+    }
+    if (target >= 0) next[target] = { ...next[target], tie_stop: on };
+  }
   return { events: next, index: idx };
 }
 
@@ -510,4 +530,74 @@ export function replaceRestWithNote(
   const filler = remainder > 0 ? restsForTicks(remainder) : [];
   next.splice(head, 1, { ...ev, is_chord: false }, ...filler);
   return { events: next, index: head };
+}
+
+/** Place de la note d'arrivée par rapport à celle de départ. */
+export type LinkRelation = "same-measure" | "next-measure" | "later-measure";
+
+export interface LinkPlan {
+  /** Prolongation (même note tenue, jouée d'un seul son) ou phrasé (notes différentes). */
+  kind: "tie" | "slur";
+  /** Vrai : la liaison est posée ; faux : elle existait et est retirée. */
+  on: boolean;
+  startEvents: EditableMeasureEvent[];
+  /** Mêmes événements que `startEvents` quand les deux notes sont dans la même mesure. */
+  endEvents: EditableMeasureEvent[];
+}
+
+/**
+ * Liaison entre une note de départ et une note d'arrivée choisies par le musicien. Deux notes
+ * qui se suivent à la même hauteur reçoivent une liaison de prolongation (une seule note jouée) ;
+ * sinon, une liaison de phrasé les relie. Relier deux notes déjà liées retire la liaison.
+ */
+export function planLink(
+  startEvents: EditableMeasureEvent[],
+  startIdx: number,
+  endEvents: EditableMeasureEvent[],
+  endIdx: number,
+  relation: LinkRelation,
+): LinkPlan | null {
+  const start = startEvents[startIdx];
+  const end = endEvents[endIdx];
+  if (!start || start.is_rest || !end || end.is_rest) return null;
+  const startNext = cloneEvents(startEvents);
+  const endNext = relation === "same-measure" ? startNext : cloneEvents(endEvents);
+
+  const startHead = groupHead(startEvents, startIdx);
+  const endHead = groupHead(endEvents, endIdx);
+  const consecutive =
+    relation === "same-measure"
+      ? groupEnd(startEvents, startHead) === endHead
+      : relation === "next-measure" &&
+        groupEnd(startEvents, startHead) >= startEvents.length &&
+        endHead === 0;
+
+  // Prolongation : la note de même hauteur dans la position d'arrivée (accord compris).
+  let tieTarget = -1;
+  if (consecutive) {
+    const stop = groupEnd(endEvents, endHead);
+    for (let i = endHead; i < stop; i += 1) {
+      const e = endEvents[i];
+      if (!e.is_rest && e.step === start.step && e.octave === start.octave) {
+        tieTarget = i;
+        break;
+      }
+    }
+  }
+  if (tieTarget >= 0) {
+    const on = !(start.tie_start && endEvents[tieTarget].tie_stop);
+    startNext[startIdx] = { ...startNext[startIdx], tie_start: on };
+    endNext[tieTarget] = {
+      ...endNext[tieTarget],
+      tie_stop: on,
+      // La note tenue garde l'altération de la note de départ.
+      ...(on ? { alter: start.alter } : {}),
+    };
+    return { kind: "tie", on, startEvents: startNext, endEvents: endNext };
+  }
+
+  const on = !(startEvents[startHead].slur_start && endEvents[endHead].slur_stop);
+  startNext[startHead] = { ...startNext[startHead], slur_start: on };
+  endNext[endHead] = { ...endNext[endHead], slur_stop: on };
+  return { kind: "slur", on, startEvents: startNext, endEvents: endNext };
 }

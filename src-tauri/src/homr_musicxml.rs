@@ -3311,6 +3311,19 @@ pub fn replace_measure_in_musicxml_with_attributes(
     replace_measure_in_musicxml_inner(xml, part_id, measure_number, new_events, attr_override, true)
 }
 
+/// Comme `replace_measure_in_musicxml_with_attributes`, avec `sync_adjacent = false` pour ne pas
+/// retoucher les mesures voisines (les deux bouts d'une liaison sont alors écrits par l'appelant).
+pub fn replace_measure_in_musicxml_with_options(
+    xml: &str,
+    part_id: &str,
+    measure_number: usize,
+    new_events: &[EditableMeasureEvent],
+    attr_override: Option<&MeasureAttributeOverride>,
+    sync_adjacent: bool,
+) -> Result<String, String> {
+    replace_measure_in_musicxml_inner(xml, part_id, measure_number, new_events, attr_override, sync_adjacent)
+}
+
 fn editable_onset_groups(events: &[EditableMeasureEvent]) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     let mut i = 0usize;
@@ -4704,6 +4717,39 @@ mod slur_edit_tests {
 <measure number="2"><note><pitch><step>B</step><alter>-1</alter><octave>2</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type><notations><slur number="1" type="stop"/></notations></note></measure>
 <measure number="3"><note><pitch><step>A</step><octave>2</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note></measure>
 </part></score-partwise>"#;
+
+    #[test]
+    fn link_tool_writes_both_ends_without_touching_neighbours() {
+        // Liaison de phrasé de la mesure 1 à la mesure 3 : la mesure 2 reste intacte.
+        let mut m1 = extract_editable_measure_from_musicxml(TWO_WHOLES, "P1", 1).unwrap();
+        m1.events[0].slur_start = true;
+        let out = replace_measure_in_musicxml_with_options(TWO_WHOLES, "P1", 1, &m1.events, None, false).unwrap();
+        let before_m2 = extract_editable_measure_from_musicxml(TWO_WHOLES, "P1", 2).unwrap();
+        let after_m2 = extract_editable_measure_from_musicxml(&out, "P1", 2).unwrap();
+        assert_eq!(before_m2.events[0].slur_stop, after_m2.events[0].slur_stop);
+        let mut m3 = extract_editable_measure_from_musicxml(&out, "P1", 3).unwrap();
+        m3.events[0].slur_stop = true;
+        let out = replace_measure_in_musicxml_with_options(&out, "P1", 3, &m3.events, None, false).unwrap();
+        assert!(extract_editable_measure_from_musicxml(&out, "P1", 1).unwrap().events[0].slur_start);
+        assert!(extract_editable_measure_from_musicxml(&out, "P1", 3).unwrap().events[0].slur_stop);
+    }
+
+    #[test]
+    fn tie_inside_a_measure_is_kept_when_both_ends_are_set() {
+        let mut m1 = extract_editable_measure_from_musicxml(TWO_WHOLES, "P1", 1).unwrap();
+        let mut a = m1.events[0].clone();
+        a.note_type = "half".to_string();
+        a.duration_ticks = 96;
+        a.slur_start = false;
+        let mut b = a.clone();
+        a.tie_start = true;
+        b.tie_stop = true;
+        m1.events = vec![a, b];
+        let out = replace_measure_in_musicxml_with_options(TWO_WHOLES, "P1", 1, &m1.events, None, false).unwrap();
+        let back = extract_editable_measure_from_musicxml(&out, "P1", 1).unwrap();
+        assert!(back.events[0].tie_start, "départ de liaison perdu");
+        assert!(back.events[1].tie_stop, "arrivée de liaison perdue");
+    }
 
     #[test]
     fn phrase_slur_across_barline_is_added_kept_and_removed() {

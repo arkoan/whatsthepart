@@ -36,7 +36,7 @@ import type {
   TransportAction,
   TransportState,
 } from "../types/choral";
-import type { PlatformAdapter } from "./PlatformAdapter";
+import type { PlatformAdapter, ReplaceMeasureOptions } from "./PlatformAdapter";
 
 export class TauriAdapter implements PlatformAdapter {
   readonly capabilities: PlatformCapabilities = {
@@ -116,6 +116,7 @@ export class TauriAdapter implements PlatformAdapter {
     events: EditableMeasureEvent[],
     attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
+    options?: ReplaceMeasureOptions,
   ): Promise<string> {
     return invoke<string>("replace_measure_in_project", {
       path,
@@ -124,6 +125,7 @@ export class TauriAdapter implements PlatformAdapter {
       events,
       attributes: attributes ?? null,
       musicxmlFallback: musicxmlFallback ?? null,
+      syncAdjacent: options?.syncAdjacent ?? true,
     });
   }
 

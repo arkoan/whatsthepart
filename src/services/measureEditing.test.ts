@@ -9,6 +9,7 @@ import {
   measureTicks,
   nextSungIndex,
   pitchFromStaffStep,
+  planLink,
   removeEvent,
   replaceRestWithNote,
   setDuration,
@@ -106,5 +107,42 @@ describe("mode édition : silences", () => {
     const r = replaceRestWithNote([rest()], 0, makeEvent({ noteType: "half", dots: 0, triplet: false }, { step: "D", alter: 0, octave: 4 }));
     expect(r.events).toHaveLength(1);
     expect(r.events[0].step).toBe("D");
+  });
+});
+
+describe("outil Liaison", () => {
+  it("lie deux notes voisines de même hauteur (un seul son), puis retire la liaison", () => {
+    const m = [note("C"), note("C"), note("D")];
+    const plan = planLink(m, 0, m, 1, "same-measure")!;
+    expect(plan.kind).toBe("tie");
+    expect(plan.startEvents[0].tie_start).toBe(true);
+    expect(plan.startEvents[1].tie_stop).toBe(true);
+    const undo = planLink(plan.startEvents, 0, plan.startEvents, 1, "same-measure")!;
+    expect(undo.on).toBe(false);
+    expect(undo.startEvents[0].tie_start).toBe(false);
+    expect(undo.startEvents[1].tie_stop).toBe(false);
+  });
+
+  it("lie la dernière note d'une mesure à la première de la suivante", () => {
+    const a = [note("C"), note("E")];
+    const b = [note("E"), note("F")];
+    const plan = planLink(a, 1, b, 0, "next-measure")!;
+    expect(plan.kind).toBe("tie");
+    expect(plan.startEvents[1].tie_start).toBe(true);
+    expect(plan.endEvents[0].tie_stop).toBe(true);
+  });
+
+  it("relie par une liaison de phrasé des notes différentes ou éloignées", () => {
+    const m = [note("C"), note("D"), note("E")];
+    const plan = planLink(m, 0, m, 2, "same-measure")!;
+    expect(plan.kind).toBe("slur");
+    expect(plan.startEvents[0].slur_start).toBe(true);
+    expect(plan.startEvents[2].slur_stop).toBe(true);
+    const far = planLink([note("C")], 0, [note("C")], 0, "later-measure")!;
+    expect(far.kind).toBe("slur");
+  });
+
+  it("ne relie pas un silence", () => {
+    expect(planLink([rest(), note("C")], 0, [rest(), note("C")], 1, "same-measure")).toBeNull();
   });
 });

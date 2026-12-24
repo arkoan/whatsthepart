@@ -14,6 +14,7 @@ import {
   measureTicks,
   nextSungIndex,
   pitchFromStaffStep,
+  planLink,
   removeEvent,
   replaceRestWithNote,
   setAlter,
@@ -95,6 +96,13 @@ export function useScoreEditor({
   const [warning, setWarning] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [redoStack, setRedoStack] = useState<string[]>([]);
+  /** Outil Liaison : note de départ choisie, en attente de la note d'arrivée. */
+  const [linkStart, setLinkStartState] = useState<EditSelection | null>(null);
+  const linkStartRef = useRef<EditSelection | null>(null);
+  const setLinkStart = useCallback((s: EditSelection | null) => {
+    linkStartRef.current = s;
+    setLinkStartState(s);
+  }, []);
 
   const xmlRef = useRef(musicxml);
   xmlRef.current = musicxml;
@@ -272,6 +280,56 @@ export function useScoreEditor({
     [partLabel],
   );
 
+  /** Pose (ou retire) la liaison entre deux notes d'un même pupitre, dans l'ordre de lecture. */
+  const applyLink = useCallback(
+    async (a: EditSelection, b: EditSelection) => {
+      if (a.eventIndex === null || b.eventIndex === null) return;
+      const before = xmlRef.current;
+      const ctxA = await contextFor(a.partId, a.measureNumber);
+      const same = a.measureNumber === b.measureNumber;
+      const ctxB = same ? ctxA : await loadContext(b.partId, b.measureNumber);
+      const plan = planLink(
+        ctxA.events,
+        a.eventIndex,
+        ctxB.events,
+        b.eventIndex,
+        same ? "same-measure" : b.measureNumber === a.measureNumber + 1 ? "next-measure" : "later-measure",
+      );
+      if (!plan) return;
+      try {
+        // Les deux bouts sont écrits ici : les mesures voisines ne doivent pas être retouchées.
+        const opts = { syncAdjacent: false };
+        let updated = await adapter.replaceMeasureInProject(
+          "", a.partId, a.measureNumber, plan.startEvents, null, before, opts,
+        );
+        if (!same) {
+          updated = await adapter.replaceMeasureInProject(
+            "", b.partId, b.measureNumber, plan.endEvents, null, updated, opts,
+          );
+        }
+        xmlRef.current = updated;
+        setUndoStack((u) => [...u.slice(-(UNDO_LIMIT - 1)), before]);
+        setRedoStack([]);
+        setMusicxml(updated);
+        setContext({ ...ctxB, xml: updated, events: plan.endEvents });
+        setSelection(b);
+        setWarning(null);
+        scheduleSave(updated);
+        onEdited();
+        onStatus(
+          plan.on
+            ? plan.kind === "tie"
+              ? "Notes liées : elles sont jouées comme une seule note."
+              : "Liaison de phrasé ajoutée."
+            : "Liaison retirée.",
+        );
+      } catch (err) {
+        onStatus(`Modification impossible : ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [adapter, contextFor, loadContext, onEdited, onStatus, scheduleSave, setMusicxml],
+  );
+
   const handleHit = useCallback(
     (hit: EditHit) =>
       enqueue(async () => {
@@ -279,6 +337,37 @@ export function useScoreEditor({
         setLyricEditing(false);
         if (!checkDrawable(ctx, hit.elementCount)) {
           setSelection({ partId: hit.partId, measureNumber: hit.measureNumber, eventIndex: null });
+          return;
+        }
+        if (tool === "link") {
+          const ev = hit.eventIndex !== null ? ctx.events[hit.eventIndex] : undefined;
+          if (hit.eventIndex === null || !ev || ev.is_rest) {
+            setLinkStart(null);
+            setSelection(null);
+            onStatus("Liaison : clique la note de départ, puis la note d'arrivée.");
+            return;
+          }
+          const here: EditSelection = {
+            partId: hit.partId,
+            measureNumber: hit.measureNumber,
+            eventIndex: hit.eventIndex,
+          };
+          const start = linkStartRef.current;
+          if (!start || start.partId !== hit.partId) {
+            setLinkStart(here);
+            setSelection(here);
+            playEvent(hit.partId, ev);
+            onStatus("Liaison : clique maintenant la note d'arrivée (même pupitre).");
+            return;
+          }
+          setLinkStart(null);
+          const order = (s: EditSelection) => s.measureNumber * 100000 + (s.eventIndex ?? 0);
+          if (order(start) === order(here)) {
+            onStatus("Liaison annulée.");
+            return;
+          }
+          const [a, b] = order(start) < order(here) ? [start, here] : [here, start];
+          await applyLink(a, b);
           return;
         }
         const pitch = pitchFromStaffStep(ctx.clef, hit.staffStep, ctx.keyFifths);
@@ -326,8 +415,13 @@ export function useScoreEditor({
         }
         select(null);
       }),
-    [applyResult, checkDrawable, contextFor, duration, enqueue, playEvent, tool],
+    [applyLink, applyResult, checkDrawable, contextFor, duration, enqueue, onStatus, playEvent, setLinkStart, tool],
   );
+
+  // Changer d'outil abandonne une liaison commencée.
+  useEffect(() => {
+    if (tool !== "link") setLinkStart(null);
+  }, [tool, setLinkStart]);
 
   const handleLyricOpen = useCallback(
     (hit: EditHit) =>
@@ -657,6 +751,7 @@ export function useScoreEditor({
 
   return {
     pitchDrag,
+    linkStart,
     editMode,
     setEditMode,
     tool,

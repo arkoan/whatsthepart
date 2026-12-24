@@ -1,11 +1,11 @@
 import {
   AlertTriangle,
   Check,
-  Link2,
   MousePointer2,
   Music2,
   Redo2,
   SlidersHorizontal,
+  Spline,
   Trash2,
   Type,
   Undo2,
@@ -35,6 +35,13 @@ const TOOLS: { id: EditTool; label: string; title: string; icon: React.ReactNode
     label: "Silence",
     title: "Clic sur la portée : ajouter un silence de la durée choisie à cet endroit",
     icon: <DurationIcon noteType="quarter" rest size={14} />,
+  },
+  {
+    id: "link",
+    label: "Liaison",
+    title:
+      "Clic sur la note de départ puis sur la note d'arrivée : même note tenue → notes liées (un seul son) ; notes différentes → liaison de phrasé. Relier deux notes déjà liées retire la liaison.",
+    icon: <Spline size={13} />,
   },
   {
     id: "lyrics",
@@ -130,15 +137,6 @@ export function EditToolbar({ editor }: { editor: Editor }) {
             {a.glyph}
           </button>
         ))}
-        <button
-          type="button"
-          className={`edit-btn ${hasNote && selectedEvent?.tie_start ? "active" : ""}`}
-          disabled={!hasNote}
-          onClick={editor.toggleTie}
-          title="Lier à la note suivante de même hauteur"
-        >
-          <Link2 size={13} />
-        </button>
       </div>
 
       <div className="edit-group" role="group" aria-label="Sélection">

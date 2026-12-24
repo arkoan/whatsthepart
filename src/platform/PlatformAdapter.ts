@@ -37,6 +37,15 @@ import type {
 import { TauriAdapter } from "./tauriAdapter";
 import { WebAdapter } from "./webAdapter";
 
+/** Réglages d'écriture d'une mesure. */
+export interface ReplaceMeasureOptions {
+  /**
+   * Faux : les mesures voisines ne sont pas retouchées (liaisons à cheval sur la barre). Utile
+   * quand on écrit soi-même les deux bouts d'une liaison qui traverse plusieurs mesures.
+   */
+  syncAdjacent?: boolean;
+}
+
 export interface PlatformAdapter {
   readonly capabilities: PlatformCapabilities;
 
@@ -71,6 +80,7 @@ export interface PlatformAdapter {
     events: EditableMeasureEvent[],
     attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
+    options?: ReplaceMeasureOptions,
   ): Promise<string>;
   onOmrProgress(
     listener: (event: OmrProgressEvent) => void,

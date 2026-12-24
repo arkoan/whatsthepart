@@ -32,7 +32,7 @@ import type {
   TransportAction,
   TransportState,
 } from "../types/choral";
-import type { PlatformAdapter } from "./PlatformAdapter";
+import type { PlatformAdapter, ReplaceMeasureOptions } from "./PlatformAdapter";
 import { computeBeams } from "../services/beams";
 
 const STORAGE_BOOKS_KEY = "choralreader.books.v1";
@@ -576,6 +576,7 @@ export class WebAdapter implements PlatformAdapter {
     events: EditableMeasureEvent[],
     attributes?: MeasureAttributeOverride | null,
     musicxmlFallback?: string,
+    options?: ReplaceMeasureOptions,
   ): Promise<string> {
     const projects = this.readProjectsMap();
     const existing = path ? projects[path] : undefined;
@@ -589,6 +590,7 @@ export class WebAdapter implements PlatformAdapter {
       measureNumber,
       events,
       attributes ?? null,
+      options?.syncAdjacent ?? true,
     );
     if (path && existing) {
       projects[path] = { ...existing, musicxml: updatedXml };
@@ -1239,6 +1241,7 @@ function replaceWebMeasureInXml(
   measureNumber: number,
   events: EditableMeasureEvent[],
   attributes?: MeasureAttributeOverride | null,
+  syncAdjacent = true,
 ): string {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const partEl = doc.querySelector(`part[id="${CSS.escape(partId)}"]`);
@@ -1695,7 +1698,7 @@ function replaceWebMeasureInXml(
 
   // Avant : dernière note de M -> première note (et chaîne liée) de M+1
   const nextMeasure = measures[targetIdx + 1];
-  if (nextMeasure) {
+  if (nextMeasure && syncAdjacent) {
     const nextNotes = Array.from(nextMeasure.querySelectorAll(":scope > note"));
     const firstNext = nextNotes[0];
     const lastCur = events[events.length - 1];
@@ -1740,7 +1743,7 @@ function replaceWebMeasureInXml(
 
   // Arrière : première note de M -> dernière note de M-1
   const prevMeasure = targetIdx > 0 ? measures[targetIdx - 1] : null;
-  if (prevMeasure) {
+  if (prevMeasure && syncAdjacent) {
     const prevNotes = Array.from(prevMeasure.querySelectorAll(":scope > note"));
     const lastPrev = prevNotes[prevNotes.length - 1];
     const firstCur = events[0];
@@ -1783,11 +1786,11 @@ function replaceWebMeasureInXml(
   const newEdges = edgeOnsetGroups(events);
   const newSlurOut = newEdges.last.some((e) => !e.is_rest && e.slur_start);
   const newSlurIn = newEdges.first.some((e) => !e.is_rest && e.slur_stop);
-  if (newSlurOut !== oldSlurOut && nextMeasure) {
+  if (syncAdjacent && newSlurOut !== oldSlurOut && nextMeasure) {
     const firstNote = Array.from(nextMeasure.querySelectorAll(":scope > note")).find(isNote);
     if (firstNote) ensureSlurTag(firstNote, "stop", newSlurOut);
   }
-  if (newSlurIn !== oldSlurIn && prevMeasure) {
+  if (syncAdjacent && newSlurIn !== oldSlurIn && prevMeasure) {
     const notes = Array.from(prevMeasure.querySelectorAll(":scope > note")).filter(
       (n) => !n.querySelector(":scope > grace"),
     );
