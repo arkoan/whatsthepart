@@ -33,6 +33,8 @@ pub struct SungNote {
     pub dur_sec: f64,
     /// Syllabe portée par la note (`None` = note liée / mélisme de la syllabe précédente).
     pub lyric: Option<(String, String)>,
+    /// Arrivée d'une liaison de prolongation : la note prolonge la précédente (aucune attaque).
+    pub tied: bool,
 }
 
 fn tag_text<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
@@ -177,7 +179,7 @@ pub fn extract_part_notes(xml: &str, part_id: &str, bpm: f64, max_measures: usiz
                     } else {
                         None
                     };
-                    notes.push(SungNote { midi, start_sec, dur_sec, lyric });
+                    notes.push(SungNote { midi, start_sec, dur_sec, lyric, tied: tie_stop && midi.is_some() });
                     cursor += dur_q;
                     measure_len = measure_len.max(cursor);
                 }
@@ -409,9 +411,9 @@ pub fn extract_part_lines(xml: &str, part_id: &str, bpm: f64, max_measures: usiz
                 }
                 let end_prev = line.last().map(|n: &SungNote| n.start_sec + n.dur_sec).unwrap_or(0.0);
                 if start > end_prev + 1e-6 {
-                    line.push(SungNote { midi: None, start_sec: end_prev, dur_sec: start - end_prev, lyric: None });
+                    line.push(SungNote { midi: None, start_sec: end_prev, dur_sec: start - end_prev, lyric: None, tied: false });
                 }
-                line.push(SungNote { midi: Some(midi), start_sec: start, dur_sec: seg.dur_q * sec, lyric: seg.lyric });
+                line.push(SungNote { midi: Some(midi), start_sec: start, dur_sec: seg.dur_q * sec, lyric: seg.lyric, tied: seg.tie_stop });
             }
         }
     }
@@ -1302,7 +1304,18 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
                 }
                 None => {
                     if let Some(last) = cur.last_mut() {
-                        last.notes.push((m, n.start_sec, n.dur_sec));
+                        // Note liée à la précédente (même dans la mesure suivante) : elle la prolonge,
+                        // sans nouvelle attaque.
+                        match last.notes.last_mut() {
+                            Some(prev)
+                                if n.tied
+                                    && (prev.0 - m).abs() < 0.01
+                                    && (prev.1 + prev.2 - n.start_sec).abs() < 1e-3 =>
+                            {
+                                prev.2 = n.start_sec + n.dur_sec - prev.1;
+                            }
+                            _ => last.notes.push((m, n.start_sec, n.dur_sec)),
+                        }
                     } else {
                         // Note sans parole en début de phrase : « ou ».
                         let text = if lang == "en" { "oo" } else { "ou" };
@@ -2007,6 +2020,25 @@ mod tests {
             n("D", 5, 1, ""),
         );
         assert_eq!(extract_part_lines(&single, "P1", 60.0, 10).len(), 1);
+    }
+
+    #[test]
+    fn tied_note_across_barline_is_sung_as_one_note() {
+        let xml = r#"<score-partwise><part-list><score-part id="P1"><part-name>S</part-name></score-part></part-list><part id="P1">
+<measure number="1"><attributes><divisions>1</divisions></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><lyric><syllabic>single</syllabic><text>la</text></lyric></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><tie type="start"/><voice>1</voice><type>half</type><lyric><syllabic>single</syllabic><text>mi</text></lyric></note></measure>
+<measure number="2"><note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><tie type="stop"/><voice>1</voice><type>half</type></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type><lyric><syllabic>single</syllabic><text>do</text></lyric></note></measure></part></score-partwise>"#;
+        let notes = extract_part_notes(xml, "P1", 60.0, usize::MAX);
+        assert!(notes[2].tied);
+        let phrases = build_phrases(&notes, "fr", &EnDict::new());
+        let syls: Vec<&Syllable> = phrases.iter().flat_map(|p| p.syllables.iter()).collect();
+        assert_eq!(syls.len(), 3);
+        // « mi » : une seule note, tenue 2 + 2 temps (4 s à 60 à la noire).
+        assert_eq!(syls[1].notes.len(), 1, "la note liée doit prolonger la précédente : {:?}", syls[1].notes);
+        let frames = syls[1].notes[0].1 as f64 / fps();
+        assert!((frames - 4.0).abs() < 0.05, "durée tenue : {frames}");
     }
 
     #[test]
