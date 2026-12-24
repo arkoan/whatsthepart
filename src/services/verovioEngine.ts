@@ -96,6 +96,13 @@ export async function renderMusicXmlWithVerovio(
   // fait foi pour fusionner les durées audio et éviter toute double attaque.
   const meiXml = toolkit.getMEI();
   const tieNextById = new Map<string, string>();
+  // Liaisons de phrasé (`<slur startid endid>`) : les notes qu'elles couvrent sont jouées liées.
+  const slurs: Array<{ start: string; end: string }> = [];
+  for (const m of meiXml.matchAll(/<slur\b[^>]*>/g)) {
+    const s = m[0].match(/\bstartid="#([^"]+)"/);
+    const e = m[0].match(/\bendid="#([^"]+)"/);
+    if (s && e) slurs.push({ start: s[1], end: e[1] });
+  }
   const tiedContinuationIds = new Set<string>();
   const tieTagRegex = /<tie\b[^>]*>/g;
   let tieMatch: RegExpExecArray | null;
@@ -290,6 +297,8 @@ export async function renderMusicXmlWithVerovio(
     measures[i].endBeat = Math.max(measures[i].startBeat + 0.25, end);
   }
 
+  markLegato(notes, slurs);
+
   // Calcule la durée audio cumulée (`soundDurationBeats`) pour chaque note qui démarre une liaison `<tie>`.
   if (tieNextById.size > 0) {
     const noteById = new Map<string, NoteEntry>();
@@ -369,4 +378,25 @@ export function midiPitchesFromMei(mei: string): Map<string, number> {
     map.set(id, (Number(oct) + 1) * 12 + PNAME_SEMITONES[pname] + alter);
   }
   return map;
+}
+
+/**
+ * Marque `legato` les notes couvertes par une liaison de phrasé, de sa note de départ jusqu'à
+ * l'avant-dernière (la dernière garde sa respiration normale), dans le même pupitre.
+ */
+export function markLegato(notes: NoteEntry[], slurs: Array<{ start: string; end: string }>): void {
+  if (slurs.length === 0) return;
+  const byId = new Map(notes.map((n) => [n.id, n]));
+  for (const { start, end } of slurs) {
+    const a = byId.get(start);
+    const b = byId.get(end);
+    if (!a || !b || a.partId !== b.partId) continue;
+    const from = Math.min(a.beatPosition, b.beatPosition);
+    const to = Math.max(a.beatPosition, b.beatPosition);
+    for (const n of notes) {
+      if (n.partId === a.partId && n.beatPosition >= from - 1e-6 && n.beatPosition < to - 1e-6) {
+        n.legato = true;
+      }
+    }
+  }
 }

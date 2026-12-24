@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { NoteEntry, PlaybackEvent } from "../types/choral";
 import { parseMeasureStructure } from "./performance";
 import { PlaybackScheduler, type SchedulerClock, type SchedulerSink } from "./playbackScheduler";
+import { markLegato } from "./verovioEngine";
 
 /** Horloge manuelle : `advance(ms)` exécute les ticks du séquenceur comme le ferait `setInterval`. */
 class FakeClock implements SchedulerClock {
@@ -315,5 +316,32 @@ describe("notes doublées sur une portée", () => {
     expect(level(72, 1)).toBe(1);
     expect(level(64, 2)).toBeCloseTo(1 / Math.SQRT2);
     expect(level(65, 3)).toBe(1);
+  });
+});
+
+describe("liaison de phrasé", () => {
+  it("enchaîne sans silence les notes sous la liaison, la dernière garde sa respiration", () => {
+    const clock = new FakeClock();
+    const sink = new RecordingSink(clock);
+    const scheduler = new PlaybackScheduler(sink, clock);
+    // Double croche (mi) liée à la noire de la mesure suivante (do#), comme « blind » dans Human.
+    const notes: NoteEntry[] = [
+      { id: "a", partId: "P1", measureNumber: 1, beatPosition: 3.75, durationBeats: 0.25, midiPitch: 52 },
+      { id: "b", partId: "P1", measureNumber: 2, beatPosition: 4, durationBeats: 1, midiPitch: 49 },
+      { id: "c", partId: "P2", measureNumber: 1, beatPosition: 3.75, durationBeats: 0.25, midiPitch: 60 },
+    ];
+    markLegato(notes, [{ start: "a", end: "b" }]);
+    expect(notes.map((n) => Boolean(n.legato))).toEqual([true, false, false]);
+    const measures = [
+      { startBeat: 0, endBeat: 4 },
+      { startBeat: 4, endBeat: 8 },
+    ];
+    scheduler.setScore(notes, measures, parseMeasureStructure(musicxml([TIME_44, ""])));
+    scheduler.setBpm(120);
+    scheduler.start(3.75);
+    clock.advance(3000);
+    const dur = sink.notes().map((p) => p.ev.duration_ms);
+    // 0,25 noire = 125 ms entiers sous la liaison ; hors liaison, 92 %.
+    expect(dur).toEqual([125, 115, 460]);
   });
 });

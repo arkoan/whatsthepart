@@ -572,7 +572,11 @@ export class PlaybackScheduler {
           part_id: note.partId,
           midi_pitch: note.midiPitch,
           delay_ms: delayFor(perf),
-          duration_ms: Math.max(MIN_NOTE_MS, Math.round((beats / this.anchor.rate) * ARTICULATION)),
+          // Sous une liaison de phrasé, la note dure jusqu'à l'attaque suivante (aucun silence).
+          duration_ms: Math.max(
+            MIN_NOTE_MS,
+            Math.round((beats / this.anchor.rate) * (note.legato ? 1 : ARTICULATION)),
+          ),
           ...(this.noteLevels[ni] < 1 ? { level: this.noteLevels[ni] } : {}),
         });
       }

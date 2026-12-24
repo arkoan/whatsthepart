@@ -50,6 +50,8 @@ export interface NoteEntry {
   midiPitch: number;
   /** True si cette note prolonge la précédente via un `<tie type="stop"/>` (pas de nouvelle attaque audio) */
   isTiedContinuation?: boolean;
+  /** True si la note est sous une liaison de phrasé et n'en est pas la dernière : elle s'enchaîne sans silence avec la suivante. */
+  legato?: boolean;
 }
 
 export interface MeasureEntry {
