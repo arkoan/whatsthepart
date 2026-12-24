@@ -1,4 +1,4 @@
-# Spécification Technique — What's The Part! (`v1.2.2`)
+# Spécification Technique — What's The Part! (`v1.2.3`)
 
 ## 1. Objectif et périmètre
 **What's The Part!** (identifiant technique `fr.choralreader.app`, crate `choral-reader`) est une application multiplateforme (**macOS, Windows, Android** + **Web PWA statique**), fonctionnant **100 % hors ligne et sans abonnement**, dédiée à la lecture et la répétition de partitions chorales en système ouvert (une portée par voix).
@@ -15,7 +15,7 @@
 
 ---
 
-## 3. Arborescence du projet (`v1.2.2`)
+## 3. Arborescence du projet (`v1.2.3`)
 
 ```text
 whatsthepart/

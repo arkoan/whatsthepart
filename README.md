@@ -1,4 +1,4 @@
-# What's The Part! (`v1.2.2`)
+# What's The Part! (`v1.2.3`)
 
 Application multiplateforme **hors ligne et sans abonnement** conçue pour les choristes et chefs de chœur (partitions chorales en système ouvert : une portée par voix).
 
