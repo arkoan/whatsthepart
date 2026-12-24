@@ -7866,6 +7866,9 @@ fn assign_system_staves_to_voices(
 /// Harmonise les affectations voix/système (en cas d'entrées progressives ou portées masquées),
 /// les clefs (par pupitre à travers la partition) et les armures (par système entre toutes les voix,
 /// tout en préservant les vraies modulations en cours de morceau) AVANT la passe pixel des hauteurs.
+/// Raccourci sans étiquettes ni chiffrages PDF, utilisé par les tests ; l'import appelle
+/// directement `reconcile_score_clefs_and_keys_with_labels`.
+#[cfg(test)]
 fn reconcile_score_clefs_and_keys(
     all_systems: &mut [&mut Vec<Vec<DecodedSymbol>>],
     voice_count: usize,
