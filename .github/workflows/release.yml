@@ -123,6 +123,10 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+          # Noms de fichiers sans apostrophe ni point d'exclamation : GitHub les remplace par des
+          # points à l'envoi, et tauri-action ne retrouvait plus ses fichiers pour écrire latest.json
+          # (« Signature not found for the updater JSON. Skipping upload »).
+          assetNamePattern: "WhatsThePart_[version]_[platform]_[arch][setup][ext]"
           args: ${{ matrix.tauri_args }} ${{ env.UPDATER_ARGS }}
 
       - name: Build (lancement manuel)
