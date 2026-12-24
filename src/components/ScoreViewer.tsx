@@ -13,7 +13,7 @@ import {
   RotateCcw,
   ScanLine,
   ScrollText,
-  Sparkles,
+  Pencil,
   Sun,
   ZoomIn,
   ZoomOut,
@@ -57,7 +57,62 @@ export interface ScoreViewerProps {
   onNoteTap: (note: NoteEntry) => void;
   onSeekBeat: (beat: number) => void;
   onCursorDragStateChange?: (isDragging: boolean) => void;
-  onRequestMeasureRepair?: (partId: string, measureNumber: number) => void;
+  /** Mode édition : les clics posent ou sélectionnent des notes au lieu de les jouer. */
+  editMode?: boolean;
+  onToggleEditMode?: (on: boolean) => void;
+  /** Barre d'outils d'édition, affichée sous la barre de la partition en mode édition. */
+  editToolbar?: React.ReactNode;
+  editSelection?: EditSelection | null;
+  /** Saisie de la syllabe de la note sélectionnée en cours. */
+  lyricEditing?: boolean;
+  lyricValue?: string;
+  onEditHit?: (hit: EditHit) => void;
+  onEditLyricOpen?: (hit: EditHit) => void;
+  /** `text` null : saisie abandonnée. `move` : 1 note suivante, −1 précédente, 0 fermer. */
+  onEditLyricCommit?: (text: string | null, move: 1 | -1 | 0) => void;
+}
+
+export interface EditSelection {
+  partId: string;
+  measureNumber: number;
+  /** Indice de l'événement dans la mesure (null : la mesure seule est sélectionnée). */
+  eventIndex: number | null;
+}
+
+/** Ce qui se trouve sous un clic en mode édition. */
+export interface EditHit {
+  partId: string;
+  measureNumber: number;
+  /** Note ou silence sous le pointeur (indice dans la mesure), sinon null. */
+  eventIndex: number | null;
+  /** Indice avant lequel insérer une nouvelle note à cet endroit. */
+  insertIndex: number;
+  /** Demi-interlignes au-dessus de la ligne du bas de la portée. */
+  staffStep: number;
+  /** Nombre de notes et silences dessinés dans la mesure de cette portée. */
+  elementCount: number;
+  onLyric: boolean;
+  altKey: boolean;
+}
+
+/** Notes et silences dessinés sur une portée, dans l'ordre de la partition. */
+function staffEventElements(staffEl: Element): Element[] {
+  return Array.from(staffEl.querySelectorAll("g.note, g.rest, g.mRest, g.multiRest"));
+}
+
+/** Ordonnées (écran) des lignes de la portée, de haut en bas. */
+function staffLineYs(staffEl: Element): number[] {
+  return Array.from(staffEl.children)
+    .filter((c) => c.tagName.toLowerCase() === "path")
+    .map((c) => {
+      const r = c.getBoundingClientRect();
+      return r.top + r.height / 2;
+    })
+    .sort((a, b) => a - b);
+}
+
+function headRect(el: Element): DOMRect {
+  return (el.querySelector("g.notehead") ?? el).getBoundingClientRect();
 }
 
 interface BeatAnchorRect {
@@ -165,7 +220,15 @@ export function ScoreViewer({
   onNoteTap,
   onSeekBeat,
   onCursorDragStateChange,
-  onRequestMeasureRepair,
+  editMode = false,
+  onToggleEditMode,
+  editToolbar,
+  editSelection = null,
+  lyricEditing = false,
+  lyricValue = "",
+  onEditHit,
+  onEditLyricOpen,
+  onEditLyricCommit,
 }: ScoreViewerProps) {
   // Réglages d'affichage restaurés depuis la dernière session.
   const savedView = useMemo(() => loadSession().viewer ?? {}, []);
@@ -839,6 +902,10 @@ export function ScoreViewer({
   };
 
   const handleSvgPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (editMode) {
+      handleEditPointerDown(event);
+      return;
+    }
     const target = event.target as Element | null;
     if (target?.closest(".cursor-grab-handle")) return;
 
@@ -869,6 +936,10 @@ export function ScoreViewer({
   };
 
   const handleSvgDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (editMode) {
+      handleEditDoubleClick(event);
+      return;
+    }
     const target = event.target as Element | null;
     if (target?.closest(".cursor-grab-handle")) return;
 
@@ -890,83 +961,210 @@ export function ScoreViewer({
     }
   };
 
-  const defaultRepairPartId = useMemo(() => {
-    const preferred =
-      parts.find((p) => p.mix_mode === "solo") ??
-      parts.find((p) => p.mix_mode === "focus") ??
-      parts[0];
-    return preferred?.part_id ?? "P1";
-  }, [parts]);
+  /** Mesure et portée sous le pointeur, même entre deux portées ou au-dessus d'une portée. */
+  const resolveStaffAt = (
+    target: Element | null,
+    host: Element,
+    clientX: number,
+    clientY: number,
+  ): { staffEl: Element; partId: string; measureNumber: number } | null => {
+    let measureEl = target?.closest("g.measure[id]") ?? null;
+    if (!measureEl) {
+      let bestD = Infinity;
+      for (const m of Array.from(host.querySelectorAll("g.measure[id]"))) {
+        const r = m.getBoundingClientRect();
+        if (clientX < r.left || clientX > r.right) continue;
+        const d = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+        if (d < bestD) {
+          bestD = d;
+          measureEl = m;
+        }
+      }
+      if (bestD > 90) measureEl = null;
+    }
+    if (!measureEl) return null;
+    const entry = measureById.get(measureEl.getAttribute("id") ?? "");
+    if (!entry) return null;
+    const staffEls = Array.from(measureEl.querySelectorAll("g.staff"));
+    const direct = target?.closest("g.staff");
+    let staffIdx = direct ? staffEls.indexOf(direct) : -1;
+    if (staffIdx < 0) {
+      let bestD = Infinity;
+      staffEls.forEach((st, idx) => {
+        const ys = staffLineYs(st);
+        const r = st.getBoundingClientRect();
+        const top = ys[0] ?? r.top;
+        const bottom = ys[ys.length - 1] ?? r.bottom;
+        const d = clientY < top ? top - clientY : clientY > bottom ? clientY - bottom : 0;
+        if (d < bestD) {
+          bestD = d;
+          staffIdx = idx;
+        }
+      });
+    }
+    if (staffIdx < 0 || staffIdx >= parts.length) return null;
+    return {
+      staffEl: staffEls[staffIdx],
+      partId: parts[staffIdx].part_id,
+      measureNumber: entry.measureNumber,
+    };
+  };
 
-  const activePlayheadMeasureNumber = useMemo(() => {
-    if (measures.length === 0) return 1;
-    let found = measures[0].measureNumber;
-    for (const m of measures) {
-      if (m.startBeat <= currentBeat + 0.02) {
-        found = m.measureNumber;
-      } else {
+  const computeEditHit = (
+    target: Element | null,
+    host: Element,
+    clientX: number,
+    clientY: number,
+    altKey: boolean,
+  ): EditHit | null => {
+    const st = resolveStaffAt(target, host, clientX, clientY);
+    if (!st) return null;
+    const els = staffEventElements(st.staffEl);
+    const ys = staffLineYs(st.staffEl);
+    let staffStep = 0;
+    if (ys.length >= 2) {
+      const gap = (ys[ys.length - 1] - ys[0]) / (ys.length - 1);
+      staffStep = Math.round((ys[ys.length - 1] - clientY) / (gap / 2));
+    }
+
+    // Syllabe visée : elle appartient à sa note (ou à l'accord, dont on prend la première note).
+    const verse = target?.closest("g.verse");
+    let hitEl: Element | null = null;
+    if (verse) {
+      hitEl = verse.closest("g.note") ?? verse.closest("g.chord")?.querySelector("g.note") ?? null;
+    }
+    if (!hitEl) {
+      const direct = target?.closest("g.note, g.rest, g.mRest, g.multiRest");
+      if (direct && els.includes(direct)) hitEl = direct;
+    }
+    if (!hitEl) {
+      let bestD = Infinity;
+      for (const el of els) {
+        const r = headRect(el);
+        if (r.width === 0 || r.height === 0) continue;
+        const rx = Math.max(r.width * 1.6, 10);
+        const ry = Math.max(r.height * 1.3, 9);
+        const dx = (clientX - (r.left + r.width / 2)) / rx;
+        const dy = (clientY - (r.top + r.height / 2)) / ry;
+        const d = dx * dx + dy * dy;
+        if (d <= 1 && d <= bestD) {
+          bestD = d;
+          hitEl = el;
+        }
+      }
+    }
+    let insertIndex = els.length;
+    for (let i = 0; i < els.length; i += 1) {
+      const r = headRect(els[i]);
+      if (r.left + r.width / 2 > clientX) {
+        insertIndex = i;
         break;
       }
     }
-    return found;
-  }, [measures, currentBeat]);
+    const eventIndex = hitEl ? els.indexOf(hitEl) : -1;
+    return {
+      partId: st.partId,
+      measureNumber: st.measureNumber,
+      eventIndex: eventIndex >= 0 ? eventIndex : null,
+      insertIndex,
+      staffStep,
+      elementCount: els.length,
+      onLyric: Boolean(verse),
+      altKey,
+    };
+  };
 
-  const handleSvgContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!onRequestMeasureRepair) return;
-    const target = event.target as Element | null;
-    if (!target || target.closest(".cursor-grab-handle")) return;
+  /** Élément dessiné de la sélection d'édition (note ou silence), s'il est affiché. */
+  const selectedEditElement = useCallback((): Element | null => {
+    if (!editSelection || editSelection.eventIndex === null) return null;
+    const partIdx = parts.findIndex((p) => p.part_id === editSelection.partId);
+    if (partIdx < 0) return null;
+    for (const m of measures) {
+      if (m.measureNumber !== editSelection.measureNumber || !m.elementId) continue;
+      const measureEl = document.getElementById(m.elementId);
+      if (!measureEl) continue;
+      const staffEl = measureEl.querySelectorAll("g.staff")[partIdx];
+      if (!staffEl) return null;
+      return staffEventElements(staffEl)[editSelection.eventIndex] ?? null;
+    }
+    return null;
+  }, [editSelection, measures, parts]);
 
-    // Zone d'édition large autour de chaque note : pas besoin de viser la tête de note au pixel près.
-    const noteGroup = findNoteGroupNear(
-      target,
+  const [lyricBox, setLyricBox] = useState<{ pageIdx: number; left: number; top: number } | null>(
+    null,
+  );
+  const lyricDoneRef = useRef(false);
+
+  // Surligne la sélection et place le champ de saisie des paroles sous la note, après chaque rendu.
+  useEffect(() => {
+    document
+      .querySelectorAll(".choral-edit-selected")
+      .forEach((el) => el.classList.remove("choral-edit-selected"));
+    if (!editMode) {
+      setLyricBox(null);
+      return;
+    }
+    const el = selectedEditElement();
+    if (!el) {
+      setLyricBox(null);
+      return;
+    }
+    const group = el.closest("g.chord") ?? el;
+    group.classList.add("choral-edit-selected");
+    if (!lyricEditing) {
+      setLyricBox(null);
+      return;
+    }
+    const sheet = el.closest(".verovio-page-sheet") as HTMLElement | null;
+    if (!sheet) return;
+    const sheetRect = sheet.getBoundingClientRect();
+    const head = headRect(el);
+    const verse = group.querySelector("g.verse");
+    let top: number;
+    if (verse) {
+      top = verse.getBoundingClientRect().top - 4;
+    } else {
+      const staffEl = el.closest("g.staff");
+      const ys = staffEl ? staffLineYs(staffEl) : [];
+      const gap = ys.length >= 2 ? (ys[ys.length - 1] - ys[0]) / (ys.length - 1) : 8;
+      top = (ys[ys.length - 1] ?? head.bottom) + gap * 2.2;
+    }
+    lyricDoneRef.current = false;
+    setLyricBox({
+      pageIdx: Number(sheet.dataset.pageIndex ?? 0),
+      left: head.left + head.width / 2 - sheetRect.left,
+      top: top - sheetRect.top,
+    });
+    // `pages` et le zoom déplacent les notes : on recalcule après chaque rendu.
+  }, [editMode, lyricEditing, selectedEditElement, pages, verovioZoom, currentPageIndex, rasterMode]);
+
+  const commitLyric = (text: string | null, move: 1 | -1 | 0) => {
+    if (lyricDoneRef.current) return;
+    lyricDoneRef.current = true;
+    onEditLyricCommit?.(text, move);
+  };
+
+  const handleEditPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const hit = computeEditHit(
+      event.target as Element | null,
       event.currentTarget,
       event.clientX,
       event.clientY,
-      1.8,
+      event.altKey,
     );
-    if (noteGroup) {
-      const noteId = noteGroup.getAttribute("id");
-      const entry = noteId ? noteIndex.get(noteId) : undefined;
-      if (entry) {
-        event.preventDefault();
-        onRequestMeasureRepair(entry.partId, entry.measureNumber);
-        return;
-      }
-    }
+    if (hit) onEditHit?.(hit);
+  };
 
-    const measureEl = target.closest("g.measure");
-    if (!measureEl) return;
-
-    const measureId = measureEl.getAttribute("id");
-    const matchedMeasure = measureId ? measureById.get(measureId) : undefined;
-    const resolvedMeasureNum =
-      matchedMeasure?.measureNumber ?? activePlayheadMeasureNumber;
-
-    let resolvedPartId = defaultRepairPartId;
-    const staffEls = Array.from(measureEl.querySelectorAll("g.staff"));
-    if (staffEls.length > 0 && parts.length > 0) {
-      const directStaff = target.closest("g.staff");
-      let staffIdx = directStaff ? staffEls.indexOf(directStaff) : -1;
-      if (staffIdx < 0) {
-        // Si le clic droit tombe entre deux portées de la mesure, choisit la portée la plus proche en Y.
-        let bestDist = Number.POSITIVE_INFINITY;
-        staffEls.forEach((stEl, idx) => {
-          const rect = stEl.getBoundingClientRect();
-          const midY = (rect.top + rect.bottom) / 2;
-          const dist = Math.abs(event.clientY - midY);
-          if (dist < bestDist) {
-            bestDist = dist;
-            staffIdx = idx;
-          }
-        });
-      }
-      if (staffIdx >= 0 && staffIdx < parts.length) {
-        resolvedPartId = parts[staffIdx].part_id;
-      }
-    }
-
-    event.preventDefault();
-    onRequestMeasureRepair(resolvedPartId, resolvedMeasureNum);
+  const handleEditDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const hit = computeEditHit(
+      event.target as Element | null,
+      event.currentTarget,
+      event.clientX,
+      event.clientY,
+      false,
+    );
+    if (hit && hit.eventIndex !== null) onEditLyricOpen?.(hit);
   };
 
   // Index mesure -> position PDF normalisée (pour la synchronisation par interpolation en mode Côte à côte).
@@ -1137,18 +1335,48 @@ export function ScoreViewer({
             ref={(el) => {
               pageRefs.current[pageIdx] = el;
             }}
-            className="verovio-page-sheet"
+            className={`verovio-page-sheet ${editMode ? "editing" : ""}`}
             onPointerDown={handleSvgPointerDown}
             onPointerMove={handleSvgPointerMove}
             onPointerLeave={() => setHoverNote(null)}
             onDoubleClick={handleSvgDoubleClick}
-            onContextMenu={handleSvgContextMenu}
+            data-page-index={pageIdx}
           >
             <div className="verovio-svg-host">
               <div
                 className="verovio-svg-markup"
                 dangerouslySetInnerHTML={{ __html: svgMarkup }}
               />
+
+              {lyricBox && lyricBox.pageIdx === pageIdx && (
+                <input
+                  key={`${editSelection?.partId}-${editSelection?.measureNumber}-${editSelection?.eventIndex}`}
+                  className="score-lyric-input"
+                  style={{ left: lyricBox.left, top: lyricBox.top }}
+                  defaultValue={lyricValue}
+                  autoFocus
+                  spellCheck={false}
+                  aria-label="Syllabe de la note"
+                  title="Entrée : valider · Tab : note suivante · Maj+Tab : précédente · Échap : annuler. « Glo- » si le mot continue, « a_ » pour une syllabe tenue."
+                  onFocus={(e) => e.currentTarget.select()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitLyric(e.currentTarget.value, 0);
+                    } else if (e.key === "Tab") {
+                      e.preventDefault();
+                      commitLyric(e.currentTarget.value, e.shiftKey ? -1 : 1);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      commitLyric(null, 0);
+                    }
+                  }}
+                  onBlur={(e) => commitLyric(e.currentTarget.value, 0)}
+                />
+              )}
 
               {showCursor && cursorOverlay && (
                 <div
@@ -1213,26 +1441,28 @@ export function ScoreViewer({
     <div className="score-viewer-shell">
       <div className="score-viewer-banner">
         <span className="banner-hint">
-          {touchMode === "ear"
-            ? "Clic = écouter · Double-clic = déplacer le curseur · Clic droit (ou 2 doigts) = modifier une mesure"
-            : "Taper les notes en rythme pour suivre · Clic droit (ou 2 doigts) = modifier une mesure"}
+          {editMode
+            ? "Mode édition · Clic = sélectionner ou poser · Double-clic = paroles · Échap = sortir"
+            : touchMode === "ear"
+              ? "Clic = écouter · Double-clic = déplacer le curseur · Modifier = mode édition"
+              : "Taper les notes en rythme pour suivre · Modifier = mode édition"}
         </span>
 
         <div className="viewer-controls">
-          {onRequestMeasureRepair && parts.length > 0 && (
+          {onToggleEditMode && parts.length > 0 && (
             <button
               type="button"
-              className="btn-secondary-sm"
-              onClick={() =>
-                onRequestMeasureRepair(
-                  defaultRepairPartId,
-                  activePlayheadMeasureNumber,
-                )
+              className={`btn-secondary-sm ${editMode ? "active-pill" : ""}`}
+              onClick={() => onToggleEditMode(!editMode)}
+              aria-pressed={editMode}
+              title={
+                editMode
+                  ? "Revenir en mode lecture (Échap)"
+                  : "Passer en mode édition : ajouter des notes, des silences et des paroles"
               }
-              title="Modifier les notes d'une mesure (clic droit ou 2 doigts directement sur une mesure)"
             >
-              <Sparkles size={12} />
-              Modifier
+              <Pencil size={12} />
+              {editMode ? "Édition" : "Modifier"}
             </button>
           )}
           {hasSourcePdf && (
@@ -1316,6 +1546,8 @@ export function ScoreViewer({
         </div>
       </div>
 
+
+      {editMode && editToolbar}
 
       {isLoading && (
         <div className="score-scroll-area">

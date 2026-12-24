@@ -25,6 +25,27 @@ import type {
   OmrReanalyzeOptions,
   PartConfig,
 } from "../types/choral";
+import {
+  STEP_FRENCH,
+  DIVISIONS_PER_QUARTER,
+  WHOLE_NOTE_TICKS,
+  DURATION_CHOICES,
+  clefBottomDiatonic,
+  pitchToDiatonic,
+  diatonicToPitch,
+  defaultAlterForKey,
+  eventToMidi,
+  formatPitchLabel,
+  formatClefLabel,
+  formatKeyLabel,
+  computeDurationTicks,
+  isTripletEvent,
+  isSungEvent,
+  withLyricsFrom,
+  cloneEvents,
+  defaultPitchForClef,
+  keySignatureRelSteps,
+} from "../services/measureEditing";
 
 interface MeasureRepairModalProps {
   isOpen: boolean;
@@ -100,83 +121,6 @@ const CLEF_CHOICES: { token: string; label: string }[] = [
   { token: "clef_C4", label: "Clef d'Ut 4" },
 ];
 
-const DIATONIC_STEPS = ["C", "D", "E", "F", "G", "A", "B"] as const;
-const STEP_SEMITONES: Record<string, number> = {
-  C: 0,
-  D: 2,
-  E: 4,
-  F: 5,
-  G: 7,
-  A: 9,
-  B: 11,
-};
-const STEP_FRENCH: Record<string, string> = {
-  C: "Do",
-  D: "Ré",
-  E: "Mi",
-  F: "Fa",
-  G: "Sol",
-  A: "La",
-  B: "Si",
-};
-
-const SHARP_ORDER = ["F", "C", "G", "D", "A", "E", "B"];
-const FLAT_ORDER = ["B", "E", "A", "D", "G", "C", "F"];
-
-const DIVISIONS_PER_QUARTER = 48;
-const WHOLE_NOTE_TICKS = DIVISIONS_PER_QUARTER * 4; // 192
-
-const DURATION_CHOICES: {
-  noteType: string;
-  baseTicks: number;
-  symbol: string;
-  restSymbol: string;
-  label: string;
-}[] = [
-  {
-    noteType: "whole",
-    baseTicks: 192,
-    symbol: "𝅝",
-    restSymbol: "𝄻",
-    label: "Ronde",
-  },
-  {
-    noteType: "half",
-    baseTicks: 96,
-    symbol: "𝅗𝅥",
-    restSymbol: "𝄼",
-    label: "Blanche",
-  },
-  {
-    noteType: "quarter",
-    baseTicks: 48,
-    symbol: "♩",
-    restSymbol: "𝄽",
-    label: "Noire",
-  },
-  {
-    noteType: "eighth",
-    baseTicks: 24,
-    symbol: "♪",
-    restSymbol: "𝄾",
-    label: "Croche",
-  },
-  {
-    noteType: "16th",
-    baseTicks: 12,
-    symbol: "♬",
-    restSymbol: "𝄿",
-    label: "Double-croche",
-  },
-  {
-    noteType: "32nd",
-    baseTicks: 6,
-    symbol: "𝅘𝅥𝅯",
-    restSymbol: "𝅀",
-    label: "Triple-croche",
-  },
-];
-
 // Géométrie de la portée interactive SVG
 const STAFF_HEIGHT = 204;
 /** Ligne de base des paroles, sous la portée et au-dessus du nom des notes. */
@@ -185,146 +129,6 @@ const STAFF_Y_TOP = 58;
 const STAFF_LINE_GAP = 14;
 const STAFF_HALF_STEP = STAFF_LINE_GAP / 2; // 7 px par degré diatonique
 const STAFF_Y_BOTTOM = STAFF_Y_TOP + STAFF_LINE_GAP * 4; // 114
-
-function clefBottomDiatonic(clef: string): number {
-  if (clef.includes("F4")) return 2 * 7 + 4; // G2 = 18
-  if (clef.includes("8vb")) return 3 * 7 + 2; // E3 = 23
-  if (clef.includes("C3")) return 3 * 7 + 3; // F3 = 24
-  if (clef.includes("C4")) return 3 * 7 + 1; // D3 = 22
-  return 4 * 7 + 2; // E4 = 30
-}
-
-function pitchToDiatonic(step: string, octave: number): number {
-  const idx = DIATONIC_STEPS.indexOf(step as (typeof DIATONIC_STEPS)[number]);
-  return octave * 7 + (idx >= 0 ? idx : 0);
-}
-
-function diatonicToPitch(diatonic: number): { step: string; octave: number } {
-  const clamped = Math.max(10, Math.min(54, diatonic));
-  const octave = Math.floor(clamped / 7);
-  const stepIdx = ((clamped % 7) + 7) % 7;
-  return { step: DIATONIC_STEPS[stepIdx], octave };
-}
-
-function defaultAlterForKey(step: string, keyFifths: number): number {
-  if (keyFifths > 0) {
-    const sharps = SHARP_ORDER.slice(0, Math.min(7, keyFifths));
-    return sharps.includes(step) ? 1 : 0;
-  }
-  if (keyFifths < 0) {
-    const flats = FLAT_ORDER.slice(0, Math.min(7, Math.abs(keyFifths)));
-    return flats.includes(step) ? -1 : 0;
-  }
-  return 0;
-}
-
-function eventToMidi(ev: EditableMeasureEvent): number {
-  const semi = STEP_SEMITONES[ev.step] ?? 0;
-  return Math.max(24, Math.min(108, (ev.octave + 1) * 12 + semi + ev.alter));
-}
-
-function formatPitchLabel(ev: EditableMeasureEvent): string {
-  if (ev.is_rest) return "Silence";
-  const acc = ev.alter > 0 ? "♯" : ev.alter < 0 ? "♭" : "";
-  const fr = STEP_FRENCH[ev.step] ?? ev.step;
-  return `${fr}${acc}${ev.octave}`;
-}
-
-function formatClefLabel(clef: string): string {
-  if (clef.includes("F4")) return "Clef de Fa";
-  if (clef.includes("8vb")) return "Clef de Sol 8vb (Ténor)";
-  if (clef.includes("C3")) return "Clef d'Ut 3";
-  if (clef.includes("C4")) return "Clef d'Ut 4";
-  return "Clef de Sol";
-}
-
-function formatKeyLabel(fifths: number): string {
-  if (fifths === 0) return "0 altération";
-  if (fifths > 0) return `${fifths} ♯`;
-  return `${Math.abs(fifths)} ♭`;
-}
-
-function computeDurationTicks(
-  noteType: string,
-  dots: number,
-  tupletActual?: number | null,
-  tupletNormal?: number | null,
-): number {
-  const found = DURATION_CHOICES.find((d) => d.noteType === noteType);
-  let ticks = found ? found.baseTicks : DIVISIONS_PER_QUARTER;
-  if (dots >= 2) ticks = Math.round((ticks * 7) / 4);
-  else if (dots === 1) ticks = Math.round((ticks * 3) / 2);
-  if (
-    tupletActual &&
-    tupletNormal &&
-    tupletActual > 0 &&
-    tupletNormal > 0 &&
-    tupletActual !== tupletNormal
-  ) {
-    ticks = Math.max(1, Math.round((ticks * tupletNormal) / tupletActual));
-  }
-  return ticks;
-}
-
-function isTripletEvent(ev: EditableMeasureEvent): boolean {
-  return ev.tuplet_actual === 3 && ev.tuplet_normal === 2;
-}
-
-/** Note chantée pouvant porter une syllabe (ni silence, ni note ajoutée à un accord). */
-function isSungEvent(ev: EditableMeasureEvent): boolean {
-  return !ev.is_rest && !ev.is_chord;
-}
-
-/** Reporte les paroles de `source` sur `target` dans l'ordre des notes chantées (relecture automatique). */
-function withLyricsFrom(
-  target: EditableMeasureEvent[],
-  source: EditableMeasureEvent[],
-): EditableMeasureEvent[] {
-  const lyrics = source.filter(isSungEvent).map((ev) => ev.lyric ?? null);
-  if (lyrics.every((l) => !l)) return target;
-  let k = 0;
-  return target.map((ev) => {
-    if (!isSungEvent(ev)) return ev;
-    const lyric = lyrics[k] ?? null;
-    k += 1;
-    return ev.lyric ? ev : { ...ev, lyric };
-  });
-}
-
-function cloneEvents(events: EditableMeasureEvent[]): EditableMeasureEvent[] {
-  return events.map((ev) => ({ ...ev }));
-}
-
-function defaultPitchForClef(
-  clef: string,
-  keyFifths: number,
-): { step: string; alter: number; octave: number } {
-  if (clef.includes("F4")) {
-    return { step: "C", alter: defaultAlterForKey("C", keyFifths), octave: 3 };
-  }
-  if (clef.includes("8vb")) {
-    return { step: "G", alter: defaultAlterForKey("G", keyFifths), octave: 3 };
-  }
-  return { step: "G", alter: defaultAlterForKey("G", keyFifths), octave: 4 };
-}
-
-function keySignatureRelSteps(clef: string, keyFifths: number): number[] {
-  const isBass = clef.includes("F4");
-  const sharpsTreble = [8, 5, 9, 6, 3, 7, 4];
-  const sharpsBass = [6, 3, 7, 4, 1, 5, 2];
-  const flatsTreble = [4, 7, 3, 6, 2, 5, 1];
-  const flatsBass = [2, 5, 1, 4, 0, 3, -1];
-  if (keyFifths > 0) {
-    return (isBass ? sharpsBass : sharpsTreble).slice(0, Math.min(7, keyFifths));
-  }
-  if (keyFifths < 0) {
-    return (isBass ? flatsBass : flatsTreble).slice(
-      0,
-      Math.min(7, Math.abs(keyFifths)),
-    );
-  }
-  return [];
-}
 
 export function MeasureRepairModal({
   isOpen,

@@ -12,7 +12,7 @@ description: >-
 
 1. **Vocabulaire 100 % musicien**
    - Aucun jargon interne visible (*Verovio*, *WASM*, *OMR*, *ONNX*, *hayro*, *Raster*, *.choralbook*, *DPI*).
-   - Utiliser *Partition*, *Original*, *Pupitres*, *En avant (`A`)*, *Solo (`S`)*, *Égal (`E`)*, *Muet (`M`)*, *Book*, *Modifier la mesure*, *Qualité de lecture*, *Relecture approfondie automatique*.
+   - Utiliser *Partition*, *Original*, *Pupitres*, *En avant (`A`)*, *Solo (`S`)*, *Égal (`E`)*, *Muet (`M`)*, *Book*, *Modifier* (mode édition), *Mesure détaillée…*, *Qualité de lecture*, *Relecture approfondie automatique*.
 
 2. **Style visuel**
    - *Flat design* clair, compact (faible hauteur de barres d'outils, espace maximal pour la partition), palette vert émeraude (`--accent: #10b981`, `--accent-strong: #059669`, `--bg-app: #f2f7f4`).
@@ -25,7 +25,12 @@ description: >-
      - **Simple clic** sur une note (mode *Oreille*) : joue uniquement la note. La zone cliquable est élargie (`findNoteGroupNear` : ≈ 1,6 × largeur et 1,3 × hauteur de la tête, dans le système sous le pointeur) et la note visée s'allume au survol (`choral-note-near`).
      - **Double-clic** sur la partition : déplace le curseur à cet endroit.
      - **Glisser la poignée rouge** (cercle en haut du curseur uniquement, `pointer-events: none` sur la ligne verticale) : déplace librement la barre de lecture sans bloquer les clics sur les notes.
-     - **Clic droit** (ou clic à 2 doigts sur trackpad Mac) sur une mesure : ouvre l'éditeur de mesure directement sur cette voix et cette mesure.
+     - **Pas de clic droit d'édition** : la partition ne se modifie qu'en **mode édition** (bouton *Modifier*, `Échap` pour sortir).
+   - **Mode édition** (`src/hooks/useScoreEditor.ts`, `src/components/EditToolbar.tsx`, opérations pures dans `src/services/measureEditing.ts`) :
+     - `ScoreViewer` traduit un clic en `EditHit` (pupitre, mesure, note visée, indice d'insertion d'après l'abscisse, hauteur en demi-interlignes d'après les 5 `path` de `g.staff`). Les événements d'une mesure correspondent aux `g.note, g.rest, g.mRest` de sa portée **dans l'ordre du dessin** ; si leur nombre diffère (voix superposées, notes d'ornement), l'édition renvoie vers *Mesure détaillée…*.
+     - Lecture de la mesure : `omrReanalyzeMeasure("", …, musicxml)` (sans PDF) ; écriture : `replaceMeasureInProject(projectPath, …)` à chaque modification (enregistrement immédiat), pile d'annulation de MusicXML (`saveProject` pour annuler / rétablir).
+     - Sélection surlignée (`choral-edit-selected`, bleu, prime sur le survol) ; champ de paroles positionné sous la note (`.score-lyric-input`), `Entrée` / `Tab` / `Maj+Tab` / `Échap`.
+     - Clavier en phase de capture (prioritaire sur les raccourcis de lecture, sauf `Espace`).
    - **Vue côte à côte (Partition + Original)** :
      - Barres de zoom indépendantes + support *pinch-to-zoom* trackpad (`src/hooks/usePinchZoom.ts`) sur chaque volet.
      - Défilement synchronisé par interpolation des index de mesures (`omr_map.json`).

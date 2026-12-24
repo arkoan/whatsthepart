@@ -15,6 +15,8 @@ import {
 } from "./components/BookPropertiesModal";
 import { BookSidebar } from "./components/BookSidebar";
 import { MeasureRepairModal } from "./components/MeasureRepairModal";
+import { EditToolbar } from "./components/EditToolbar";
+import { useScoreEditor } from "./hooks/useScoreEditor";
 import { MixerPanel } from "./components/MixerPanel";
 import { PdfImportModal } from "./components/PdfImportModal";
 import { ScoreViewer } from "./components/ScoreViewer";
@@ -1426,6 +1428,23 @@ export default function App() {
     [adapter, tempo, touchMode],
   );
 
+  const editor = useScoreEditor({
+    adapter,
+    projectPath: activeProjectPath,
+    musicxml,
+    meta,
+    parts: meta.parts,
+    totalMeasures: measures.length,
+    setMusicxml,
+    onEdited: () => {
+      if (activeBook) markDirty([activeBook.book_id]);
+    },
+    onStatus: setStatusMessage,
+    onOpenDetailedEditor: (partId, measureNumber) => setRepairTarget({ partId, measureNumber }),
+    keyboardBlocked:
+      isPdfModalOpen || repairTarget !== null || bookPropsModalMode !== null || isAppPrefsOpen,
+  });
+
   const handlePlayStartingChord = async () => {
     const currentMeasure = currentMeasureNumber;
     const chordNotes: StartingChordNote[] = [];
@@ -1907,9 +1926,15 @@ export default function App() {
             onNoteTap={(note) => void handleNoteTap(note)}
             onSeekBeat={(beat) => void handleSeekBeat(beat)}
             onCursorDragStateChange={handleCursorDragStateChange}
-            onRequestMeasureRepair={(partId, measureNumber) =>
-              setRepairTarget({ partId, measureNumber })
-            }
+            editMode={editor.editMode}
+            onToggleEditMode={editor.setEditMode}
+            editToolbar={<EditToolbar editor={editor} />}
+            editSelection={editor.selection}
+            lyricEditing={editor.lyricEditing}
+            lyricValue={editor.lyricValue}
+            onEditHit={(hit) => void editor.handleHit(hit)}
+            onEditLyricOpen={(hit) => void editor.handleLyricOpen(hit)}
+            onEditLyricCommit={(text, move) => void editor.handleLyricCommit(text, move)}
           />
         ) : (
           <div className="welcome-screen">

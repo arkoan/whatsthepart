@@ -3704,3 +3704,122 @@ select {
   gap: 5px;
   color: #059669;
 }
+
+/* ── Mode édition de la partition ─────────────────────────────────────────── */
+.edit-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 4px 10px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--accent-border);
+  font-size: 0.75rem;
+}
+.edit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.edit-btn.music,
+.edit-tool-glyph {
+  font-size: 1rem;
+  line-height: 1;
+}
+.edit-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.edit-btn.active {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--bg-surface);
+}
+.edit-btn.danger:hover:not(:disabled) {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+.edit-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.edit-measure-fill {
+  padding: 2px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.edit-measure-fill.ok {
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+}
+.edit-measure-fill.short {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.edit-measure-fill.long {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.edit-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--warn-text);
+}
+.edit-toolbar-end {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.verovio-page-sheet.editing {
+  cursor: crosshair;
+  box-shadow: 0 0 0 2px var(--accent-border);
+}
+.verovio-svg-markup g.note.choral-edit-selected,
+.verovio-svg-markup g.rest.choral-edit-selected,
+.verovio-svg-markup g.mRest.choral-edit-selected,
+.verovio-svg-markup g.chord.choral-edit-selected,
+.verovio-svg-markup g.chord.choral-edit-selected g.note,
+.verovio-svg-markup g.choral-edit-selected g.note.choral-note-near,
+.verovio-svg-markup g.choral-edit-selected g.verse {
+  fill: var(--info-text) !important;
+  stroke: var(--info-text) !important;
+  color: var(--info-text) !important;
+}
+.score-lyric-input {
+  position: absolute;
+  z-index: 20;
+  width: 90px;
+  transform: translateX(-50%);
+  padding: 2px 4px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  text-align: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  outline: none;
+}

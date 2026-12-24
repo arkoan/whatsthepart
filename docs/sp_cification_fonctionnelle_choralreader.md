@@ -1,4 +1,4 @@
-# Spécification Fonctionnelle — What's The Part! (`v1.2.3`)
+# Spécification Fonctionnelle — What's The Part! (`v1.3.0`)
 
 ## 1. Vision produit
 Offrir aux choristes et chefs de chœur une application **simple, légère, autonome et sans abonnement** (**macOS, Windows, Android** et **Web PWA**) au vocabulaire **100 % musicien** (sans jargon technique) pour importer une partition PDF, répéter sa propre voix avec un mixage fin, vérifier une note à l'oreille au simple clic, suivre le rythme réel d'une répétition, corriger rapidement une mesure sur portée interactive et organiser ses programmes en **Books**.
@@ -9,11 +9,11 @@ Offrir aux choristes et chefs de chœur une application **simple, légère, auto
 * **Choriste en apprentissage** : choisit une fois son pupitre par défaut dans les préférences de l'application, ouvre une partition ou un Book, règle la balance fine voix par voix, ajuste le tempo par clic-glissé et écoute l'accord de départ.
 * **Choriste en autonomie (révision)** : passe sa voix en mode *Muet (`M`)* pour chanter seul sur l'accompagnement des autres pupitres, ou en *En avant (`A`)* pour entendre sa ligne ressortir au-dessus du chœur.
 * **Choriste ou chef en répétition** : active le mode *Suivi*, clique sur une note pour recaler le pointeur si le chœur ralentit ou accélère, puis clique sur une seconde note pour caler automatiquement le tempo.
-* **Chef de chœur / responsable de pupitre** : importe les PDF en local sur Mac/PC (y compris des scans photo de livrets ou des mesures asymétriques comme le `7/4`), retouche si besoin quelques notes à la souris par clic droit, regroupe le programme dans un **Book** et l'exporte pour tout le chœur.
+* **Chef de chœur / responsable de pupitre** : importe les PDF en local sur Mac/PC (y compris des scans photo de livrets ou des mesures asymétriques comme le `7/4`), retouche si besoin des notes et des paroles en mode édition, regroupe le programme dans un **Book** et l'exporte pour tout le chœur.
 
 ---
 
-## 3. Fonctionnalités implémentées (`v1.2.3`)
+## 3. Fonctionnalités implémentées (`v1.3.0`)
 
 ### F1 — Import PDF hors ligne & ouverture de partitions
 * **Popup d'import PDF compacte** avec info-bulles explicatives (`?`) :
@@ -66,8 +66,16 @@ Empilé au-dessus du répertoire dans le panneau latéral gauche (repliable) pou
    * **Transposition globale** en demi-tons (`-12` à `+12`).
    * Raccourcis clavier (`Espace`, `←`, `→`, `Début`).
 
-### F5 — Éditeur visuel de mesure (clic droit / 2 doigts)
-* Un **clic droit** (ou clic à deux doigts sur trackpad Mac) sur une mesure ouvre **instantanément** l'éditeur manuel (aucune analyse IA automatique au lancement).
+### F5 — Mode édition et éditeur de mesure
+* **Mode lecture / mode édition** : le bouton **Modifier** de la barre de la partition passe en mode édition (cadre vert autour de la partition) ; `Échap` ou *Terminer* revient en lecture. En lecture, aucun clic ne modifie la partition.
+* **Barre d'outils d'édition** (visible seulement en mode édition) : outils *Sélection*, *Note*, *Silence*, *Paroles* ; durées (ronde → double-croche), point, triolet ; altérations `♮ / ♯ / ♭` ; liaison de tenue ; note ↔ silence ; suppression ; *Annuler* / *Rétablir* ; *Mesure détaillée…* ; *Terminer*.
+  * **Ajout** : avec l'outil *Note* (ou *Silence*) et une durée choisie, un clic sur la portée insère la note à l'endroit cliqué, à la hauteur cliquée (suivant la clef et l'armure) ; la mise en page se réajuste. `Alt`+clic sur une note y ajoute une note d'accord. Chaque note ajoutée ou modifiée sonne brièvement.
+  * **Sélection** : un clic sur une note ou un silence la sélectionne (en bleu) ; `↑/↓` change la hauteur (`⇧` : octave), `←/→` passe à la note voisine (y compris dans les mesures voisines), `3`–`7` change la durée, `.` le point, `Suppr` supprime.
+  * **Indicateur de longueur** : `Mes. 12 · Alto : 3 ½ / 4 temps` — vert si la mesure est complète, orange si incomplète, rouge si trop longue.
+  * **Paroles** : double-clic sur une syllabe (ou sur une note) ouvre un champ sous la note : `Entrée` valide, `Tab` / `Maj+Tab` valide et passe à la note chantée suivante / précédente (y compris dans la mesure suivante), `Échap` annule.
+  * Chaque modification est **enregistrée aussitôt** ; `⌘Z` / `⇧⌘Z` annulent et rétablissent pendant la séance. La lecture reste possible pendant l'édition.
+  * Les mesures à plusieurs voix superposées sur une même portée se modifient dans l'éditeur détaillé.
+* **Éditeur détaillé** (*Mesure détaillée…*) : ouvre **instantanément** la mesure sélectionnée dans l'éditeur manuel (aucune analyse IA automatique au lancement).
 * **Portée musicale SVG interactive** :
   * Glisser-déposer vertical des têtes de notes pour ajuster la hauteur avec retour sonore immédiat.
   * Zone **`+`** à droite de la portée pour ajouter une note directement à la hauteur cliquée.

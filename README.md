@@ -1,4 +1,4 @@
-# What's The Part! (`v1.2.3`)
+# What's The Part! (`v1.3.0`)
 
 Application multiplateforme **hors ligne et sans abonnement** conçue pour les choristes et chefs de chœur (partitions chorales en système ouvert : une portée par voix).
 
@@ -14,7 +14,8 @@ Application multiplateforme **hors ligne et sans abonnement** conçue pour les c
 - **Visualisation interactive & comparaison** : modes *Continu* / *Paginé*, mode *Côte à côte* (Partition + PDF original) avec défilement synchronisé et zooms indépendants (*pinch-to-zoom* trackpad), curseur de lecture rouge invariant au zoom (poignée déplaçable, double-clic pour repositionner).
 - **Vraies voix enregistrées** : banques de sons `.sf2` au choix dans les Préférences (`⌘,`), avec timbre par défaut des voix (Chœur « Aah », Voix « Ooh », piano) ; synthétiseur intégré léger sinon.
 - **Mixeur par pupitre** : boutons `S` (*Solo*), `A` (*En avant*), `E` (*Égal*), `M` (*Muet*), **curseur de volume individuel `0–100 %`**, octaveur `-1 / 0 / +1`, choix d'instrument (menu portail toujours au premier plan), renommage direct des voix et accord de départ.
-- **Éditeur visuel instantané par mesure** : clic droit (ou clic à 2 doigts sur Mac) sur n'importe quelle mesure pour ouvrir immédiatement une **portée SVG interactive**, avec l'**extrait du PDF original encadré dans son contexte** (glisser-déposer vertical des notes avec retour sonore, ajout au clic dans la zone `+`, durées, point, triolet, altérations, liaisons de prolongation et de phrasé, armure/chiffrage/clef) + **relecture approfondie automatique** optionnelle à la demande.
+- **Mode édition de la partition** : bouton **Modifier** pour passer de la lecture à l'édition (rien ne change par inadvertance en lecture). Une barre d'outils dédiée permet d'**ajouter des notes, des silences et des paroles directement sur la partition** : outil *Note* / *Silence* + durée choisie, clic à l'endroit voulu (Alt+clic : note ajoutée à l'accord), `↑/↓` pour la hauteur, `←/→` pour passer d'une note à l'autre, `3`–`7` pour les durées, `.` pour le point, `Suppr`, altérations, liaison, `⌘Z` / `⇧⌘Z`. **Double-clic** sur une syllabe (ou une note) pour la saisir : `Entrée` valide, `Tab` passe à la note suivante (même dans la mesure suivante). Un indicateur affiche la longueur de la mesure (`3 ½ / 4 temps`, orange si incomplète, rouge si trop longue). Chaque modification est enregistrée aussitôt.
+- **Éditeur détaillé par mesure** : bouton *Mesure détaillée…* du mode édition pour ouvrir une **portée SVG interactive**, avec l'**extrait du PDF original encadré dans son contexte** (glisser-déposer vertical des notes avec retour sonore, ajout au clic dans la zone `+`, durées, point, triolet, altérations, liaisons de prolongation et de phrasé, armure/chiffrage/clef) + **relecture approfondie automatique** optionnelle à la demande.
 - **Outils de répétition** : reprises, 1re/2e fois, D.C./D.S./Coda jouées dans l'ordre ; lecture au rythme exact (indépendante de l'affichage) ; **boucle A–B** avec accélération progressive ; **métronome** (son Bip / Bois / Tic, volume réglable) et **décompte** ; **mode sombre** pour toute l'interface ; **vitesse en %** ; **repères** imprimés ou nommés (« Refrain », « Coda »…).
 - **Chant avec les paroles** (application de bureau) : bouton *Chant* → chaque pupitre est chanté par une voix de synthèse (voix de femme pour sopranos/altos, voix d'hommes pour ténors/basses), juste pour apprendre sa partie, avec une interprétation réglable par pupitre (de *Droit* à *Très expressif*) et un peu d'effet de salle ; les pistes sont **mixées en temps réel** par le mixeur (S/A/E/M, volumes). À un autre tempo que celui de la génération, la lecture repasse aux instruments, puis revient au chant au tempo d'origine. Voix téléchargées une fois (~1,1 Go, usage privé).
 - **Paroles** : importées des PDF numériques, lues sur les partitions scannées (module optionnel hors ligne de 8 Mo), modifiables dans l'éditeur de mesure.
@@ -79,7 +80,8 @@ cd src-tauri && cargo test --lib
 - `←` / `→` : Mesure précédente / suivante
 - `Début` (`Home`) : Revenir à la mesure 1
 - `L` : Boucle (1er appui : début, 2e : fin, 3e : arrêt)
-- `Clic droit` (ou 2 doigts sur Mac) sur une mesure : Modifier la mesure sur portée interactive
+- `Modifier` (barre de la partition) : mode édition ; `Échap` : désélectionner puis revenir en lecture
+- En mode édition : `↑/↓` hauteur (`⇧` : octave), `←/→` note précédente / suivante, `3`–`7` durées (double-croche → ronde), `.` point, `Suppr` supprimer, `Entrée` paroles, `⌘Z` / `⇧⌘Z` annuler / rétablir
 - `Double-clic` sur la partition : Déplacer le curseur de lecture
 - `⌘,` : Préférences de l'application (pupitre par défaut)
 - `⌘N` / `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Nouveau Book / Ouvrir / Importer un PDF / Enregistrer / Enregistrer sous… (un Book s'ouvre et s'enregistre comme un document `.choralbook`)
