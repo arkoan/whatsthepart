@@ -167,7 +167,7 @@ async fn get_project_source_pdf_pages(
 }
 
 #[tauri::command]
-fn get_project_measure_map(path: String) -> Result<Option<OmrMeasureMap>, String> {
+async fn get_project_measure_map(path: String) -> Result<Option<OmrMeasureMap>, String> {
     if path.trim().is_empty() {
         return Ok(None);
     }
@@ -226,7 +226,7 @@ async fn omr_reanalyze_measure(
 }
 
 #[tauri::command]
-fn replace_measure_in_project(
+async fn replace_measure_in_project(
     path: String,
     part_id: String,
     measure_number: usize,
@@ -260,7 +260,7 @@ fn replace_measure_in_project(
 }
 
 #[tauri::command]
-fn load_project(state: State<'_, AppState>, path: String) -> Result<ProjectPayload, String> {
+async fn load_project(state: State<'_, AppState>, path: String) -> Result<ProjectPayload, String> {
     let payload = books::load_project(Path::new(&path))?;
     state
         .audio
@@ -272,7 +272,7 @@ fn load_project(state: State<'_, AppState>, path: String) -> Result<ProjectPaylo
 }
 
 #[tauri::command]
-fn save_project(
+async fn save_project(
     state: State<'_, AppState>,
     path: String,
     meta: ProjectMeta,
@@ -286,7 +286,7 @@ fn save_project(
 }
 
 #[tauri::command]
-fn save_project_as(
+async fn save_project_as(
     state: State<'_, AppState>,
     src_path: Option<String>,
     dest_path: String,
@@ -352,13 +352,13 @@ fn apply_sound_bank(state: &AppState, file_name: Option<String>, path: Option<Pa
 
 /// Banques de sons disponibles (vraies voix enregistrées) et banque active.
 #[tauri::command]
-fn list_sound_banks(app: AppHandle, state: State<'_, AppState>) -> Result<sound_banks::SoundBankState, String> {
+async fn list_sound_banks(app: AppHandle, state: State<'_, AppState>) -> Result<sound_banks::SoundBankState, String> {
     sound_bank_state(&app, &state)
 }
 
 /// Choisit la banque de sons (`None` = synthétiseur intégré), mémorisée pour les prochains lancements.
 #[tauri::command]
-fn select_sound_bank(
+async fn select_sound_bank(
     app: AppHandle,
     state: State<'_, AppState>,
     file_name: Option<String>,
@@ -459,7 +459,7 @@ fn singing_unload(state: State<'_, AppState>) -> Result<(), String> {
 
 /// Ajoute une banque `.sf2` choisie par le musicien et l'active.
 #[tauri::command]
-fn import_sound_bank(
+async fn import_sound_bank(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
@@ -579,25 +579,25 @@ fn set_transposition(state: State<'_, AppState>, semitones: i8) -> Result<(), St
 // ============================================================================
 
 #[tauri::command]
-fn list_books(app: AppHandle) -> Result<Vec<BookPayload>, String> {
+async fn list_books(app: AppHandle) -> Result<Vec<BookPayload>, String> {
     let data_dir = app_data_dir(&app)?;
     books::list_books(&data_dir)
 }
 
 #[tauri::command]
-fn save_book(app: AppHandle, book: BookPayload) -> Result<(), String> {
+async fn save_book(app: AppHandle, book: BookPayload) -> Result<(), String> {
     let data_dir = app_data_dir(&app)?;
     books::save_book(&data_dir, &book)
 }
 
 #[tauri::command]
-fn export_choralbook(app: AppHandle, book_id: String, dest_path: String) -> Result<(), String> {
+async fn export_choralbook(app: AppHandle, book_id: String, dest_path: String) -> Result<(), String> {
     let data_dir = app_data_dir(&app)?;
     books::export_choralbook(&data_dir, &book_id, Path::new(&dest_path))
 }
 
 #[tauri::command]
-fn import_choralbook(app: AppHandle, src_path: String) -> Result<BookSummary, String> {
+async fn import_choralbook(app: AppHandle, src_path: String) -> Result<BookSummary, String> {
     let data_dir = app_data_dir(&app)?;
     books::import_choralbook(&data_dir, Path::new(&src_path))
 }
@@ -731,7 +731,7 @@ fn fill_recent_menu<M: tauri::Manager<tauri::Wry>>(
 
 /// Met à jour le sous-menu « Ouvrir récent » (chemins des Books, du plus récent au plus ancien).
 #[tauri::command]
-fn set_recent_documents(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+async fn set_recent_documents(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
     #[cfg(desktop)]
     {
         if let Some(recent) = app.try_state::<RecentMenu>() {

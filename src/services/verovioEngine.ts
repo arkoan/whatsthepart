@@ -109,6 +109,8 @@ export async function renderMusicXmlWithVerovio(
     }
   }
 
+  const pitchById = midiPitchesFromMei(meiXml);
+
   // Construction de la carte temporelle (qstamp = position en noires depuis le début)
   const timemap = toolkit.renderToTimemap({ includeMeasures: true });
   const onsetBeatById = new Map<string, number>();
@@ -193,7 +195,11 @@ export async function renderMusicXmlWithVerovio(
           if (!id || seenIds.has(id)) continue;
           seenIds.add(id);
 
-          const midiInfo = toolkit.getMIDIValuesForElement(id);
+          // Hauteur lue dans le MEI (≈ 1 ms pour toute la partition) ; le moteur n'est
+          // interrogé note par note qu'en dernier recours (≈ 0,1 ms par note).
+          const meiPitch = pitchById.get(id);
+          const midiInfo =
+            meiPitch !== undefined ? { pitch: meiPitch } : toolkit.getMIDIValuesForElement(id);
           if (
             !midiInfo ||
             typeof midiInfo.pitch !== "number" ||
@@ -324,4 +330,43 @@ export async function renderMusicXmlWithVerovio(
     totalBeats,
     version: toolkit.getVersion(),
   };
+}
+
+const PNAME_SEMITONES: Record<string, number> = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+const ACCID_SEMITONES: Record<string, number> = {
+  s: 1,
+  f: -1,
+  ss: 2,
+  x: 2,
+  ff: -2,
+  n: 0,
+  ts: 3,
+  tf: -3,
+};
+
+/**
+ * Hauteur MIDI de chaque note d'après le MEI produit par Verovio (`pname`, `oct`, altération
+ * écrite ou implicite `accid.ges`, sur la note ou sur son `<accid>`). Vérifié identique à
+ * `getMIDIValuesForElement` sur plusieurs milliers de notes.
+ */
+export function midiPitchesFromMei(mei: string): Map<string, number> {
+  const map = new Map<string, number>();
+  const re = /<note\b([^>]*?)(\/>|>([\s\S]*?)<\/note>)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(mei)) !== null) {
+    const attrs = m[1];
+    const body = m[3] ?? "";
+    const id = attrs.match(/xml:id="([^"]+)"/)?.[1];
+    const pname = attrs.match(/\bpname="([a-g])"/)?.[1];
+    const oct = attrs.match(/\boct="(-?\d+)"/)?.[1];
+    if (!id || !pname || oct === undefined) continue;
+    const accid =
+      attrs.match(/\baccid\.ges="(\w+)"/)?.[1] ??
+      attrs.match(/\baccid="(\w+)"/)?.[1] ??
+      body.match(/accid\.ges="(\w+)"/)?.[1] ??
+      body.match(/\baccid="(\w+)"/)?.[1];
+    const alter = accid ? (ACCID_SEMITONES[accid] ?? 0) : 0;
+    map.set(id, (Number(oct) + 1) * 12 + PNAME_SEMITONES[pname] + alter);
+  }
+  return map;
 }

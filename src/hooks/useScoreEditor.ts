@@ -98,7 +98,57 @@ export function useScoreEditor({
 
   const xmlRef = useRef(musicxml);
   xmlRef.current = musicxml;
+  const metaRef = useRef(meta);
+  metaRef.current = meta;
   const busyRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  // Enregistrement différé : la partition s'affiche tout de suite, le fichier est écrit juste après
+  // (une seule écriture pour une rafale de modifications, jamais deux écritures en même temps).
+  const pendingSaveRef = useRef<{ path: string; xml: string } | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+
+  const flushSave = useCallback((): Promise<void> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return saveChainRef.current;
+    pendingSaveRef.current = null;
+    saveChainRef.current = saveChainRef.current.then(() =>
+      adapter.saveProject(pending.path, metaRef.current, pending.xml).catch((err) => {
+        onStatusRef.current(
+          `Enregistrement impossible : ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }),
+    );
+    return saveChainRef.current;
+  }, [adapter]);
+
+  const scheduleSave = useCallback(
+    (xml: string) => {
+      if (!projectPath) return;
+      pendingSaveRef.current = { path: projectPath, xml };
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => void flushSave(), 350);
+    },
+    [flushSave, projectPath],
+  );
+
+  // Changement de morceau, fermeture de la fenêtre : rien ne doit rester en attente.
+  useEffect(() => {
+    const onHide = () => void flushSave();
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+      void flushSave();
+    };
+  }, [flushSave, projectPath]);
 
   /** Les modifications sont faites l'une après l'autre, dans l'ordre des clics et des touches. */
   const enqueue = useCallback(<T,>(job: () => Promise<T>): Promise<T> => {
@@ -175,8 +225,9 @@ export function useScoreEditor({
     async (ctx: MeasureContext, result: EditResult, opts?: { sound?: boolean }) => {
       const before = xmlRef.current;
       try {
+        // Calcul seul (sans écrire le fichier) : l'enregistrement suit en arrière-plan.
         const updated = await adapter.replaceMeasureInProject(
-          projectPath ?? "",
+          "",
           ctx.partId,
           ctx.measureNumber,
           result.events,
@@ -194,6 +245,7 @@ export function useScoreEditor({
           eventIndex: result.index,
         });
         setWarning(null);
+        scheduleSave(updated);
         onEdited();
         if (opts?.sound && result.index !== null) {
           playEvent(ctx.partId, result.events[result.index]);
@@ -204,7 +256,7 @@ export function useScoreEditor({
         return null;
       }
     },
-    [adapter, onEdited, onStatus, playEvent, projectPath, setMusicxml],
+    [adapter, onEdited, onStatus, playEvent, scheduleSave, setMusicxml],
   );
 
   /** Mesure lisible dans le mode édition (une seule voix par portée, dessin conforme). */
@@ -413,12 +465,10 @@ export function useScoreEditor({
       setMusicxml(xml);
       setContext(null);
       setLyricEditing(false);
-      if (projectPath) {
-        await adapter.saveProject(projectPath, meta, xml);
-      }
+      scheduleSave(xml);
       onEdited();
     },
-    [adapter, meta, onEdited, projectPath, setMusicxml],
+    [onEdited, scheduleSave, setMusicxml],
   );
 
   const undo = useCallback(
@@ -448,11 +498,12 @@ export function useScoreEditor({
   );
 
   const setEditMode = useCallback((on: boolean) => {
+    if (!on) void flushSave();
     setEditModeState(on);
     setLyricEditing(false);
     setWarning(null);
     if (!on) setSelection(null);
-  }, []);
+  }, [flushSave]);
 
   // Changement de morceau : on quitte l'édition et l'historique d'annulation repart de zéro.
   useEffect(() => {
@@ -616,7 +667,10 @@ export function useScoreEditor({
     deleteSelection: () => void editSelection((ctx, idx) => removeEvent(ctx.events, idx)),
     openDetailedEditor: () => {
       const partId = selection?.partId ?? parts[0]?.part_id;
-      if (partId) onOpenDetailedEditor(partId, selection?.measureNumber ?? 1);
+      // L'éditeur détaillé relit le fichier : il doit contenir les dernières modifications.
+      if (partId) {
+        void flushSave().then(() => onOpenDetailedEditor(partId, selection?.measureNumber ?? 1));
+      }
     },
   };
 }

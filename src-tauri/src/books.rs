@@ -144,25 +144,23 @@ pub fn save_project_full(
     source_pdf: Option<&[u8]>,
     omr_map: Option<&OmrMeasureMap>,
 ) -> Result<(), String> {
-    let mut preserved_musicxml: Option<String> = None;
-    let mut preserved_pdf: Option<Vec<u8>> = None;
-    let mut preserved_omr_map: Option<String> = None;
+    // L'archive existante reste ouverte pendant l'écriture : le PDF original y est recopié tel
+    // quel (sans le décompresser ni le recompresser), ce qui rend l'enregistrement quasi
+    // instantané même avec un gros PDF. On écrit dans un fichier temporaire puis on le renomme.
+    let mut existing: Option<ZipArchive<File>> = if path.exists() {
+        File::open(path).ok().and_then(|f| ZipArchive::new(f).ok())
+    } else {
+        None
+    };
 
-    if path.exists() {
-        if let Ok(existing_file) = File::open(path) {
-            if let Ok(mut archive) = ZipArchive::new(existing_file) {
-                if musicxml.is_none() {
-                    preserved_musicxml = read_zip_entry_to_string(&mut archive, "score.musicxml").ok();
-                }
-                if source_pdf.is_none() {
-                    preserved_pdf = read_zip_entry_to_bytes(&mut archive, "source.pdf").ok();
-                }
-                if omr_map.is_none() {
-                    preserved_omr_map = read_zip_entry_to_string(&mut archive, "omr_map.json").ok();
-                }
-            }
-        }
-    }
+    let preserved_musicxml = match (musicxml, existing.as_mut()) {
+        (None, Some(archive)) => read_zip_entry_to_string(archive, "score.musicxml").ok(),
+        _ => None,
+    };
+    let preserved_omr_map = match (omr_map, existing.as_mut()) {
+        (None, Some(archive)) => read_zip_entry_to_string(archive, "omr_map.json").ok(),
+        _ => None,
+    };
 
     let final_musicxml = musicxml
         .map(str::to_string)
@@ -176,57 +174,83 @@ pub fn save_project_full(
         }
     }
 
-    let out_file = File::create(path)
-        .map_err(|err| format!("Impossible de créer {}: {err}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "projet.choral".to_string());
+    let tmp_path = path.with_file_name(format!(".{file_name}.enregistrement"));
+    let out_file = File::create(&tmp_path)
+        .map_err(|err| format!("Impossible de créer {}: {err}", tmp_path.display()))?;
     let mut writer = ZipWriter::new(out_file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Un PDF est déjà compressé : le recompresser coûte cher et ne gagne presque rien.
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-    let meta_bytes = serde_json::to_vec_pretty(meta)
-        .map_err(|err| format!("Sérialisation meta.json : {err}"))?;
-    writer
-        .start_file("meta.json", options)
-        .map_err(|err| format!("Écriture meta.json : {err}"))?;
-    writer
-        .write_all(&meta_bytes)
-        .map_err(|err| format!("Écriture meta.json : {err}"))?;
-
-    writer
-        .start_file("score.musicxml", options)
-        .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
-    writer
-        .write_all(final_musicxml.as_bytes())
-        .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
-
-    let final_pdf = source_pdf.or(preserved_pdf.as_deref());
-    if let Some(pdf_bytes) = final_pdf {
+    let write_result = (|| -> Result<(), String> {
+        let meta_bytes = serde_json::to_vec_pretty(meta)
+            .map_err(|err| format!("Sérialisation meta.json : {err}"))?;
         writer
-            .start_file("source.pdf", options)
-            .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+            .start_file("meta.json", options)
+            .map_err(|err| format!("Écriture meta.json : {err}"))?;
         writer
-            .write_all(pdf_bytes)
-            .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+            .write_all(&meta_bytes)
+            .map_err(|err| format!("Écriture meta.json : {err}"))?;
+
+        writer
+            .start_file("score.musicxml", options)
+            .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
+        writer
+            .write_all(final_musicxml.as_bytes())
+            .map_err(|err| format!("Écriture score.musicxml : {err}"))?;
+
+        if let Some(pdf_bytes) = source_pdf {
+            writer
+                .start_file("source.pdf", stored)
+                .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+            writer
+                .write_all(pdf_bytes)
+                .map_err(|err| format!("Écriture source.pdf : {err}"))?;
+        } else if let Some(archive) = existing.as_mut() {
+            if let Ok(entry) = archive.by_name("source.pdf") {
+                writer
+                    .raw_copy_file(entry)
+                    .map_err(|err| format!("Copie source.pdf : {err}"))?;
+            }
+        }
+
+        let final_omr_map_json = if let Some(map) = omr_map {
+            Some(
+                serde_json::to_string_pretty(map)
+                    .map_err(|err| format!("Sérialisation omr_map.json : {err}"))?,
+            )
+        } else {
+            preserved_omr_map
+        };
+        if let Some(map_json) = final_omr_map_json {
+            writer
+                .start_file("omr_map.json", options)
+                .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
+            writer
+                .write_all(map_json.as_bytes())
+                .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
+        }
+
+        writer
+            .finish()
+            .map_err(|err| format!("Finalisation archive .choral : {err}"))?;
+        Ok(())
+    })();
+
+    // Ferme l'archive d'origine avant de la remplacer (obligatoire sous Windows).
+    drop(existing);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-
-    let final_omr_map_json = if let Some(map) = omr_map {
-        Some(
-            serde_json::to_string_pretty(map)
-                .map_err(|err| format!("Sérialisation omr_map.json : {err}"))?,
-        )
-    } else {
-        preserved_omr_map
-    };
-    if let Some(map_json) = final_omr_map_json {
-        writer
-            .start_file("omr_map.json", options)
-            .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
-        writer
-            .write_all(map_json.as_bytes())
-            .map_err(|err| format!("Écriture omr_map.json : {err}"))?;
-    }
-
-    writer
-        .finish()
-        .map_err(|err| format!("Finalisation archive .choral : {err}"))?;
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Impossible d'enregistrer {}: {err}", path.display())
+    })?;
 
     Ok(())
 }
@@ -575,6 +599,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Réenregistrer une partition (mode édition) garde le PDF original, recopié tel quel.
+    #[test]
+    fn resaving_keeps_source_pdf() {
+        let dir = fresh_dir("resave");
+        let path = dir.join("chant.choral");
+        let meta = ProjectMeta {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            title: "Chant".to_string(),
+            bpm: 90.0,
+            transposition_semitones: 0,
+            parts: default_satb_parts(),
+        };
+        let pdf: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        save_project_with_source_pdf(&path, &meta, Some("<a/>"), Some(&pdf)).unwrap();
+        save_project(&path, &meta, Some("<b/>")).unwrap();
+        save_project(&path, &meta, Some("<c/>")).unwrap();
+        assert_eq!(read_project_source_pdf(&path).unwrap().as_deref(), Some(pdf.as_slice()));
+        assert_eq!(load_project(&path).unwrap().musicxml, "<c/>");
+        // Aucun fichier temporaire ne reste à côté de la partition.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     /// Un Book exporté sur un ordinateur puis importé sur un autre retrouve ses partitions,
