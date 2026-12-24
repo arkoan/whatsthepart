@@ -72,6 +72,13 @@ const EMPTY_META: ProjectMeta = {
   parts: [],
 };
 
+/** Texte d'une erreur : les commandes natives renvoient une simple chaîne, pas une `Error`. */
+function errorText(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
+}
+
 export default function App() {
   const adapter = useMemo(() => getPlatformAdapter(), []);
   /** Session du lancement précédent (Book, morceau, mesure, affichage). */
@@ -488,7 +495,7 @@ export default function App() {
         }
       } catch (err) {
         setStatusMessage(
-          err instanceof Error ? err.message : "Impossible de charger les Books.",
+          errorText(err, "Impossible de charger les Books."),
         );
       } finally {
         if (pendingRestoreBeatRef.current === null) {
@@ -841,7 +848,7 @@ export default function App() {
       );
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Impossible d'ouvrir ce Book.",
+        errorText(err, "Impossible d'ouvrir ce Book."),
       );
     }
   };
@@ -1034,7 +1041,7 @@ export default function App() {
       }
       return true;
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "Échec de l'enregistrement.");
+      setStatusMessage(errorText(err, "Échec de l'enregistrement."));
       return false;
     }
   };
@@ -1063,7 +1070,7 @@ export default function App() {
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Échec de l'enregistrement.",
+        errorText(err, "Échec de l'enregistrement."),
       );
     }
   };
@@ -1082,7 +1089,7 @@ export default function App() {
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Échec de l'enregistrement.",
+        errorText(err, "Échec de l'enregistrement."),
       );
     }
   };
@@ -1602,7 +1609,7 @@ export default function App() {
       }
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Impossible d'enregistrer le Book.",
+        errorText(err, "Impossible d'enregistrer le Book."),
       );
     }
   };
@@ -1746,7 +1753,7 @@ export default function App() {
       );
     } catch (err) {
       setStatusMessage(
-        err instanceof Error ? err.message : "Impossible d'importer ce Book.",
+        errorText(err, "Impossible d'importer ce Book."),
       );
     }
   };

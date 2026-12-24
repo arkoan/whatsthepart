@@ -137,6 +137,11 @@ pub fn save_project_with_source_pdf(
 }
 
 /// Variante complète embarquant `meta.json`, `score.musicxml`, `source.pdf` et `omr_map.json`.
+/// Un seul enregistrement de partition à la fois : les commandes natives tournent en parallèle,
+/// et deux écritures simultanées du même `.choral` (enregistrement automatique de l'édition
+/// + Fichier > Enregistrer) se marchaient dessus.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save_project_full(
     path: &Path,
     meta: &ProjectMeta,
@@ -144,6 +149,7 @@ pub fn save_project_full(
     source_pdf: Option<&[u8]>,
     omr_map: Option<&OmrMeasureMap>,
 ) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // L'archive existante reste ouverte pendant l'écriture : le PDF original y est recopié tel
     // quel (sans le décompresser ni le recompresser), ce qui rend l'enregistrement quasi
     // instantané même avec un gros PDF. On écrit dans un fichier temporaire puis on le renomme.
@@ -620,6 +626,39 @@ mod tests {
         assert_eq!(read_project_source_pdf(&path).unwrap().as_deref(), Some(pdf.as_slice()));
         assert_eq!(load_project(&path).unwrap().musicxml, "<c/>");
         // Aucun fichier temporaire ne reste à côté de la partition.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Enregistrement automatique de l'édition et Fichier > Enregistrer en même temps :
+    /// aucun des deux n'échoue et la partition reste lisible avec son PDF.
+    #[test]
+    fn simultaneous_saves_do_not_fail() {
+        let dir = fresh_dir("concurrent");
+        let path = dir.join("chant.choral");
+        let meta = ProjectMeta {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            title: "Chant".to_string(),
+            bpm: 90.0,
+            transposition_semitones: 0,
+            parts: default_satb_parts(),
+        };
+        let pdf: Vec<u8> = (0..300_000u32).map(|i| (i * 13 % 251) as u8).collect();
+        save_project_with_source_pdf(&path, &meta, Some("<a/>"), Some(&pdf)).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let (path, meta) = (path.clone(), meta.clone());
+                std::thread::spawn(move || {
+                    for i in 0..15 {
+                        save_project(&path, &meta, Some(&format!("<v{t}-{i}/>"))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("enregistrement en échec");
+        }
+        assert_eq!(read_project_source_pdf(&path).unwrap().as_deref(), Some(pdf.as_slice()));
+        assert!(load_project(&path).unwrap().musicxml.starts_with("<v"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
