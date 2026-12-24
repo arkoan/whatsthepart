@@ -784,7 +784,8 @@ export function ScoreViewer({
       const dx = (clientX - (r.left + r.width / 2)) / rx;
       const dy = (clientY - (r.top + r.height / 2)) / ry;
       const d = dx * dx + dy * dy;
-      if (d <= 1 && d < bestDist) {
+      // À égalité (notes à l'unisson dessinées au même endroit), la dernière, dessinée au-dessus.
+      if (d <= 1 && d <= bestDist) {
         bestDist = d;
         best = note;
       }
@@ -792,12 +793,32 @@ export function ScoreViewer({
     return best;
   };
 
+  /**
+   * La note et celles dessinées exactement au même endroit sur sa portée : deux voix d'une même
+   * portée à l'unisson ont deux têtes superposées, et colorer seulement celle du dessous ne se
+   * verrait pas.
+   */
+  const withUnisonNotes = (note: Element): Element[] => {
+    const staff = note.closest("g.staff");
+    const head = (n: Element) => (n.querySelector("g.notehead") ?? n).getBoundingClientRect();
+    const r = head(note);
+    if (!staff || r.width === 0) return [note];
+    const tol = Math.max(1, r.width * 0.15);
+    return Array.from(staff.querySelectorAll("g.note")).filter((n) => {
+      if (n === note) return true;
+      const o = head(n);
+      return Math.abs(o.left - r.left) <= tol && Math.abs(o.top - r.top) <= tol;
+    });
+  };
+
   const hoverNoteRef = useRef<Element | null>(null);
+  const hoverGroupRef = useRef<Element[]>([]);
   const hoverRafRef = useRef<number | null>(null);
   const setHoverNote = (note: Element | null) => {
     if (hoverNoteRef.current === note) return;
-    hoverNoteRef.current?.classList.remove("choral-note-near");
-    note?.classList.add("choral-note-near");
+    hoverGroupRef.current.forEach((n) => n.classList.remove("choral-note-near"));
+    hoverGroupRef.current = note ? withUnisonNotes(note) : [];
+    hoverGroupRef.current.forEach((n) => n.classList.add("choral-note-near"));
     hoverNoteRef.current = note;
   };
 
