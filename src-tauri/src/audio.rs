@@ -16,6 +16,7 @@ use crate::models::{MixMode, PartConfig, PlaybackEvent, StartingChordNote};
 const MIDI_CC_COMMAND: i32 = 0xB0;
 const MIDI_CC_VOLUME: i32 = 7;
 const MIDI_PROGRAM_CHANGE: i32 = 0xC0;
+const MIDI_PITCH_BEND: i32 = 0xE0;
 
 const VOLUME_SOLO_OR_FOCUS: i32 = 127;
 const VOLUME_NORMAL: i32 = 100;
@@ -113,7 +114,15 @@ pub enum TimedAction {
     VoiceStart { from_frame: u64, len_frames: u64 },
     /// Arrête les pistes chantées (fondu court).
     VoiceStop,
+    /// Hauteur d'un canal décalée de `semitones` (note coulée qui glisse vers la suivante).
+    PitchBend { channel: i32, semitones: f32 },
 }
+
+/// Amplitude du glissé de hauteur (réglée sur chaque canal avant une note coulée).
+const GLIDE_RANGE_SEMITONES: i32 = 12;
+/// Durée et nombre de paliers du glissé d'une note coulée.
+const GLIDE_MS: f64 = 60.0;
+const GLIDE_STEPS: u64 = 8;
 
 /// Gain global des pistes chantées dans le mixage.
 const VOICE_MASTER: f32 = 0.8;
@@ -468,6 +477,22 @@ impl AudioEngine {
                             duration_frames: ms_to_frames(ev.duration_ms.unwrap_or(500) as f64).max(1),
                         },
                     });
+                    // Note coulée : la hauteur glisse vers chaque note suivante, par paliers.
+                    let mut prev = 0.0_f32;
+                    for g in &ev.glides {
+                        let from = at_frame + ms_to_frames(g.offset_ms);
+                        let len = ms_to_frames(GLIDE_MS).max(GLIDE_STEPS);
+                        for k in 1..=GLIDE_STEPS {
+                            timed.push(TimedEvent {
+                                at_frame: from + len * k / GLIDE_STEPS,
+                                action: TimedAction::PitchBend {
+                                    channel,
+                                    semitones: prev + (g.semitones - prev) * k as f32 / GLIDE_STEPS as f32,
+                                },
+                            });
+                        }
+                        prev = g.semitones;
+                    }
                 }
             }
         }
@@ -826,6 +851,8 @@ struct FallbackSynth {
     channel_volumes: [f32; 16],
     smoothed_channel_volumes: [f32; 16],
     channel_programs: [u8; 16],
+    /// Rapport de fréquence du glissé de chaque canal (1 = hauteur écrite).
+    channel_bend: [f32; 16],
 }
 
 impl FallbackSynth {
@@ -837,6 +864,7 @@ impl FallbackSynth {
             channel_volumes: [default_vol; 16],
             smoothed_channel_volumes: [default_vol; 16],
             channel_programs: [0; 16],
+            channel_bend: [1.0; 16],
         }
     }
 
@@ -929,6 +957,10 @@ impl FallbackSynth {
         let ch = (channel.clamp(0, 15)) as usize;
         if command == MIDI_CC_COMMAND && data1 == MIDI_CC_VOLUME {
             self.channel_volumes[ch] = (data2.clamp(0, 127) as f32) / 127.0;
+        } else if command == MIDI_PITCH_BEND {
+            let value = (data2.clamp(0, 127) << 7) | data1.clamp(0, 127);
+            let semitones = (value - 8192) as f32 / 8191.0 * GLIDE_RANGE_SEMITONES as f32;
+            self.channel_bend[ch] = 2.0_f32.powf(semitones / 12.0);
         } else if command == MIDI_PROGRAM_CHANGE {
             // Applique le nouveau programme aux prochaines notes sans perturber la forme d'onde en cours (zéro clic).
             self.channel_programs[ch] = data1.clamp(0, 127) as u8;
@@ -989,6 +1021,7 @@ impl FallbackSynth {
             let piano_decay_sec = (1.15 - (voice.key.clamp(36, 96) as f32 - 36.0) * 0.012).max(0.32);
             let piano_decay = (-1.0 / (piano_decay_sec * sr)).exp();
             let sustain_smooth = (-1.0 / (0.025 * sr)).exp();
+            let bend = self.channel_bend[voice.channel];
             let mut ch_vol = ch_vol_start[voice.channel];
             let vol_inc = ch_vol_step[voice.channel];
 
@@ -1095,7 +1128,7 @@ impl FallbackSynth {
                 right[i] += sample;
                 ch_vol += vol_inc;
 
-                let inc = voice.phase_inc * vib_mod;
+                let inc = voice.phase_inc * vib_mod * bend;
                 voice.phase += inc;
                 if voice.phase >= TAU {
                     voice.phase -= TAU;
@@ -1151,6 +1184,10 @@ struct AudioCallbackState {
     clock: Option<Arc<AudioClock>>,
     left_chunk: [f32; RENDER_CHUNK_FRAMES],
     right_chunk: [f32; RENDER_CHUNK_FRAMES],
+    /// Canaux décalés par une note coulée.
+    bent: [bool; 16],
+    /// Plage du glissé déjà réglée sur le canal (banque de sons courante).
+    bend_range_set: [bool; 16],
 }
 
 impl AudioCallbackState {
@@ -1169,10 +1206,37 @@ impl AudioCallbackState {
             clock: None,
             left_chunk: [0.0; RENDER_CHUNK_FRAMES],
             right_chunk: [0.0; RENDER_CHUNK_FRAMES],
+            bent: [false; 16],
+            bend_range_set: [false; 16],
         }
     }
 
+    /// Décale la hauteur d'un canal (glissé d'une note coulée), sur ±12 demi-tons.
+    fn pitch_bend(&mut self, channel: i32, semitones: f32) {
+        let ch = channel.clamp(0, 15) as usize;
+        if !self.bend_range_set[ch] {
+            // Plage du glissé : RPN 0 = 12 demi-tons.
+            for (cc, v) in [(101, 0), (100, 0), (6, GLIDE_RANGE_SEMITONES), (38, 0)] {
+                if let Some(synth) = self.synthesizer.as_mut() {
+                    synth.process_midi_message(channel, MIDI_CC_COMMAND, cc, v);
+                }
+            }
+            self.bend_range_set[ch] = true;
+        }
+        let value = (8192.0 + semitones / GLIDE_RANGE_SEMITONES as f32 * 8191.0).round().clamp(0.0, 16383.0) as i32;
+        if let Some(synth) = self.synthesizer.as_mut() {
+            synth.process_midi_message(channel, MIDI_PITCH_BEND, value & 0x7F, value >> 7);
+        } else {
+            self.fallback.process_midi_message(channel, MIDI_PITCH_BEND, value & 0x7F, value >> 7);
+        }
+        self.bent[ch] = value != 8192;
+    }
+
     fn note_on_now(&mut self, channel: i32, key: i32, velocity: i32, duration_frames: Option<u64>) {
+        // Une note coulée a laissé le canal décalé : il revient à sa hauteur avant l'attaque.
+        if self.bent[channel.clamp(0, 15) as usize] {
+            self.pitch_bend(channel, 0.0);
+        }
         if let Some(synth) = self.synthesizer.as_mut() {
             synth.note_on(channel, key, velocity);
         } else {
@@ -1240,6 +1304,7 @@ impl AudioCallbackState {
                 TimedAction::Click { accent, level, sound } => self.start_click(accent, level, sound),
                 TimedAction::VoiceStart { from_frame, len_frames } => self.voices.start(from_frame, len_frames),
                 TimedAction::VoiceStop => self.voices.stop(),
+                TimedAction::PitchBend { channel, semitones } => self.pitch_bend(channel, semitones),
             }
         }
         self.pending.drain(..due);
@@ -1283,6 +1348,9 @@ impl AudioCallbackState {
                 AudioCommand::LoadSoundFont(path) => {
                     match load_synthesizer(&path, self.sample_rate) {
                         Ok(mut synth) => {
+                            // Nouvelle banque : plage du glissé à régler de nouveau, hauteur au repos.
+                            self.bend_range_set = [false; 16];
+                            self.bent = [false; 16];
                             // Réapplique les volumes CC 7 et programmes GM déjà connus sur le SoundFont.
                             for ch in 0..16 {
                                 let vol = (self.fallback.channel_volumes[ch] * 127.0).round() as i32;
@@ -1659,6 +1727,40 @@ mod tests {
         tx2.send(AudioCommand::ClearScheduled).unwrap();
         let rest: Vec<f32> = (0..6).flat_map(|_| render_mono(&mut quiet, 512)).collect();
         assert!(rest.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn glided_note_changes_pitch_without_new_attack() {
+        // Fréquence estimée par passages à zéro sur un extrait.
+        fn zero_crossing_hz(sig: &[f32], sr: f32) -> f32 {
+            let n = sig.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            n as f32 * sr / sig.len() as f32
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut state = AudioCallbackState::new(rx, 48_000, 2);
+        state.fallback.channel_programs[0] = 52; // timbre tenu (chœur)
+        let mut events = vec![TimedEvent {
+            at_frame: 0,
+            action: TimedAction::NoteOn { channel: 0, key: 57, velocity: 100, duration_frames: 48_000 },
+        }];
+        for k in 1..=GLIDE_STEPS {
+            events.push(TimedEvent {
+                at_frame: 24_000 + 2_880 * k / GLIDE_STEPS,
+                action: TimedAction::PitchBend { channel: 0, semitones: 12.0 * k as f32 / GLIDE_STEPS as f32 },
+            });
+        }
+        tx.send(AudioCommand::Schedule(events)).unwrap();
+        let sig: Vec<f32> = (0..90).flat_map(|_| render_mono(&mut state, 512)).collect();
+        let before = zero_crossing_hz(&sig[12_000..22_000], 48_000.0);
+        let after = zero_crossing_hz(&sig[32_000..42_000], 48_000.0);
+        assert!((after / before - 2.0).abs() < 0.15, "octave attendue : {before} Hz -> {after} Hz");
+        // Aucune nouvelle attaque : le niveau ne retombe pas pendant le glissé.
+        let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
+        assert!(rms(&sig[24_000..27_000]) > 0.5 * rms(&sig[20_000..23_000]));
+        // La note suivante attaquée sur le canal repart à la hauteur écrite.
+        assert!(state.bent[0]);
+        state.note_on_now(0, 57, 100, Some(1000));
+        assert!(!state.bent[0]);
     }
 
     #[test]

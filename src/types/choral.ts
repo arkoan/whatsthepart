@@ -405,6 +405,16 @@ export interface PlaybackEvent {
   sound?: MetronomeSound;
   /** Position de départ dans les pistes chantées (ms). */
   offset_ms?: number;
+  /**
+   * Note coulée (liaison de phrasé) : la note n'est pas réattaquée, sa hauteur glisse vers chaque
+   * note suivante. `offset_ms` depuis l'attaque, `semitones` par rapport à `midi_pitch`.
+   */
+  glides?: PlaybackGlide[];
+}
+
+export interface PlaybackGlide {
+  offset_ms: number;
+  semitones: number;
 }
 
 /** Banque de sons `.sf2` (vraies voix enregistrées). */

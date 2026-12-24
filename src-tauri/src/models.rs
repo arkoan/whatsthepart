@@ -497,4 +497,15 @@ pub struct PlaybackEvent {
     /// portion jouée (0 = arrêt).
     #[serde(default)]
     pub offset_ms: Option<f64>,
+    /// Note coulée (liaison de phrasé) : glissés de hauteur depuis l'attaque, sans nouvelle attaque.
+    #[serde(default)]
+    pub glides: Vec<PlaybackGlide>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlaybackGlide {
+    /// Instant du glissé depuis l'attaque de la note (ms).
+    pub offset_ms: f64,
+    /// Hauteur visée, en demi-tons par rapport à la note attaquée.
+    pub semitones: f32,
 }

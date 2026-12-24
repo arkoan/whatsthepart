@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { NoteEntry, PlaybackEvent } from "../types/choral";
 import { parseMeasureStructure } from "./performance";
 import { PlaybackScheduler, type SchedulerClock, type SchedulerSink } from "./playbackScheduler";
-import { markLegato } from "./verovioEngine";
+import { markLegato, slursOnSamePitchAsTies } from "./verovioEngine";
 
 /** Horloge manuelle : `advance(ms)` exécute les ticks du séquenceur comme le ferait `setInterval`. */
 class FakeClock implements SchedulerClock {
@@ -340,8 +340,23 @@ describe("liaison de phrasé", () => {
     scheduler.setBpm(120);
     scheduler.start(3.75);
     clock.advance(3000);
-    const dur = sink.notes().map((p) => p.ev.duration_ms);
-    // 0,25 noire = 125 ms entiers sous la liaison ; hors liaison, 92 %.
-    expect(dur).toEqual([125, 115, 460]);
+    const played = sink.notes().map((p) => [p.ev.part_id, p.ev.midi_pitch, p.ev.duration_ms, p.ev.glides]);
+    // Basses : une seule attaque (mi) qui glisse vers le do# au bout de 125 ms, puis tient la
+    // noire (92 %). L'autre pupitre est joué normalement.
+    expect(played).toEqual([
+      ["P1", 52, 125 + 460, [{ offset_ms: 125, semitones: -3 }]],
+      ["P2", 60, 115, undefined],
+    ]);
+  });
+
+  it("joue comme une seule note une liaison de phrasé entre deux notes identiques", () => {
+    const notes: NoteEntry[] = [
+      { id: "a", partId: "P1", measureNumber: 1, beatPosition: 3.75, durationBeats: 0.25, midiPitch: 49 },
+      { id: "b", partId: "P1", measureNumber: 2, beatPosition: 4, durationBeats: 1, midiPitch: 49 },
+    ];
+    const ties = new Map<string, string>();
+    slursOnSamePitchAsTies(notes, [{ start: "a", end: "b" }], ties);
+    expect(ties.get("a")).toBe("b");
+    expect(notes[1].isTiedContinuation).toBe(true);
   });
 });

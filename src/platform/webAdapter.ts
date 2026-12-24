@@ -7,6 +7,7 @@ import type {
   DriveRole,
   EditableMeasureEvent,
   MeasureAttributeOverride,
+  PlaybackGlide,
   MixMode,
   OmrHardwareMode,
   OmrImportResult,
@@ -177,6 +178,9 @@ function getWebTimbreProfile(program: number): WebTimbreProfile {
   };
 }
 
+/** Durée du glissé de hauteur d'une note coulée (liaison de phrasé). */
+const GLIDE_SEC = 0.06;
+
 export class WebAdapter implements PlatformAdapter {
   readonly capabilities: PlatformCapabilities = {
     runtime: "web",
@@ -288,7 +292,13 @@ export class WebAdapter implements PlatformAdapter {
     gmProgram: number,
     velocityScale: number,
     now: number,
-  ): { oscillators: OscillatorNode[]; envGain: GainNode; profile: WebTimbreProfile } {
+  ): {
+    oscillators: OscillatorNode[];
+    envGain: GainNode;
+    profile: WebTimbreProfile;
+    /** Oscillateurs qui donnent la hauteur, avec leur désaccord propre (cents). */
+    pitched: Array<{ osc: OscillatorNode; cents: number }>;
+  } {
     const ctx = this.ensureAudioContext();
     const profile = getWebTimbreProfile(gmProgram);
     const baseFreq = midiToFrequency(shifted);
@@ -303,6 +313,7 @@ export class WebAdapter implements PlatformAdapter {
     this.applyWebMixGains();
 
     const oscillators: OscillatorNode[] = [];
+    const pitched: Array<{ osc: OscillatorNode; cents: number }> = [];
     const perOscScale = 1 / Math.max(1, profile.detunesCents.length);
 
     let lfo: OscillatorNode | null = null;
@@ -333,6 +344,7 @@ export class WebAdapter implements PlatformAdapter {
       oscGain.connect(filter);
       osc.start(now);
       oscillators.push(osc);
+      pitched.push({ osc, cents: detune });
     }
 
     if (profile.subOctaveGain > 0) {
@@ -345,6 +357,7 @@ export class WebAdapter implements PlatformAdapter {
       subGain.connect(filter);
       subOsc.start(now);
       oscillators.push(subOsc);
+      pitched.push({ osc: subOsc, cents: 0 });
     }
 
     const peak = 0.26 * velocityScale;
@@ -358,22 +371,39 @@ export class WebAdapter implements PlatformAdapter {
     filter.connect(envGain);
     envGain.connect(partGain);
 
-    return { oscillators, envGain, profile };
+    return { oscillators, envGain, profile, pitched };
   }
 
   /** Voix planifiée sur l'horloge audio : attaque à `startAt`, relâchement à `startAt + durSec`. */
-  private scheduleVoiceAt(partId: string, midiPitch: number, startAt: number, durSec: number, level = 1): void {
+  private scheduleVoiceAt(
+    partId: string,
+    midiPitch: number,
+    startAt: number,
+    durSec: number,
+    level = 1,
+    glides: PlaybackGlide[] = [],
+  ): void {
     const part = this.parts.find((p) => p.part_id === partId);
     const shifted = clampMidi(
       midiPitch + (part?.octave_offset ?? 0) * 12 + this.transpositionSemitones,
     );
-    const { oscillators, envGain, profile } = this.buildVoiceNodes(
+    const { oscillators, envGain, profile, pitched } = this.buildVoiceNodes(
       partId,
       shifted,
       part?.gm_program ?? 0,
       Math.min(1, Math.max(0, level)),
       startAt,
     );
+    // Note coulée : la hauteur glisse vers chaque note suivante, sans nouvelle attaque.
+    let prev = 0;
+    for (const g of glides) {
+      const t = startAt + Math.max(0, g.offset_ms) / 1000;
+      for (const { osc, cents } of pitched) {
+        osc.detune.setValueAtTime(cents + prev * 100, t);
+        osc.detune.linearRampToValueAtTime(cents + g.semitones * 100, t + GLIDE_SEC);
+      }
+      prev = g.semitones;
+    }
     const releaseAt = startAt + Math.max(0.03, durSec);
     envGain.gain.setTargetAtTime(0.0001, releaseAt, Math.max(0.01, profile.releaseSec / 3));
     const stopAt = releaseAt + profile.releaseSec + 0.08;
@@ -775,7 +805,14 @@ export class WebAdapter implements PlatformAdapter {
       if (ev.kind === "click") {
         this.scheduleClickAt(at, Boolean(ev.accent), ev.level ?? 1, ev.sound ?? "beep");
       } else if (ev.part_id && typeof ev.midi_pitch === "number") {
-        this.scheduleVoiceAt(ev.part_id, ev.midi_pitch, at, (ev.duration_ms ?? 500) / 1000, ev.level ?? 1);
+        this.scheduleVoiceAt(
+          ev.part_id,
+          ev.midi_pitch,
+          at,
+          (ev.duration_ms ?? 500) / 1000,
+          ev.level ?? 1,
+          ev.glides ?? [],
+        );
       }
     }
   }

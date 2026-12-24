@@ -1304,12 +1304,11 @@ pub fn build_phrases(notes: &[SungNote], lang: &str, en_dict: &EnDict) -> Vec<Ph
                 }
                 None => {
                     if let Some(last) = cur.last_mut() {
-                        // Note liée à la précédente (même dans la mesure suivante) : elle la prolonge,
-                        // sans nouvelle attaque.
+                        // Note liée à la précédente, ou sans syllabe à la même hauteur (liaison de
+                        // phrasé sur une note répétée) : elle la prolonge, sans nouvelle attaque.
                         match last.notes.last_mut() {
                             Some(prev)
-                                if n.tied
-                                    && (prev.0 - m).abs() < 0.01
+                                if (prev.0 - m).abs() < 0.01
                                     && (prev.1 + prev.2 - n.start_sec).abs() < 1e-3 =>
                             {
                                 prev.2 = n.start_sec + n.dur_sec - prev.1;

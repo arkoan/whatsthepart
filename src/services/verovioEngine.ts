@@ -297,6 +297,7 @@ export async function renderMusicXmlWithVerovio(
     measures[i].endBeat = Math.max(measures[i].startBeat + 0.25, end);
   }
 
+  slursOnSamePitchAsTies(notes, slurs, tieNextById);
   markLegato(notes, slurs);
 
   // Calcule la durée audio cumulée (`soundDurationBeats`) pour chaque note qui démarre une liaison `<tie>`.
@@ -398,5 +399,27 @@ export function markLegato(notes: NoteEntry[], slurs: Array<{ start: string; end
         n.legato = true;
       }
     }
+  }
+}
+
+/**
+ * Liaison de phrasé entre deux notes voisines de même hauteur : à l'oreille, c'est une note
+ * tenue. Elle est jouée comme une liaison de prolongation (un seul son).
+ */
+export function slursOnSamePitchAsTies(
+  notes: NoteEntry[],
+  slurs: Array<{ start: string; end: string }>,
+  tieNextById: Map<string, string>,
+): void {
+  if (slurs.length === 0) return;
+  const byId = new Map(notes.map((n) => [n.id, n]));
+  for (const { start, end } of slurs) {
+    const a = byId.get(start);
+    const b = byId.get(end);
+    if (!a || !b || a === b || a.partId !== b.partId || a.midiPitch !== b.midiPitch) continue;
+    if (Math.abs(a.beatPosition + a.durationBeats - b.beatPosition) > 1e-6) continue;
+    if (tieNextById.has(a.id)) continue;
+    tieNextById.set(a.id, b.id);
+    b.isTiedContinuation = true;
   }
 }

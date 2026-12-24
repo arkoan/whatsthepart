@@ -26,6 +26,8 @@ export const LOOKAHEAD_MS = 150;
 export const TICK_MS = 25;
 /** Proportion de la durée écrite réellement tenue (léger détaché entre notes répétées). */
 const ARTICULATION = 0.92;
+/** Plus grand intervalle joué en glissé sous une liaison de phrasé (au-delà : nouvelle attaque). */
+const MAX_GLIDE_SEMITONES = 12;
 const MIN_NOTE_MS = 60;
 const EPS = 1e-6;
 
@@ -90,6 +92,12 @@ interface CountIn {
 export class PlaybackScheduler {
   private notes: NoteEntry[] = [];
   /** Niveau de chaque note (même indice que `notes`) : réduit quand le pupitre joue plusieurs notes à la fois. */
+  /** Note suivante d'un enchaînement coulé (glissé de hauteur), ou -1. */
+  private glideNext: number[] = [];
+  /** Première note de l'enchaînement coulé dont fait partie la note, ou -1. */
+  private glideHead: number[] = [];
+  /** Instant (temps d'exécution) où chaque tête d'enchaînement a été planifiée. */
+  private glideScheduled = new Map<number, number>();
   private noteLevels: number[] = [];
   private measures: TimedMeasure[] = [];
   private structure: MeasureStructure[] = [];
@@ -145,6 +153,8 @@ export class PlaybackScheduler {
       .slice()
       .sort((a, b) => a.beatPosition - b.beatPosition);
     this.noteLevels = doubledNoteLevels(this.notes);
+    ({ next: this.glideNext, head: this.glideHead } = glideChains(this.notes));
+    this.glideScheduled.clear();
     this.measures = measures;
     this.structure = structure;
     this.writtenStart = [];
@@ -272,6 +282,7 @@ export class PlaybackScheduler {
   start(fromScoreBeat: number, options: { countIn?: boolean } = {}): void {
     this.stopTimer();
     this.sink.clearScheduled();
+    this.glideScheduled.clear();
     const tl = this.timeline;
     let score = fromScoreBeat;
     if (this.loopRange && !tl.segments.some((s) => score >= s.scoreStart - EPS && score < s.scoreEnd - EPS)) {
@@ -388,6 +399,7 @@ export class PlaybackScheduler {
   private reschedule(): void {
     if (!this.running) return;
     this.sink.clearScheduled();
+    this.glideScheduled.clear();
     const now = this.clock.now();
     const perf = this.currentPerfBeat(now);
     this.prevAnchor = null;
@@ -405,6 +417,7 @@ export class PlaybackScheduler {
     const now = this.clock.now();
     const perf = scoreToPerf(this.timeline, scoreBeat, this.currentPerfBeat(now));
     this.sink.clearScheduled();
+    this.glideScheduled.clear();
     this.countIn = null;
     this.prevAnchor = null;
     this.anchor = { perf, timeMs: now, rate: this.rate() };
@@ -566,18 +579,39 @@ export class PlaybackScheduler {
         if (note.beatPosition >= toScore - EPS) break;
         if (voice && voice.partIds.includes(note.partId)) continue;
         const perf = seg.perfStart + (note.beatPosition - seg.scoreStart);
-        const beats = Math.min(note.soundDurationBeats ?? note.durationBeats, contiguousEndPerf - perf);
+        // Note coulée déjà jouée par la tête de son enchaînement : pas de nouvelle attaque.
+        const head = this.glideHead[ni];
+        if (head >= 0) {
+          const headPerf = perf - (note.beatPosition - this.notes[head].beatPosition);
+          const done = this.glideScheduled.get(head);
+          if (done !== undefined && Math.abs(done - headPerf) < EPS) continue;
+        }
+        // Enchaînement coulé : une seule attaque, la hauteur glisse vers chaque note suivante.
+        const glides: { offset_ms: number; semitones: number }[] = [];
+        let last = note;
+        for (let j = this.glideNext[ni]; j >= 0; j = this.glideNext[j]) {
+          const nxt = this.notes[j];
+          if (perf + (nxt.beatPosition - note.beatPosition) >= contiguousEndPerf - EPS) break;
+          glides.push({
+            offset_ms: Math.round((nxt.beatPosition - note.beatPosition) / this.anchor.rate),
+            semitones: nxt.midiPitch - note.midiPitch,
+          });
+          last = nxt;
+        }
+        if (glides.length > 0) this.glideScheduled.set(ni, perf);
+        const lastPerf = perf + (last.beatPosition - note.beatPosition);
+        const lastBeats = Math.min(last.soundDurationBeats ?? last.durationBeats, contiguousEndPerf - lastPerf);
+        // Sous une liaison de phrasé, la note dure jusqu'à l'attaque suivante (aucun silence).
+        const lastMs = (lastBeats / this.anchor.rate) * (last.legato ? 1 : ARTICULATION);
+        const ms = (last.beatPosition - note.beatPosition) / this.anchor.rate + lastMs;
         out.push({
           kind: "note",
           part_id: note.partId,
           midi_pitch: note.midiPitch,
           delay_ms: delayFor(perf),
-          // Sous une liaison de phrasé, la note dure jusqu'à l'attaque suivante (aucun silence).
-          duration_ms: Math.max(
-            MIN_NOTE_MS,
-            Math.round((beats / this.anchor.rate) * (note.legato ? 1 : ARTICULATION)),
-          ),
+          duration_ms: Math.max(MIN_NOTE_MS, Math.round(ms)),
           ...(this.noteLevels[ni] < 1 ? { level: this.noteLevels[ni] } : {}),
+          ...(glides.length > 0 ? { glides } : {}),
         });
       }
 
@@ -626,4 +660,42 @@ export function doubledNoteLevels(notes: NoteEntry[]): number[] {
     sounding.set(n.partId, ends);
   }
   return levels;
+}
+
+/**
+ * Enchaînements coulés : une note sous liaison de phrasé suivie, sans silence, d'une autre note
+ * du même pupitre, chacune seule à son instant (pas d'accord ni d'autre note tenue), à moins
+ * d'une octave. `next[i]` = note suivante de l'enchaînement, `head[i]` = sa première note.
+ */
+export function glideChains(notes: NoteEntry[]): { next: number[]; head: number[] } {
+  const next = notes.map(() => -1);
+  const head = notes.map(() => -1);
+  const byPart = new Map<string, number[]>();
+  notes.forEach((n, i) => {
+    const list = byPart.get(n.partId) ?? [];
+    list.push(i);
+    byPart.set(n.partId, list);
+  });
+  const end = (n: NoteEntry) => n.beatPosition + (n.soundDurationBeats ?? n.durationBeats);
+  for (const list of byPart.values()) {
+    const alone = (k: number) => {
+      const n = notes[list[k]];
+      return list.every((j) => {
+        if (j === list[k]) return true;
+        const o = notes[j];
+        return o.beatPosition >= end(n) - EPS || end(o) <= n.beatPosition + EPS;
+      });
+    };
+    for (let k = 0; k + 1 < list.length; k += 1) {
+      const a = notes[list[k]];
+      const b = notes[list[k + 1]];
+      if (!a.legato || a.midiPitch === b.midiPitch) continue;
+      if (Math.abs(end(a) - b.beatPosition) > EPS) continue;
+      if (Math.abs(b.midiPitch - a.midiPitch) > MAX_GLIDE_SEMITONES) continue;
+      if (!alone(k) || !alone(k + 1)) continue;
+      next[list[k]] = list[k + 1];
+      head[list[k + 1]] = head[list[k]] >= 0 ? head[list[k]] : list[k];
+    }
+  }
+  return { next, head };
 }
