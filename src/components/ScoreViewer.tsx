@@ -71,6 +71,8 @@ export interface ScoreViewerProps {
   /** `text` null : saisie abandonnée. `move` : 1 note suivante, −1 précédente, 0 fermer. */
   onEditLyricCommit?: (text: string | null, move: 1 | -1 | 0) => void;
   /** Glisser vertical d'une note en mode édition : aperçu sonore à chaque degré, puis validation. */
+  /** Pointeur à la figure de l'outil quand la souris survole une portée (outils Note / Silence). */
+  editCursor?: string | null;
   onEditPitchDrag?: {
     preview: (target: EditTarget, steps: number) => void;
     commit: (target: EditTarget, steps: number) => void;
@@ -242,6 +244,7 @@ export function ScoreViewer({
   onEditLyricOpen,
   onEditLyricCommit,
   onEditPitchDrag,
+  editCursor,
 }: ScoreViewerProps) {
   // Réglages d'affichage restaurés depuis la dernière session.
   const savedView = useMemo(() => loadSession().viewer ?? {}, []);
@@ -914,6 +917,7 @@ export function ScoreViewer({
     const target = event.target as Element | null;
     hoverRafRef.current = requestAnimationFrame(() => {
       hoverRafRef.current = null;
+      if (editMode && editCursor) host.classList.toggle("over-staff", isNearStaff(target, host, clientX, clientY));
       setHoverNote(
         target?.closest(".cursor-grab-handle") ? null : findNoteGroupNear(target, host, clientX, clientY),
       );
@@ -981,6 +985,16 @@ export function ScoreViewer({
   };
 
   /** Mesure et portée sous le pointeur, même entre deux portées ou au-dessus d'une portée. */
+  /** Vrai si le pointeur est sur une portée (ou à moins de deux interlignes). */
+  const isNearStaff = (target: Element | null, host: Element, clientX: number, clientY: number) => {
+    const found = resolveStaffAt(target, host, clientX, clientY);
+    if (!found) return false;
+    const ys = staffLineYs(found.staffEl);
+    if (ys.length < 2) return false;
+    const space = (ys[ys.length - 1] - ys[0]) / (ys.length - 1);
+    return clientY >= ys[0] - 2.5 * space && clientY <= ys[ys.length - 1] + 2.5 * space;
+  };
+
   const resolveStaffAt = (
     target: Element | null,
     host: Element,
@@ -1543,11 +1557,19 @@ export function ScoreViewer({
               pageRefs.current[pageIdx] = el;
             }}
             className={`verovio-page-sheet ${editMode ? "editing" : ""}`}
+            style={
+              editMode && editCursor
+                ? ({ "--edit-cursor": editCursor } as React.CSSProperties)
+                : undefined
+            }
             onPointerDown={handleSvgPointerDown}
             onPointerMove={handleSvgPointerMove}
             onPointerUp={(e) => endPitchDrag(e, false)}
             onPointerCancel={(e) => endPitchDrag(e, true)}
-            onPointerLeave={() => setHoverNote(null)}
+            onPointerLeave={(e) => {
+              setHoverNote(null);
+              e.currentTarget.classList.remove("over-staff");
+            }}
             onDoubleClick={handleSvgDoubleClick}
             data-page-index={pageIdx}
           >

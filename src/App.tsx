@@ -16,6 +16,7 @@ import {
 import { BookSidebar } from "./components/BookSidebar";
 import { MeasureRepairModal } from "./components/MeasureRepairModal";
 import { EditToolbar } from "./components/EditToolbar";
+import { durationCursor } from "./components/DurationIcon";
 import { useScoreEditor } from "./hooks/useScoreEditor";
 import { MixerPanel } from "./components/MixerPanel";
 import { PdfImportModal } from "./components/PdfImportModal";
@@ -1942,6 +1943,11 @@ export default function App() {
             onEditHit={(hit) => void editor.handleHit(hit)}
             onEditLyricOpen={(hit) => void editor.handleLyricOpen(hit)}
             onEditLyricCommit={(text, move) => void editor.handleLyricCommit(text, move)}
+            editCursor={
+              editor.tool === "note" || editor.tool === "rest"
+                ? durationCursor(editor.duration.noteType, editor.tool === "rest", editor.duration.dots > 0)
+                : null
+            }
             onEditPitchDrag={
               editor.tool === "select" || editor.tool === "note" ? editor.pitchDrag : null
             }
