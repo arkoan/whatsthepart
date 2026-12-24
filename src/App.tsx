@@ -1942,6 +1942,9 @@ export default function App() {
             onEditHit={(hit) => void editor.handleHit(hit)}
             onEditLyricOpen={(hit) => void editor.handleLyricOpen(hit)}
             onEditLyricCommit={(text, move) => void editor.handleLyricCommit(text, move)}
+            onEditPitchDrag={
+              editor.tool === "select" || editor.tool === "note" ? editor.pitchDrag : null
+            }
           />
         ) : (
           <div className="welcome-screen">

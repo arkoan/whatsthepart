@@ -3821,3 +3821,12 @@ select {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
   outline: none;
 }
+
+/* Glisser vertical d'une note sélectionnée */
+.verovio-page-sheet.editing g.choral-edit-selected,
+.verovio-page-sheet.editing g.choral-edit-selected * {
+  cursor: ns-resize;
+}
+.verovio-svg-markup g.choral-edit-dragging {
+  opacity: 0.75;
+}

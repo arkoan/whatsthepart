@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type { EditableMeasureEvent, PartConfig, ProjectMeta } from "../types/choral";
 import type { EditHit, EditSelection } from "../components/ScoreViewer";
@@ -632,7 +632,31 @@ export function useScoreEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey]);
 
+  /** Glisser vertical d'une note : aperçu sonore pendant le geste, une seule modification à la fin. */
+  const pitchDrag = useMemo(
+    () => ({
+      preview: (target: { partId: string; measureNumber: number; eventIndex: number }, steps: number) => {
+        void contextFor(target.partId, target.measureNumber)
+          .then((ctx) => {
+            const r = transposeEvent(ctx.events, target.eventIndex, steps, ctx.keyFifths);
+            playEvent(target.partId, r.events[target.eventIndex]);
+          })
+          .catch(() => undefined);
+      },
+      commit: (target: { partId: string; measureNumber: number; eventIndex: number }, steps: number) => {
+        void enqueue(async () => {
+          const ctx = await contextFor(target.partId, target.measureNumber);
+          if (target.eventIndex >= ctx.events.length) return;
+          const r = transposeEvent(ctx.events, target.eventIndex, steps, ctx.keyFifths);
+          await applyResult(ctx, r);
+        });
+      },
+    }),
+    [applyResult, contextFor, enqueue, playEvent],
+  );
+
   return {
+    pitchDrag,
     editMode,
     setEditMode,
     tool,

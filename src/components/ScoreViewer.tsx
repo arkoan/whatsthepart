@@ -70,6 +70,11 @@ export interface ScoreViewerProps {
   onEditLyricOpen?: (hit: EditHit) => void;
   /** `text` null : saisie abandonnée. `move` : 1 note suivante, −1 précédente, 0 fermer. */
   onEditLyricCommit?: (text: string | null, move: 1 | -1 | 0) => void;
+  /** Glisser vertical d'une note en mode édition : aperçu sonore à chaque degré, puis validation. */
+  onEditPitchDrag?: {
+    preview: (target: EditTarget, steps: number) => void;
+    commit: (target: EditTarget, steps: number) => void;
+  } | null;
 }
 
 export interface EditSelection {
@@ -96,6 +101,13 @@ export interface EditHit {
 }
 
 /** Notes et silences dessinés sur une portée, dans l'ordre de la partition. */
+/** Note visée par un glisser vertical : pupitre, mesure et rang dans la mesure. */
+export interface EditTarget {
+  partId: string;
+  measureNumber: number;
+  eventIndex: number;
+}
+
 function staffEventElements(staffEl: Element): Element[] {
   return Array.from(staffEl.querySelectorAll("g.note, g.rest, g.mRest, g.multiRest"));
 }
@@ -229,6 +241,7 @@ export function ScoreViewer({
   onEditHit,
   onEditLyricOpen,
   onEditLyricCommit,
+  onEditPitchDrag,
 }: ScoreViewerProps) {
   // Réglages d'affichage restaurés depuis la dernière session.
   const savedView = useMemo(() => loadSession().viewer ?? {}, []);
@@ -894,6 +907,7 @@ export function ScoreViewer({
   };
 
   const handleSvgPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (movePitchDrag(event)) return;
     if (event.pointerType !== "mouse" || hoverRafRef.current !== null) return;
     const host = event.currentTarget;
     const { clientX, clientY } = event;
@@ -1255,6 +1269,83 @@ export function ScoreViewer({
     onEditLyricCommit?.(text, move);
   };
 
+  /** Glisser vertical en cours : la note suit le pointeur de degré en degré. */
+  const pitchDragRef = useRef<{
+    pointerId: number;
+    host: HTMLElement;
+    target: EditTarget;
+    group: SVGGraphicsElement;
+    startY: number;
+    /** Demi-interligne en pixels écran (un degré). */
+    half: number;
+    /** Échelle verticale entre l'écran et le repère du dessin. */
+    scaleY: number;
+    steps: number;
+  } | null>(null);
+
+  const startPitchDrag = (event: React.PointerEvent<HTMLDivElement>, hit: EditHit) => {
+    if (!onEditPitchDrag || hit.eventIndex === null || event.altKey) return;
+    const partIdx = parts.findIndex((p) => p.part_id === hit.partId);
+    const m = measures.find((x) => x.measureNumber === hit.measureNumber && x.elementId);
+    const measureEl = m?.elementId ? document.getElementById(m.elementId) : null;
+    const staffEl = measureEl?.querySelectorAll("g.staff")[partIdx];
+    const el = staffEl ? staffEventElements(staffEl)[hit.eventIndex] : null;
+    if (!staffEl || !el || !el.matches("g.note")) return;
+    const lines = staffLineYs(staffEl);
+    if (lines.length < 2) return;
+    const half = (lines[lines.length - 1] - lines[0]) / ((lines.length - 1) * 2);
+    const group = (el.closest("g.chord") ?? el) as SVGGraphicsElement;
+    const scaleY = group.getScreenCTM?.()?.d || 1;
+    if (half <= 0) return;
+    pitchDragRef.current = {
+      pointerId: event.pointerId,
+      host: event.currentTarget,
+      target: { partId: hit.partId, measureNumber: hit.measureNumber, eventIndex: hit.eventIndex },
+      group,
+      startY: event.clientY,
+      half,
+      scaleY,
+      steps: 0,
+    };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Capture impossible (pointeur déjà relâché) : le glisser reste utilisable sans.
+    }
+  };
+
+  const movePitchDrag = (event: React.PointerEvent<HTMLDivElement>): boolean => {
+    const drag = pitchDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return false;
+    const steps = Math.max(-14, Math.min(14, Math.round((drag.startY - event.clientY) / drag.half)));
+    if (steps !== drag.steps) {
+      drag.steps = steps;
+      drag.group.style.transform = steps
+        ? `translate(0px, ${(-steps * drag.half) / drag.scaleY}px)`
+        : "";
+      drag.group.classList.toggle("choral-edit-dragging", steps !== 0);
+      if (steps !== 0) onEditPitchDrag?.preview(drag.target, steps);
+    }
+    return true;
+  };
+
+  const endPitchDrag = (event: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const drag = pitchDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    pitchDragRef.current = null;
+    drag.group.style.transform = "";
+    drag.group.classList.remove("choral-edit-dragging");
+    try {
+      drag.host.releasePointerCapture(drag.pointerId);
+    } catch {
+      // Déjà relâchée.
+    }
+    if (!cancelled && drag.steps !== 0) {
+      pinScroll(drag.host);
+      onEditPitchDrag?.commit(drag.target, drag.steps);
+    }
+  };
+
   const handleEditPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     pinScroll(event.currentTarget);
@@ -1265,7 +1356,10 @@ export function ScoreViewer({
       event.clientY,
       event.altKey,
     );
-    if (hit) onEditHit?.(hit);
+    if (hit) {
+      onEditHit?.(hit);
+      startPitchDrag(event, hit);
+    }
   };
 
   const handleEditDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -1451,6 +1545,8 @@ export function ScoreViewer({
             className={`verovio-page-sheet ${editMode ? "editing" : ""}`}
             onPointerDown={handleSvgPointerDown}
             onPointerMove={handleSvgPointerMove}
+            onPointerUp={(e) => endPitchDrag(e, false)}
+            onPointerCancel={(e) => endPitchDrag(e, true)}
             onPointerLeave={() => setHoverNote(null)}
             onDoubleClick={handleSvgDoubleClick}
             data-page-index={pageIdx}
