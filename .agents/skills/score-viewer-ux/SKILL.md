@@ -33,6 +33,7 @@ description: >-
      - Outil *Note* sur un silence : `replaceRestWithNote` (la fin du silence reste en silences) ; outil *Silence* sur une note : `toggleRest`. Zone de clic des silences élargie (≈ 2 interlignes) ; mesure à pause unique : tout clic sur la portée la vise.
      - Figures de durée des boutons dessinées en SVG (`DurationIcon`) : les caractères Unicode de notes et silences (𝅝 𝅗𝅥 𝄻 𝄼 𝄽…) manquent dans les polices d'interface.
      - Sélection surlignée (`choral-edit-selected`, bleu, prime sur le survol) ; champ de paroles positionné sous la note (`.score-lyric-input`), `Entrée` / `Tab` / `Maj+Tab` / `Échap`.
+     - **La vue ne bouge pas pendant l'édition** : pas de suivi du curseur en mode édition sans lecture ; le champ des paroles prend le focus avec `preventScroll` (WebKit recentrerait l'élément) et ne fait défiler que s'il sort de la fenêtre ; `scrollPinRef` fige la position 2,5 s après chaque clic ou validation et la rétablit après le redessin (molette, glisser, barre de défilement ou `PageUp/PageDown` la libèrent).
      - Clavier en phase de capture (prioritaire sur les raccourcis de lecture, sauf `Espace`).
    - **Vue côte à côte (Partition + Original)** :
      - Barres de zoom indépendantes + support *pinch-to-zoom* trackpad (`src/hooks/usePinchZoom.ts`) sur chaque volet.

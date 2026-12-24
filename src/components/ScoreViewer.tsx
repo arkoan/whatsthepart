@@ -661,6 +661,11 @@ export function ScoreViewer({
     if (!cursorOverlay || isDraggingCursorRef.current) return;
     const systemChanged = lastScrolledSystemRef.current !== cursorOverlay.systemKey;
     if (!systemChanged && !justStarted) return;
+    // Mode édition sans lecture : la vue ne suit pas le curseur (elle reste là où l'on édite).
+    if (editMode && !isPlaying) {
+      lastScrolledSystemRef.current = cursorOverlay.systemKey;
+      return;
+    }
     const isInitial = lastScrolledSystemRef.current === null;
     lastScrolledSystemRef.current = cursorOverlay.systemKey;
     if (isInitial && !justStarted) return;
@@ -669,7 +674,7 @@ export function ScoreViewer({
       block: isPlaying ? "center" : "nearest",
       inline: "nearest",
     });
-  }, [cursorOverlay, isPlaying]);
+  }, [cursorOverlay, isPlaying, editMode]);
 
   useEffect(() => {
     const activeIds = new Set<string>();
@@ -1104,10 +1109,101 @@ export function ScoreViewer({
     return null;
   }, [editSelection, measures, parts]);
 
+  /**
+   * Position de la vue au moment d'une modification : le redessin de la partition, la mise au
+   * point du champ des paroles ou le moteur d'affichage ne doivent pas la déplacer. Un défilement
+   * fait par l'utilisateur (molette, glisser, clavier) libère la vue.
+   */
+  const scrollPinRef = useRef<{ el: HTMLElement; top: number; left: number; until: number } | null>(
+    null,
+  );
+  const pinScroll = (from: Element | null) => {
+    const el = from?.closest(".score-scroll-area, .pane-scroll-viewport") as HTMLElement | null;
+    if (!el) return;
+    scrollPinRef.current = {
+      el,
+      top: el.scrollTop,
+      left: el.scrollLeft,
+      until: performance.now() + 2500,
+    };
+  };
+  useEffect(() => {
+    if (!editMode) {
+      scrollPinRef.current = null;
+      return;
+    }
+    const release = () => {
+      scrollPinRef.current = null;
+    };
+    const onScroll = (event: Event) => {
+      const pin = scrollPinRef.current;
+      if (!pin || event.target !== pin.el) return;
+      if (performance.now() > pin.until) {
+        scrollPinRef.current = null;
+        return;
+      }
+      if (pin.el.scrollTop !== pin.top || pin.el.scrollLeft !== pin.left) {
+        pin.el.scrollTop = pin.top;
+        pin.el.scrollLeft = pin.left;
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (["PageUp", "PageDown", "Home", "End"].includes(event.key)) release();
+    };
+    // Clic sur la barre de défilement elle-même : l'utilisateur fait défiler.
+    const onPointerDown = (event: PointerEvent) => {
+      if (scrollPinRef.current && event.target === scrollPinRef.current.el) release();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("wheel", release, { capture: true, passive: true });
+    window.addEventListener("touchmove", release, { capture: true, passive: true });
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("wheel", release, true);
+      window.removeEventListener("touchmove", release, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [editMode]);
+  // Après chaque redessin, la vue reprend la position épinglée si elle a bougé.
+  useEffect(() => {
+    const pin = scrollPinRef.current;
+    if (!pin || performance.now() > pin.until) return;
+    pin.el.scrollTop = pin.top;
+    pin.el.scrollLeft = pin.left;
+    pin.until = Math.max(pin.until, performance.now() + 800);
+  }, [pages]);
+
   const [lyricBox, setLyricBox] = useState<{ pageIdx: number; left: number; top: number } | null>(
     null,
   );
   const lyricDoneRef = useRef(false);
+  const lyricInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Mise au point du champ sans défilement automatique (WebKit recentre l'élément sinon) ;
+  // la vue ne bouge que si le champ est hors de la fenêtre (note suivante sur une autre ligne).
+  useEffect(() => {
+    const input = lyricInputRef.current;
+    if (!lyricBox || !input) return;
+    if (document.activeElement !== input) {
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+    const viewport = input.closest(".score-scroll-area, .pane-scroll-viewport") as HTMLElement | null;
+    if (!viewport) return;
+    const v = viewport.getBoundingClientRect();
+    const r = input.getBoundingClientRect();
+    let dy = 0;
+    if (r.bottom > v.bottom - 12) dy = r.bottom - v.bottom + 60;
+    else if (r.top < v.top + 12) dy = r.top - v.top - 60;
+    if (dy !== 0) {
+      viewport.scrollTop += dy;
+      const pin = scrollPinRef.current;
+      if (pin && pin.el === viewport) pin.top = viewport.scrollTop;
+    }
+  }, [lyricBox]);
 
   // Surligne la sélection et place le champ de saisie des paroles sous la note, après chaque rendu.
   useEffect(() => {
@@ -1155,11 +1251,13 @@ export function ScoreViewer({
   const commitLyric = (text: string | null, move: 1 | -1 | 0) => {
     if (lyricDoneRef.current) return;
     lyricDoneRef.current = true;
+    pinScroll(lyricInputRef.current);
     onEditLyricCommit?.(text, move);
   };
 
   const handleEditPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
+    pinScroll(event.currentTarget);
     const hit = computeEditHit(
       event.target as Element | null,
       event.currentTarget,
@@ -1171,6 +1269,7 @@ export function ScoreViewer({
   };
 
   const handleEditDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    pinScroll(event.currentTarget);
     const hit = computeEditHit(
       event.target as Element | null,
       event.currentTarget,
@@ -1367,8 +1466,8 @@ export function ScoreViewer({
                   key={`${editSelection?.partId}-${editSelection?.measureNumber}-${editSelection?.eventIndex}`}
                   className="score-lyric-input"
                   style={{ left: lyricBox.left, top: lyricBox.top }}
+                  ref={lyricInputRef}
                   defaultValue={lyricValue}
-                  autoFocus
                   spellCheck={false}
                   aria-label="Syllabe de la note"
                   title="Entrée : valider · Tab : note suivante · Maj+Tab : précédente · Échap : annuler. « Glo- » si le mot continue, « a_ » pour une syllabe tenue."
