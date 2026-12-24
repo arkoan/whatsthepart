@@ -1323,9 +1323,12 @@ select {
 }
 
 .verovio-svg-markup g.note:hover,
-.verovio-svg-markup g.note.choral-note-near {
-  fill: #059669;
-  stroke: #059669;
+.verovio-svg-markup g.note.choral-note-near,
+.verovio-svg-markup g.chord.choral-note-near,
+.verovio-svg-markup g.chord.choral-note-near g.note {
+  /* Survol : note ou accord complet (têtes, hampe, paroles), y compris sur un pupitre en avant. */
+  fill: #059669 !important;
+  stroke: #059669 !important;
   cursor: pointer;
 }
 
@@ -1343,7 +1346,9 @@ select {
   stroke: #10b981 !important;
 }
 
-.verovio-svg-markup g.note.choral-note-flash {
+.verovio-svg-markup g.note.choral-note-flash,
+.verovio-svg-markup g.chord.choral-note-flash,
+.verovio-svg-markup g.chord.choral-note-flash g.note {
   fill: #d97706 !important;
   stroke: #d97706 !important;
 }

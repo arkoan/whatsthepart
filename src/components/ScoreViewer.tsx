@@ -817,7 +817,10 @@ export function ScoreViewer({
   const setHoverNote = (note: Element | null) => {
     if (hoverNoteRef.current === note) return;
     hoverGroupRef.current.forEach((n) => n.classList.remove("choral-note-near"));
-    hoverGroupRef.current = note ? withUnisonNotes(note) : [];
+    // Bloc complet : un accord porte sa hampe et ses paroles, colorés avec toutes ses notes.
+    hoverGroupRef.current = note
+      ? Array.from(new Set(withUnisonNotes(note).map((n) => n.closest("g.chord") ?? n)))
+      : [];
     hoverGroupRef.current.forEach((n) => n.classList.add("choral-note-near"));
     hoverNoteRef.current = note;
   };
@@ -851,14 +854,15 @@ export function ScoreViewer({
     if (lastFlashedElRef.current) {
       lastFlashedElRef.current.classList.remove("choral-note-flash");
     }
-    noteGroup.classList.add("choral-note-flash");
-    lastFlashedElRef.current = noteGroup;
+    const flashed = noteGroup.closest("g.chord") ?? noteGroup;
+    flashed.classList.add("choral-note-flash");
+    lastFlashedElRef.current = flashed;
 
     if (flashTimerRef.current !== null) {
       window.clearTimeout(flashTimerRef.current);
     }
     flashTimerRef.current = window.setTimeout(() => {
-      noteGroup.classList.remove("choral-note-flash");
+      flashed.classList.remove("choral-note-flash");
     }, 340);
 
     onNoteTap(entry);
