@@ -692,7 +692,8 @@ mod scan_probe {
         let pdf = std::fs::read(std::env::var("LYRICS_PROBE_PDF").unwrap()).unwrap();
         let page_no: usize = std::env::var("LYRICS_PROBE_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
         let mut reader = LyricsOcr::load(Path::new(&std::env::var("LYRICS_PROBE_MODELS").unwrap())).unwrap();
-        let pages = crate::omr::rasterize_and_analyze_pdf_bytes_with_options(&pdf, 300, 4, false, &mut |_| {}).unwrap();
+        let dpi: u32 = std::env::var("LYRICS_PROBE_DPI").ok().and_then(|p| p.parse().ok()).unwrap_or(300);
+        let pages = crate::omr::rasterize_and_analyze_pdf_bytes_with_options(&pdf, dpi, 4, dpi != 300, &mut |_| {}).unwrap();
         let page = &pages[page_no - 1];
         println!("page {page_no} : {}×{}, {} portées, systèmes {:?}", page.width, page.height, page.staves.len(), page.systems);
         for (i, staff) in page.staves.iter().enumerate() {

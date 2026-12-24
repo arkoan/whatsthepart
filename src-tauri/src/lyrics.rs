@@ -202,16 +202,37 @@ fn tokens_to_syllables(tokens: &[&PageTextToken]) -> Vec<Syllable> {
         if end <= lead {
             continue;
         }
-        let core: String = chars[lead..end].iter().collect();
-        let (left, width) =
-            trim_token_geometry(tok.x, tok.width, chars.len(), lead, chars.len() - end);
-        out.push(Syllable {
-            text: core,
-            left,
-            width,
-            hyphen_after,
-            extend,
-        });
+        // Sur un scan, la lecture colle souvent deux syllabes autour de leur tiret (« may-be ») :
+        // on les sépare, chacune à sa place approximative. Dans un PDF texte, un mot à tiret
+        // collé (« peut-être ») reste un seul mot.
+        let per = tok.width / chars.len() as f32;
+        let mut start = lead;
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        if tok.from_scan {
+            for i in lead + 1..end.saturating_sub(1) {
+                if is_hyphen_char(chars[i]) && !is_hyphen_char(chars[i - 1]) && !is_hyphen_char(chars[i + 1]) {
+                    pieces.push((start, i));
+                    start = i + 1;
+                }
+            }
+        }
+        pieces.push((start, end));
+        let last = pieces.len() - 1;
+        for (pi, (a, b)) in pieces.into_iter().enumerate() {
+            let core: String = chars[a..b].iter().collect();
+            let (left, width) = if last == 0 {
+                trim_token_geometry(tok.x, tok.width, chars.len(), lead, chars.len() - end)
+            } else {
+                (tok.x + per * a as f32, per * (b - a) as f32)
+            };
+            out.push(Syllable {
+                text: core,
+                left,
+                width,
+                hyphen_after: if pi == last { hyphen_after } else { true },
+                extend: pi == last && extend,
+            });
+        }
     }
     out
 }
@@ -402,7 +423,8 @@ fn collect_staff_lyric_lines(
                 && t.x >= x_lo
                 && t.x + t.width <= x_hi + 2.0 * unit
                 && t.font_px >= 0.8 * unit
-                && t.font_px <= 4.2 * unit
+                // Sur un scan, la hauteur lue englobe jambages et accents : marge plus large.
+                && t.font_px <= if t.from_scan { 5.0 } else { 4.2 } * unit
                 && !(t.is_italic && is_italic_direction(&t.text))
         })
         .collect();
@@ -470,6 +492,8 @@ struct XmlNote {
     is_grace: bool,
     is_tie_continuation: bool,
     duration: u32,
+    /// Hauteur en degrés diatoniques (octave × 7 + degré), si la note en a une.
+    diatonic: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -538,7 +562,19 @@ fn parse_part_measures(xml: &str, part_id: &str) -> Vec<XmlMeasure> {
                     rest.find('<').and_then(|e| rest[..e].trim().parse::<u32>().ok())
                 })
                 .unwrap_or(0);
+            let tag_text = |tag: &str| {
+                let open = format!("<{tag}>");
+                nb.find(&open).and_then(|d| {
+                    let rest = &nb[d + open.len()..];
+                    rest.find('<').map(|e| rest[..e].trim().to_string())
+                })
+            };
+            let diatonic = match (tag_text("step"), tag_text("octave").and_then(|o| o.parse::<i32>().ok())) {
+                (Some(step), Some(oct)) => "CDEFGAB".find(step.as_str()).map(|d| oct * 7 + d as i32),
+                _ => None,
+            };
             measure.notes.push(XmlNote {
+                diatonic,
                 close_pos,
                 is_rest: nb.contains("<rest"),
                 is_chord: nb.contains("<chord"),
@@ -618,6 +654,7 @@ fn monotone_align_by(
     out
 }
 
+#[cfg(test)]
 fn monotone_align(
     sources: &[f32],
     targets: &[f32],
@@ -633,6 +670,103 @@ fn monotone_align(
         },
         skip_source_penalty,
     )
+}
+
+/// Degré diatonique de la ligne du bas de la portée pour une clef (`clef_G2`, `clef_F4`…).
+fn clef_bottom_line_diatonic(clef: &str) -> i32 {
+    let base = if clef.starts_with("clef_F") {
+        2 * 7 + 4 // sol 2
+    } else if clef.starts_with("clef_C4") {
+        3 * 7 + 1 // ré 3
+    } else if clef.starts_with("clef_C") {
+        3 * 7 + 3 // fa 3
+    } else {
+        4 * 7 + 2 // mi 4
+    };
+    if clef.contains("8vb") {
+        base - 7
+    } else if clef.contains("8va") {
+        base + 7
+    } else {
+        base
+    }
+}
+
+/// Associe les notes imprimées d'une mesure (abscisses estimées d'après le rythme) aux têtes
+/// détectées sur l'image. L'estimation rythmique est souvent décalée et trop étirée (elle répartit
+/// aussi les silences), et la détection voit de fausses têtes (altérations de l'armure, silences) :
+/// on cherche donc la transformation `x ≈ a + b·estimation` qui fait tomber le plus de notes
+/// sur des têtes, puis on apparie dans l'ordre. Renvoie `(a, b, appariement)`.
+fn fit_printed_to_heads(
+    est: &[f32],
+    heads: &[f32],
+    suspect: &[bool],
+    pitch_cost: &dyn Fn(usize, usize) -> f32,
+    unit: f32,
+) -> (f32, f32, Vec<Option<usize>>) {
+    if est.is_empty() || heads.is_empty() {
+        return (0.0, 1.0, vec![None; est.len()]);
+    }
+    // L'estimation rythmique étant approximative, la position compte peu dès qu'elle reste
+    // plausible ; la hauteur de la tête départage.
+    let tol = 4.0 * unit;
+    let skip = 2.0 * unit;
+    let suspect_cost = 1.5 * unit;
+    let mean_est = est.iter().sum::<f32>() / est.len() as f32;
+    let evaluate = |a: f32, b: f32| -> (f32, Vec<Option<usize>>) {
+        let cost = |i: usize, j: usize| {
+            let d = (a + b * est[i] - heads[j]).abs();
+            (d <= tol).then_some(0.3 * d + pitch_cost(i, j) + if suspect[j] { suspect_cost } else { 0.0 })
+        };
+        let m = monotone_align_by(est.len(), heads.len(), &cost, skip);
+        let mut total = 0.0;
+        for (i, o) in m.iter().enumerate() {
+            total += match o {
+                Some(j) => cost(i, *j).unwrap_or(skip),
+                None => skip,
+            };
+        }
+        // Préférence légère pour la transformation la plus proche de l'estimation.
+        total += 0.1 * (a + b * mean_est - mean_est).abs() + 2.0 * unit * (b - 1.0).abs();
+        (total, m)
+    };
+    let mut best = (f32::MAX, 0.0f32, 1.0f32, Vec::new());
+    let mut consider = |a: f32, b: f32| {
+        let (c, m) = evaluate(a, b);
+        if c < best.0 {
+            best = (c, a, b, m);
+        }
+    };
+    consider(0.0, 1.0);
+    // Simple décalage : une note posée sur une tête.
+    for &e in est {
+        for &h in heads {
+            consider(h - e, 1.0);
+        }
+    }
+    // Décalage + étirement : une des premières et une des dernières notes posées sur des têtes.
+    let n = est.len();
+    if n >= 2 {
+        let firsts = 0..n.min(3);
+        for i1 in firsts {
+            for i2 in n.saturating_sub(3).max(i1 + 1)..n {
+                let de = est[i2] - est[i1];
+                if de < 0.5 * unit {
+                    continue;
+                }
+                for j1 in 0..heads.len() {
+                    for j2 in j1 + 1..heads.len() {
+                        let b = (heads[j2] - heads[j1]) / de;
+                        if !(0.55..=1.8).contains(&b) {
+                            continue;
+                        }
+                        consider(heads[j1] - b * est[i1], b);
+                    }
+                }
+            }
+        }
+    }
+    (best.1, best.2, best.3)
 }
 
 /// Construit les événements d'une portée avec leur abscisse : têtes de notes réellement
@@ -715,19 +849,21 @@ fn build_staff_slots(
             span_x1,
             &excluded,
         );
-        let mut head_xs: Vec<f32> = filled
-            .iter()
-            .chain(hollow.iter())
-            .chain(whole.iter())
-            .map(|&(x, _)| x)
-            .collect();
-        head_xs.sort_by(|a, b| a.total_cmp(b));
-        // Fusionne les têtes empilées d'un accord.
+        let mut head_pts: Vec<(f32, f32)> =
+            filled.iter().chain(hollow.iter()).chain(whole.iter()).copied().collect();
+        head_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Fusionne les têtes empilées d'un accord (on garde toutes leurs hauteurs).
         let mut heads: Vec<f32> = Vec::new();
-        for hx in head_xs {
+        let mut head_steps: Vec<Vec<f32>> = Vec::new();
+        for (hx, hy) in head_pts {
+            // Position sur la portée en demi-interlignes, 0 = ligne du bas.
+            let step = (staff.y_bottom as f32 - hy) / (0.5 * unit);
             match heads.last() {
-                Some(&last) if (hx - last).abs() < 0.7 * unit => {}
-                _ => heads.push(hx),
+                Some(&last) if (hx - last).abs() < 0.7 * unit => head_steps.last_mut().unwrap().push(step),
+                _ => {
+                    heads.push(hx);
+                    head_steps.push(vec![step]);
+                }
             }
         }
 
@@ -737,20 +873,36 @@ fn build_staff_slots(
             .filter(|(_, (_, n))| !n.is_rest)
             .map(|(k, _)| k)
             .collect();
-        let mut xs_final = estimates.clone();
-        if !heads.is_empty() && !printed.is_empty() {
-            if heads.len() == printed.len() {
-                for (&k, &hx) in printed.iter().zip(heads.iter()) {
-                    xs_final[k] = hx;
-                }
-            } else {
-                let printed_est: Vec<f32> = printed.iter().map(|&k| estimates[k]).collect();
-                let matches = monotone_align(&printed_est, &heads, 3.0 * unit, 2.0 * unit);
-                for (pi, m) in matches.iter().enumerate() {
-                    if let Some(hj) = m {
-                        xs_final[printed[pi]] = heads[*hj];
-                    }
-                }
+        // Têtes suspectes : dans la 1re mesure d'une portée, juste après l'armure, une altération
+        // de l'armure est souvent prise pour une tête de note.
+        let suspect: Vec<bool> = heads
+            .iter()
+            .map(|&hx| loc.measure_in_staff == 0 && measure.key_fifths != 0 && hx < xs + 1.5 * unit)
+            .collect();
+        let printed_est: Vec<f32> = printed.iter().map(|&k| estimates[k]).collect();
+        // Hauteur attendue de chaque note imprimée sur la portée, d'après la clef.
+        let bottom_line = clef_bottom_line_diatonic(&loc.clef);
+        let expected_steps: Vec<Option<f32>> = printed
+            .iter()
+            .map(|&k| events[k].1.diatonic.map(|d| (d - bottom_line) as f32))
+            .collect();
+        // Une tête trop loin de la hauteur écrite (un silence, une altération…) coûte plus cher.
+        let pitch_cost = |i: usize, j: usize| -> f32 {
+            let Some(exp) = expected_steps[i] else { return 0.0 };
+            let gap = head_steps[j].iter().map(|s| (s - exp).abs()).fold(f32::MAX, f32::min);
+            (unit * (gap - 0.75).max(0.0)).min(4.0 * unit)
+        };
+        let (a, b, matches) = fit_printed_to_heads(&printed_est, &heads, &suspect, &pitch_cost, unit);
+        if std::env::var("LYRICS_DEBUG").is_ok() {
+            eprintln!("  m{} est={:?} attendu={:?} têtes={:?} => a={a:.0} b={b:.2} {:?}", loc.measure_number,
+                printed_est.iter().map(|v| *v as i32).collect::<Vec<_>>(),
+                expected_steps.iter().map(|v| v.map(|x| x as i32)).collect::<Vec<_>>(),
+                heads.iter().zip(&head_steps).map(|(x, st)| format!("{}:{:?}", *x as i32, st.iter().map(|v| v.round() as i32).collect::<Vec<_>>())).collect::<Vec<_>>(), matches);
+        }
+        let mut xs_final: Vec<f32> = estimates.iter().map(|&e| a + b * e).collect();
+        for (pi, m) in matches.iter().enumerate() {
+            if let Some(hj) = m {
+                xs_final[printed[pi]] = heads[*hj];
             }
         }
 
@@ -862,6 +1014,12 @@ pub fn apply_pdf_lyrics_to_musicxml(
             page.height,
         );
         if lines.is_empty() {
+            if std::env::var("LYRICS_DEBUG").is_ok() {
+                eprintln!("--- page {page_number} portée {staff_index} {part_id} : aucune ligne (portée y {}-{}, suivante {:?}) ; mots proches : {:?}",
+                    staff.y_top, staff.y_bottom, next_staff_top,
+                    page.text_tokens.iter().filter(|t| t.baseline > staff.y_bottom as f32 && t.baseline < staff.y_bottom as f32 + 15.0 * staff.unit_size())
+                        .map(|t| format!("{}@{:.0},{:.0} f{:.0}", t.text, t.x, t.baseline, t.font_px)).collect::<Vec<_>>());
+            }
             continue;
         }
 
@@ -880,6 +1038,18 @@ pub fn apply_pdf_lyrics_to_musicxml(
             let matched = assignment.iter().filter(|a| a.is_some()).count();
             (matched * 2 >= line.syllables.len()).then_some((line, assignment))
         });
+        if std::env::var("LYRICS_DEBUG").is_ok() {
+            eprintln!("--- page {page_number} portée {staff_index} {part_id} unit {unit:.1}");
+            for s in &slots {
+                eprintln!("  slot m{} n{} x={:.0}{}", s.measure_ordinal, s.note_index, s.x, if s.is_rest { " (silence)" } else { "" });
+            }
+            for l in &lines {
+                eprintln!("  ligne y={:.0}: {}", l.baseline, l.syllables.iter().map(|s| format!("{}@{:.0}-{:.0}", s.text, s.left, s.right())).collect::<Vec<_>>().join(" "));
+            }
+            if let Some((_, a)) = &chosen {
+                eprintln!("  affectation {:?}", a.iter().map(|o| o.map(|i| (cands[i].measure_ordinal, cands[i].note_index))).collect::<Vec<_>>());
+            }
+        }
         if let Some((line, assignment)) = chosen {
             const VERSE: u8 = 1;
             let word_state = in_word.entry((part_id.clone(), VERSE)).or_insert(false);
@@ -1673,6 +1843,50 @@ mod tests {
                 println!("  {pid}: {count} syllabes | {preview}");
             }
         }
+    }
+
+    /// Banc de diagnostic du placement des paroles sur une partition déjà importée :
+    /// `LYRICS_CHORAL_DIR=<dossier dézippé du .choral> LYRICS_DATA_DIR=<données appli> LYRICS_DEBUG=1
+    ///  cargo test --release --lib placement_debug -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn placement_debug() {
+        let (Ok(dir), Ok(data)) = (std::env::var("LYRICS_CHORAL_DIR"), std::env::var("LYRICS_DATA_DIR")) else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let pdf = std::fs::read(dir.join("source.pdf")).unwrap();
+        let map: OmrMeasureMap =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("omr_map.json")).unwrap()).unwrap();
+        let xml = std::fs::read_to_string(dir.join("score.musicxml")).unwrap();
+        let re = regex_lite_strip(&xml);
+        let dpi: u32 = std::env::var("LYRICS_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(350);
+        let mut pages =
+            crate::omr::rasterize_and_analyze_pdf_bytes_with_options(&pdf, dpi, 4, true, &mut |_| {}).unwrap();
+        let mut reader =
+            crate::lyrics_ocr::LyricsOcr::load(&crate::lyrics_ocr::lyrics_models_dir(std::path::Path::new(&data)))
+                .unwrap();
+        let only: Option<usize> = std::env::var("LYRICS_PAGE").ok().and_then(|v| v.parse().ok());
+        for page in pages.iter_mut() {
+            if page.text_tokens.is_empty() && only.map(|p| p == page.page_number).unwrap_or(true) {
+                page.text_tokens = reader.read_page_tokens(page);
+            }
+        }
+        let (out, report) = apply_pdf_lyrics_to_musicxml(&re, &pages, &map);
+        std::fs::write(dir.join("debug.musicxml"), out).unwrap();
+        println!("{} syllabes placées", report.syllables_placed);
+    }
+
+    fn regex_lite_strip(xml: &str) -> String {
+        let mut out = String::with_capacity(xml.len());
+        let mut rest = xml;
+        while let Some(i) = rest.find("<lyric") {
+            out.push_str(&rest[..i]);
+            let j = rest[i..].find("</lyric>").map(|j| i + j + 8).unwrap_or(rest.len());
+            rest = &rest[j..];
+        }
+        out.push_str(rest);
+        out
     }
 
     #[test]
