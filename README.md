@@ -84,7 +84,7 @@ cd src-tauri && cargo test --lib
 - En mode édition : `↑/↓` hauteur (`⇧` : octave), `←/→` note précédente / suivante, `3`–`7` durées (double-croche → ronde), `.` point, `Suppr` supprimer, `Entrée` paroles, `⌘Z` / `⇧⌘Z` annuler / rétablir
 - `Double-clic` sur la partition : Déplacer le curseur de lecture
 - `⌘,` : Préférences de l'application (pupitre par défaut)
-- `⌘N` / `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Nouveau Book / Ouvrir / Importer un PDF / Enregistrer / Enregistrer sous… (un Book s'ouvre et s'enregistre comme un document `.choralbook`)
+- `⌘N` / `⌘O` / `⌘I` / `⌘S` / `⇧⌘S` : Nouveau Book / Ouvrir / Importer un PDF / Enregistrer / Enregistrer sous… (un Book s'ouvre et s'enregistre comme un document `.choralbook` ; si son fichier est modifié ailleurs — autre ordinateur, dossier partagé —, il se recharge tout seul sans bouger l'affichage, ou, en cas de modifications en cours, une fenêtre propose de les abandonner ou d'enregistrer sa version sous un autre nom)
 
 ---
 

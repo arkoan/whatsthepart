@@ -93,6 +93,8 @@ export interface PlatformAdapter {
   onOpenRecent(listener: (path: string) => void): Promise<() => void>;
   /** Modifications non enregistrées : la fermeture demande alors confirmation à l'interface. */
   setUnsavedChanges(unsaved: boolean): Promise<void>;
+  /** Date de dernière modification d'un fichier (ms), `null` si inconnue (version web). */
+  fileModifiedAt(path: string): Promise<number | null>;
   onQuitRequested(listener: () => void): Promise<() => void>;
   quitApp(): Promise<void>;
 

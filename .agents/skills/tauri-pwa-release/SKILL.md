@@ -21,6 +21,7 @@ description: >-
   - *Fichier* : Nouveau Book (`CmdOrCtrl+N`), Ouvrir (`CmdOrCtrl+O`), Ouvrir récent (sous-menu rempli par `set_recent_documents`, choix → évènement `menu-open-recent`), Importer un PDF (`CmdOrCtrl+I`), Enregistrer (`CmdOrCtrl+S`), Enregistrer sous… (`CmdOrCtrl+Shift+S`), Exporter la partition….
   - *Book* : Propriétés du Book….
   - Un Book est un document `.choralbook` relié à son fichier (`BookPayload.document_path`) : *Enregistrer* réécrit ce fichier via `export_choralbook`, *Ouvrir* l'importe dans la bibliothèque puis le relie.
+  - Fichier du Book modifié ailleurs : `file_modified_ms` (date du fichier) comparée à la date connue (`knownMtimeRef`, relevée à l'ouverture et après chaque écriture de l'appli via `writeBookFile`) toutes les 3 s et au `focus`. Plus récent → `reloadBookFromDisk` (réimport, même morceau, mixage conservé, pas de `projectLoadNonce` donc la vue ne bouge pas) ; modifications en cours → `DiskNewerModal` (abandonner / enregistrer sous). Limite : un changement survenu pendant que l'appli était fermée n'est pas détecté au lancement.
   - *Lecture* : Lecture / Pause, Revenir au début, Accord de départ.
 - **Icônes multiplateformes & Dock macOS** :
   - Générer l'ensemble complet depuis le logo source (`src/assets/whatsthepart-logo.png`) :

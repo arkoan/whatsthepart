@@ -28,6 +28,7 @@ import { RehearsalBar, type RehearsalMarker } from "./components/RehearsalBar";
 import { SingingModal } from "./components/SingingModal";
 import { AppUpdateModal } from "./components/AppUpdateModal";
 import { UnsavedChangesModal, type UnsavedChoice } from "./components/UnsavedChangesModal";
+import { DiskNewerModal, type DiskNewerChoice } from "./components/DiskNewerModal";
 import { WhatsThePartLogo } from "./components/WhatsThePartLogo";
 import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
@@ -844,6 +845,7 @@ export default function App() {
         }
       }
       addRecentBook(path);
+      await rememberMtime(path);
       setStatusMessage(
         `Book « ${summary.title} » ouvert (${summary.item_count} morceaux).`,
       );
@@ -961,6 +963,150 @@ export default function App() {
 
   const fileNameOf = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
+  // ── Fichier du Book modifié ailleurs (autre ordinateur, dossier partagé…) ─────────────────
+  /** Date de modification connue de chaque fichier de Book (après ouverture ou enregistrement). */
+  const knownMtimeRef = useRef(new Map<string, number>());
+  /** Écriture faite par l'appli en cours : sa nouvelle date n'est pas un changement extérieur. */
+  const writingBookFileRef = useRef(0);
+  const diskBusyRef = useRef(false);
+  const [diskNewer, setDiskNewer] = useState<BookPayload | null>(null);
+
+  const rememberMtime = async (path?: string | null) => {
+    if (!path) return;
+    const t = await adapter.fileModifiedAt(path).catch(() => null);
+    if (t !== null) knownMtimeRef.current.set(path, t);
+  };
+
+  const writeBookFile = async (bookId: string, path: string) => {
+    writingBookFileRef.current += 1;
+    try {
+      await adapter.exportChoralbook(bookId, path);
+      await rememberMtime(path);
+    } finally {
+      writingBookFileRef.current -= 1;
+    }
+  };
+
+  /**
+   * Recharge le Book depuis son fichier sans toucher à l'affichage : même morceau, même position,
+   * même mixage ; seule la partition (et ce qui a changé) est remplacée.
+   */
+  const reloadBookFromDisk = async (book: BookPayload) => {
+    if (!book.document_path) return;
+    await adapter.importChoralbook(book.document_path);
+    const refreshed = await adapter.listBooks();
+    const next = refreshed.map((b) =>
+      b.book_id === book.book_id ? { ...b, document_path: book.document_path } : b,
+    );
+    const restored = next.find((b) => b.book_id === book.book_id);
+    if (restored) await adapter.saveBook(restored);
+    booksRef.current = next;
+    setBooks(next);
+    markClean([book.book_id]);
+    await rememberMtime(book.document_path);
+    if (!restored || book.book_id !== activeBook?.book_id) return;
+
+    const item = restored.items.find((i) => i.score_id === activeScoreId);
+    if (!item) {
+      const first = [...restored.items].sort((x, y) => x.order - y.order)[0];
+      if (first) await openBookItem(first);
+      return;
+    }
+    const loaded = await adapter.loadProject(item.file_path);
+    const fresh = buildProjectMetaFromMusicXml(
+      loaded.musicxml,
+      item.custom_label ?? loaded.meta.title,
+      {
+        ...loaded.meta,
+        bpm: item.override_bpm ?? loaded.meta.bpm,
+        transposition_semitones:
+          item.override_transposition ?? loaded.meta.transposition_semitones,
+      },
+    );
+    // Le mixage en cours (En avant, Solo, volumes, octaves, timbres) est conservé.
+    const current = new Map(meta.parts.map((p) => [p.part_id, p]));
+    fresh.parts = applyVoicePreference(fresh.parts).map((p) => {
+      const c = current.get(p.part_id);
+      return c
+        ? {
+            ...p,
+            mix_mode: c.mix_mode,
+            volume: c.volume,
+            octave_offset: c.octave_offset,
+            gm_program: c.gm_program,
+          }
+        : p;
+    });
+    if (loaded.path !== activeProjectPath) setActiveProjectPath(loaded.path);
+    if (loaded.musicxml !== musicxml) setMusicxml(loaded.musicxml);
+    setMeta(fresh);
+    if (Math.round(fresh.bpm) !== Math.round(meta.bpm)) {
+      tempo.setManualBpm(fresh.bpm, true);
+      await adapter.setBpm(fresh.bpm);
+    }
+    await adapter.syncParts(fresh.parts, fresh.transposition_semitones);
+    setStatusMessage(`Book « ${restored.title} » mis à jour depuis le disque.`);
+  };
+
+  /** Vérifie si le fichier du Book ouvert a changé sur le disque (état courant à chaque appel). */
+  const diskCheckRef = useRef<() => Promise<void>>(async () => {});
+  diskCheckRef.current = async () => {
+    const book = activeBook;
+    const path = book?.document_path;
+    if (adapter.capabilities.runtime !== "tauri" || !book || !path) return;
+    if (diskBusyRef.current || writingBookFileRef.current > 0 || diskNewer || unsavedPrompt) return;
+    const t = await adapter.fileModifiedAt(path).catch(() => null);
+    if (t === null || writingBookFileRef.current > 0) return;
+    const known = knownMtimeRef.current.get(path);
+    if (known === undefined) {
+      knownMtimeRef.current.set(path, t);
+      return;
+    }
+    // Pendant la lecture, on attend l'arrêt pour ne pas couper la musique.
+    if (t <= known + 500 || tempo.isRunning) return;
+    diskBusyRef.current = true;
+    try {
+      if (dirtyBooksRef.current.has(book.book_id)) {
+        setDiskNewer(book);
+      } else {
+        await reloadBookFromDisk(book);
+      }
+    } catch (err) {
+      knownMtimeRef.current.set(path, t);
+      setStatusMessage(errorText(err, "Impossible de recharger le Book depuis le disque."));
+    } finally {
+      diskBusyRef.current = false;
+    }
+  };
+  useEffect(() => {
+    if (adapter.capabilities.runtime !== "tauri") return;
+    const check = () => void diskCheckRef.current();
+    const id = window.setInterval(check, 3000);
+    window.addEventListener("focus", check);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("focus", check);
+    };
+  }, [adapter]);
+
+  const handleDiskNewerChoice = async (choice: DiskNewerChoice) => {
+    const book = diskNewer;
+    if (!book) return;
+    try {
+      if (choice === "discard") {
+        setDiskNewer(null);
+        await reloadBookFromDisk(book);
+      } else {
+        const current =
+          book.book_id === activeBook?.book_id ? ((await saveCurrentScore()) ?? book) : book;
+        // Dialogue d'enregistrement annulé : la question reste posée.
+        if (await saveBookAs(current)) setDiskNewer(null);
+      }
+    } catch (err) {
+      setStatusMessage(errorText(err, "Échec de l'enregistrement."));
+    }
+  };
+
   /** Écrit le Book dans un fichier .choralbook choisi par le musicien, et l'y relie. */
   const saveBookAs = async (book: BookPayload) => {
     const slug =
@@ -976,7 +1122,7 @@ export default function App() {
     });
     if (!dest) return false;
     await persistBook({ ...book, document_path: dest }, { clean: true });
-    await adapter.exportChoralbook(book.book_id, dest);
+    await writeBookFile(book.book_id, dest);
     markClean([book.book_id]);
     addRecentBook(dest);
     setStatusMessage(`Book « ${book.title} » enregistré dans ${fileNameOf(dest)}.`);
@@ -988,7 +1134,7 @@ export default function App() {
     const book =
       target.book_id === activeBook?.book_id ? ((await saveCurrentScore()) ?? target) : target;
     if (!book.document_path) return saveBookAs(book);
-    await adapter.exportChoralbook(book.book_id, book.document_path);
+    await writeBookFile(book.book_id, book.document_path);
     markClean([book.book_id]);
     addRecentBook(book.document_path);
     return true;
@@ -1053,7 +1199,7 @@ export default function App() {
       const book = await saveCurrentScore();
       if (adapter.capabilities.runtime === "tauri" && book) {
         if (book.document_path) {
-          await adapter.exportChoralbook(book.book_id, book.document_path);
+          await writeBookFile(book.book_id, book.document_path);
           markClean([book.book_id]);
           addRecentBook(book.document_path);
           setStatusMessage(
@@ -2025,6 +2171,13 @@ export default function App() {
         onExportBook={(bookId) => void handleExportBook(bookId)}
       />
 
+      {diskNewer && (
+        <DiskNewerModal
+          title={diskNewer.title}
+          fileName={fileNameOf(diskNewer.document_path ?? "")}
+          onChoice={(choice) => void handleDiskNewerChoice(choice)}
+        />
+      )}
       {unsavedPrompt && (
         <UnsavedChangesModal
           titles={unsavedPrompt.titles}

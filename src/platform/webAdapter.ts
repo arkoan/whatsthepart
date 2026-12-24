@@ -684,6 +684,10 @@ export class WebAdapter implements PlatformAdapter {
     return () => {};
   }
 
+  async fileModifiedAt(_path: string): Promise<number | null> {
+    return null;
+  }
+
   async setUnsavedChanges(_unsaved: boolean): Promise<void> {
     return;
   }

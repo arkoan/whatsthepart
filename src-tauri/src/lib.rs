@@ -670,6 +670,16 @@ async fn gdrive_share_book(
 static UNSAVED_CHANGES: AtomicBool = AtomicBool::new(false);
 static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
+/// Date de dernière modification d'un fichier (millisecondes depuis 1970), `None` s'il est absent.
+#[tauri::command]
+async fn file_modified_ms(path: String) -> Option<u64> {
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
 #[tauri::command]
 fn set_unsaved_changes(unsaved: bool) {
     UNSAVED_CHANGES.store(unsaved, Ordering::SeqCst);
@@ -1071,6 +1081,7 @@ pub fn run() {
             import_pdf,
             set_recent_documents,
             set_unsaved_changes,
+            file_modified_ms,
             quit_app,
             get_project_source_pdf_pages,
             get_project_measure_map,

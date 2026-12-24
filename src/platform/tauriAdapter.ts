@@ -183,6 +183,10 @@ export class TauriAdapter implements PlatformAdapter {
     });
   }
 
+  async fileModifiedAt(path: string): Promise<number | null> {
+    return (await invoke<number | null>("file_modified_ms", { path })) ?? null;
+  }
+
   async setUnsavedChanges(unsaved: boolean): Promise<void> {
     await invoke<void>("set_unsaved_changes", { unsaved });
   }
