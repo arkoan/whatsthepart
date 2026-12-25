@@ -28,14 +28,15 @@ Le fichier `src-tauri/src/homr_musicxml.rs` transforme les flux de symboles déc
    - **Liaisons inter-mesures et sauts de ligne (`<print new-system="yes"/>`)** :
      - Les sauts de système sont synchronisés entre toutes les voix pour coller à la mise en page originale.
      - Une note liée à travers une barre de mesure ou un saut de ligne conserve son altération (et réémet un bécarre/altération de rappel après saut de ligne si nécessaire, `recompute_accidentals_for_voice`).
-   - Côté lecture audio (`src/services/verovioEngine.ts`), les notes liées marquées `isTiedContinuation` ne sont pas ré-attaquées et leur durée s'additionne dans `soundDurationBeats` de la première note.
+   - Côté lecture audio (`src/services/verovioEngine.ts`), les notes liées marquées `isTiedContinuation` ne sont pas ré-attaquées et leur durée s'additionne dans `soundDurationBeats` de la première note. Une liaison de phrasé entre deux notes voisines de même hauteur (souvent laissée telle quelle après une édition de hauteur) est traitée comme une prolongation (`slursOnSamePitchAsTies`) ; voir `choral-audio-engine` pour les notes coulées.
+   - **Une prolongation exige les deux bouts** : `tie_start` sur la note **et** `tie_stop` sur la suivante de même `step`/`octave`. Un départ seul est effacé à l'écriture (`sanitize_ties`) ou ignoré par Verovio (« ties left open ») et la note est rejouée. Côté chant (`singing.rs`), l'arrivée d'une prolongation (`SungNote.tied`) et une note sans syllabe à la même hauteur prolongent la note précédente dans `build_phrases`.
 
 4. **Triolets**
    - `recover_untagged_triplets` détecte et reconstruit les groupes de 3 croches ligaturées non taguées et émet `<time-modification>` + `<notations><tuplet type="start|stop"/></notations>`.
 
 5. **Édition chirurgicale d'une mesure (`extract_editable_measure_from_musicxml` / `replace_measure_in_musicxml`)**
    - Préserve toutes les autres mesures et voix intactes.
-   - Synchronise automatiquement la liaison sortante de la dernière note d'une mesure avec la première note de la mesure suivante (et inversement), et propage un éventuel bécarre lié.
+   - Synchronise automatiquement la liaison sortante de la dernière note d'une mesure avec la première note de la mesure suivante (et inversement), et propage un éventuel bécarre lié. `replace_measure_in_musicxml_with_options(..., sync_adjacent = false)` (web : `replaceWebMeasureInXml(..., syncAdjacent)`, adapter : `{ syncAdjacent: false }`) désactive cette synchronisation quand l'appelant écrit lui-même les deux bouts (outil Liaison, liaison de phrasé sur plusieurs mesures).
    - Permet d'appliquer un changement d'armure ou de chiffrage à toutes les voix (`apply_key_time_to_all_parts`).
    - **Ligatures recalculées** à chaque réécriture (`auto_beam_by_beat`, web : `src/services/beams.ts`) : croches et plus courtes groupées par temps (noire ; noire pointée en 6/8, 9/8, 12/8 ; toute la mesure en 3/8), coupées par silences et figures longues ; triolets ligaturés par triolet ; seulement `<beam number="1">` (Verovio déduit les ligatures secondaires des doubles croches).
 

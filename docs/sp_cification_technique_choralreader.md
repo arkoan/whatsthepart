@@ -128,13 +128,14 @@ whatsthepart/
 
 ## 7. Rendu SVG (Verovio WASM) & édition interactive
 * **CSP Tauri** : `script-src 'self' 'wasm-unsafe-eval'`.
-* Index `NoteEntry` enrichi de `isTiedContinuation` et `soundDurationBeats` pour une lecture fluide des liaisons de tenue.
+* Index `NoteEntry` enrichi de `isTiedContinuation` et `soundDurationBeats` (liaisons de prolongation du MEI `<tie>`, plus les liaisons de phrasé entre deux notes voisines de même hauteur : `slursOnSamePitchAsTies`) et de `legato` (notes sous un `<slur>`, sauf la dernière : `markLegato`).
+* Notes coulées : le séquenceur (`glideChains`) envoie une seule note avec `glides: [{ offset_ms, semitones }]` pour une suite de notes `legato` jointives d'un même pupitre (seules à leur instant, ≤ 12 demi-tons) ; natif : paliers `TimedAction::PitchBend` (plage RPN ±12 demi-tons, remise à zéro avant la prochaine attaque du canal), web : rampe de `detune` des oscillateurs.
 * Éditeur de mesure instantané (`skip_ai: true`) avec portée SVG interactive (glisser-déposer vertical des notes, ajout au clic dans la zone `+`) et réanalyse 500 DPI optionnelle.
 
 ---
 
 ## 8. Commandes IPC Tauri (`src-tauri/src/lib.rs`)
-* **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project`.
+* **OMR & Réanalyse** : `omr_get_status`, `omr_set_settings`, `omr_download_models`, `import_pdf`, `get_project_source_pdf_pages`, `get_project_measure_map`, `omr_reanalyze_measure` (`skip_ai`), `replace_measure_in_project` (`sync_adjacent` : faux pour écrire soi-même les deux bouts d'une liaison sans retoucher les mesures voisines).
 * **Projets & Books** : `load_project`, `save_project`, `save_project_as`, `list_books`, `save_book`, `export_choralbook`, `import_choralbook`.
 * **Banques de sons** : `list_sound_banks`, `select_sound_bank`, `import_sound_bank`.
 * **Chant** : `singing_status`, `singing_download` (événements `singing-download`), `singing_generate` (événements `singing-progress`), `singing_load`, `singing_unload`, `singing_cancel`.
@@ -145,7 +146,7 @@ whatsthepart/
 ---
 
 ## 9. Validation & tests
-* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **85 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:` écrites et conservées, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons de prolongation et de phrasé, ligatures recalculées par temps, altérations, modulations, édition ciblée), les paroles (texte PDF positionné, tirets et prolongations, placement, édition, lecture des scans) l'audio (sans clic, planification à l'échantillon près, sons de métronome, pistes chantées, notes doublées adoucies) et le chant (prononciation française/anglaise, recollage des mots, justesse, réverbération, langue, voix par pupitre, divisi chantés sur deux lignes, vitesse de génération selon cœurs et mémoire libre).
-* **Tests frontend** (`npm test`, Vitest) : **37 tests** sur le déroulé des reprises (voltas, D.C., D.S., Coda, Fine), la frise d'exécution, le métronome et le séquenceur de lecture (horloge simulée : tempo, boucle progressive, décompte, déplacement, pause, pistes chantées calées sur les reprises et retour aux instruments) les ligatures automatiques des mesures éditées et le choix des voix de chant (voix par défaut, filtre par langue) et la baisse des notes doublées sur une portée.
+* **Tests Rust** (`cd src-tauri && cargo test --lib`) : **93 tests unitaires** couvrant le pipeline OMR (`hayro`, redressement parabolique, portées masquées, `7/4`, barres `:||:` écrites et conservées, blanches creuses, localisation finale), MusicXML 3.1 (triolets, liaisons de prolongation et de phrasé, ligatures recalculées par temps, altérations, modulations, édition ciblée), les paroles (texte PDF positionné, tirets et prolongations, placement, édition, lecture des scans) l'audio (sans clic, planification à l'échantillon près, glissé des notes coulées, sons de métronome, pistes chantées, notes doublées adoucies) et le chant (prononciation française/anglaise, recollage des mots, justesse, réverbération, langue, voix par pupitre, divisi chantés sur deux lignes, vitesse de génération selon cœurs et mémoire libre).
+* **Tests frontend** (`npm test`, Vitest) : **54 tests** sur le déroulé des reprises (voltas, D.C., D.S., Coda, Fine), la frise d'exécution, le métronome et le séquenceur de lecture (horloge simulée : tempo, boucle progressive, décompte, déplacement, pause, pistes chantées calées sur les reprises et retour aux instruments) les ligatures automatiques des mesures éditées et le choix des voix de chant (voix par défaut, filtre par langue) la baisse des notes doublées sur une portée, les opérations du mode édition (dont l'outil Liaison) et la lecture des liaisons (notes tenues, coulées).
 * **Bancs manuels** (lents, `--ignored`) : `benchmark_choral_stress_suite_clean_and_scanned` et `real_pdf_lyrics_report` (paroles sur de vrais PDF ; variables `LYRICS_PDF_DIR`, `LYRICS_MODELS_DIR`, `LYRICS_OCR_DIR`).
 * **Builds frontend** : `npm run build` (cible Tauri) et `npm run build:web` (cible PWA `dist-web/`).
