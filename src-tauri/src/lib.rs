@@ -1,11 +1,15 @@
 pub mod app_update;
+pub mod assistant_bridge;
+pub mod assistant_protocol;
 pub mod audio;
 pub mod books;
+pub mod claude_desktop;
 pub mod gdrive;
 pub mod homr_musicxml;
 pub mod homr_onnx;
 pub mod lyrics;
 pub mod lyrics_ocr;
+pub mod mcp_stdio;
 pub mod models;
 pub mod omr;
 pub mod omr_eval;
@@ -273,6 +277,14 @@ async fn load_project(state: State<'_, AppState>, path: String) -> Result<Projec
     Ok(payload)
 }
 
+/// Lit un morceau sans l'ouvrir (ni le lecteur ni le tempo ne changent) : outils de l'assistant.
+#[tauri::command]
+async fn read_project(path: String) -> Result<ProjectPayload, String> {
+    tokio::task::spawn_blocking(move || books::load_project(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn save_project(
     state: State<'_, AppState>,
@@ -452,6 +464,41 @@ async fn singing_load(
             Ok(None)
         }
     }
+}
+
+// ============================================================================
+// Commandes IPC — Assistant (connecteur Claude)
+// ============================================================================
+
+/// Résultat d'un outil de l'assistant exécuté par l'interface (contenu MCP).
+#[tauri::command]
+fn assistant_tool_result(
+    bridge: State<'_, Arc<assistant_bridge::AssistantBridge>>,
+    id: u64,
+    result: serde_json::Value,
+) {
+    bridge.resolve(id, result);
+}
+
+#[tauri::command]
+async fn claude_desktop_status() -> Result<claude_desktop::ClaudeDesktopStatus, String> {
+    tokio::task::spawn_blocking(claude_desktop::status).await.map_err(|e| e.to_string())
+}
+
+/// Inscrit le connecteur dans Claude Desktop (redémarré s'il était ouvert).
+#[tauri::command]
+async fn claude_desktop_connect() -> Result<claude_desktop::ClaudeDesktopStatus, String> {
+    tokio::task::spawn_blocking(claude_desktop::connect).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn claude_desktop_disconnect() -> Result<claude_desktop::ClaudeDesktopStatus, String> {
+    tokio::task::spawn_blocking(claude_desktop::disconnect).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn claude_desktop_open() -> Result<(), String> {
+    tokio::task::spawn_blocking(claude_desktop::open_claude).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -971,6 +1018,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::new())
+        .manage(Arc::new(assistant_bridge::AssistantBridge::default()))
         .setup(|app| {
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
@@ -988,6 +1036,9 @@ pub fn run() {
                 if let Ok(menu) = build_desktop_menu(app) {
                     let _ = app.set_menu(menu);
                 }
+                // Connecteur Claude : pont local vers la partition ouverte.
+                let bridge = Arc::clone(app.state::<Arc<assistant_bridge::AssistantBridge>>().inner());
+                assistant_bridge::start(app.handle().clone(), bridge);
             }
             // Banque de sons choisie par le musicien (dossier soundfont/ des données de l'application).
             if let Ok(data_dir) = app.path().app_data_dir() {
@@ -1090,6 +1141,7 @@ pub fn run() {
             omr_reanalyze_measure,
             replace_measure_in_project,
             load_project,
+            read_project,
             save_project,
             save_project_as,
             play_single_note,
@@ -1109,6 +1161,11 @@ pub fn run() {
             singing_generate,
             singing_load,
             singing_unload,
+            assistant_tool_result,
+            claude_desktop_status,
+            claude_desktop_connect,
+            claude_desktop_disconnect,
+            claude_desktop_open,
             transport_control,
             sync_parts,
             set_mix,

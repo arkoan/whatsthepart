@@ -13,11 +13,16 @@ import {
   BookPropertiesModal,
   type BookPropertiesValues,
 } from "./components/BookPropertiesModal";
+import { ScoreInfoModal } from "./components/ScoreInfoModal";
 import { BookSidebar } from "./components/BookSidebar";
 import { MeasureRepairModal } from "./components/MeasureRepairModal";
 import { EditToolbar } from "./components/EditToolbar";
 import { durationCursor } from "./components/DurationIcon";
 import { useScoreEditor } from "./hooks/useScoreEditor";
+import { useAssistantConnector } from "./assistant/useAssistantConnector";
+import { createScoreLoader, type ScoreSource } from "./assistant/scoreSources";
+import type { AssistantHost } from "./assistant/tools";
+import { AssistantPanel } from "./components/AssistantPanel";
 import { MixerPanel } from "./components/MixerPanel";
 import { PdfImportModal } from "./components/PdfImportModal";
 import { ScoreViewer } from "./components/ScoreViewer";
@@ -34,6 +39,7 @@ import { getPlatformAdapter } from "./platform/PlatformAdapter";
 import {
   buildProjectMetaFromMusicXml,
   readScoreFileInBrowser,
+  withPartNames,
 } from "./services/musicxml";
 import { renderMusicXmlWithVerovio } from "./services/verovioEngine";
 import type {
@@ -178,6 +184,9 @@ export default function App() {
     loadAppPreferences(),
   );
   const [isAppPrefsOpen, setIsAppPrefsOpen] = useState<boolean>(false);
+  const [isAssistantPanelOpen, setIsAssistantPanelOpen] = useState<boolean>(false);
+  /** Morceau dont on édite les informations (menu « ⋮ » du Book). */
+  const [scoreInfoTarget, setScoreInfoTarget] = useState<{ bookId: string; item: BookItem } | null>(null);
   const [isSingingOpen, setIsSingingOpen] = useState<boolean>(false);
   /** Pistes chantées générées pour la partition ouverte (`null` = aucune). */
   const [singingManifest, setSingingManifest] = useState<SingingManifest | null>(null);
@@ -283,6 +292,22 @@ export default function App() {
     [flushPendingBpmSave, markDirty],
   );
 
+  /** Enregistre la partition (réglages des pupitres) peu après la dernière modification, comme le tempo. */
+  const schedulePersistMeta = useCallback(
+    (updatedMeta: ProjectMeta) => {
+      metaRef.current = updatedMeta;
+      const pending = pendingBpmSaveRef.current;
+      pendingBpmSaveRef.current = {
+        projectPath: activeProjectPathRef.current,
+        meta: updatedMeta,
+        booksToSave: pending?.booksToSave ?? [],
+      };
+      if (bpmSaveTimerRef.current !== null) window.clearTimeout(bpmSaveTimerRef.current);
+      bpmSaveTimerRef.current = window.setTimeout(() => flushPendingBpmSave(), 600);
+    },
+    [flushPendingBpmSave],
+  );
+
   useEffect(() => {
     const handleBeforeUnload = () => {
       flushPendingBpmSave();
@@ -385,10 +410,23 @@ export default function App() {
     };
   }, [adapter, activeProjectPath, projectLoadNonce, showRasterGuides]);
 
-  // Rendu Verovio WASM dès que le MusicXML ou le mode Continu/Paginé change.
+  // Noms des pupitres du mixeur appliqués à l'affichage (après une courte pause de frappe).
+  const partNamesKey = JSON.stringify(meta.parts.map((p) => [p.part_id, p.label]));
+  const [renderedPartNames, setRenderedPartNames] = useState(partNamesKey);
+  const partNamesKeyRef = useRef(partNamesKey);
+  partNamesKeyRef.current = partNamesKey;
+  /** Dernier MusicXML et dernière entrée rendus : évite un rendu identique. */
+  const lastRenderedXmlRef = useRef<string | null>(null);
+  const lastRenderInputRef = useRef<string | null>(null);
+  /** Numéro du dernier rendu lancé : un rendu dépassé n'est pas affiché. */
+  const renderSeqRef = useRef(0);
   useEffect(() => {
-    let cancelled = false;
-    setRenderError(null);
+    const timer = window.setTimeout(() => setRenderedPartNames(partNamesKey), 350);
+    return () => window.clearTimeout(timer);
+  }, [partNamesKey]);
+
+  // Rendu Verovio WASM dès que le MusicXML, les noms des pupitres ou le mode Continu/Paginé changent.
+  useEffect(() => {
     if (!musicxml.trim()) {
       // Aucune partition ouverte : écran d'accueil.
       setSvgPages([]);
@@ -396,7 +434,11 @@ export default function App() {
       setMeasures([]);
       setTotalBeats(16);
       setIsRenderingScore(false);
+      setRenderError(null);
       lastRenderKeyRef.current = null;
+      lastRenderedXmlRef.current = null;
+      lastRenderInputRef.current = null;
+      renderSeqRef.current += 1;
       return;
     }
     // Même partition réaffichée (mesure corrigée) : l'ancien rendu reste visible jusqu'au nouveau,
@@ -407,13 +449,28 @@ export default function App() {
     }
     lastRenderKeyRef.current = renderKey;
 
-    void renderMusicXmlWithVerovio(musicxml, {
+    // Nouvelle partition : ses propres noms tout de suite ; renommage : après la pause de frappe.
+    const namesKey = lastRenderedXmlRef.current !== musicxml ? partNamesKeyRef.current : renderedPartNames;
+    lastRenderedXmlRef.current = musicxml;
+    const names = (JSON.parse(namesKey) as Array<[string, string]>).map(([part_id, label]) => ({
+      part_id,
+      label,
+    }));
+    const renderInput = withPartNames(musicxml, names);
+    const inputKey = `${renderKey}#${renderInput}`;
+    // Même entrée que le rendu en cours ou affiché : rien à refaire (et le rendu en cours continue).
+    if (lastRenderInputRef.current === inputKey) return;
+    lastRenderInputRef.current = inputKey;
+    setRenderError(null);
+    const seq = ++renderSeqRef.current;
+    const isStale = () => seq !== renderSeqRef.current;
+    void renderMusicXmlWithVerovio(renderInput, {
       continuous: continuousMode,
       scale: 42,
       pageWidth: 2100,
     })
       .then((result) => {
-        if (cancelled) return;
+        if (isStale()) return;
         setSvgPages(result.pages);
         setNotes(result.notes);
         setMeasures(result.measures);
@@ -422,7 +479,7 @@ export default function App() {
         setIsRenderingScore(false);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (isStale()) return;
         setRenderError(
           err instanceof Error
             ? err.message
@@ -431,10 +488,7 @@ export default function App() {
         setIsRenderingScore(false);
       });
 
-    return () => {
-      cancelled = true;
-    };
-  }, [musicxml, continuousMode]);
+  }, [musicxml, continuousMode, renderedPartNames]);
 
   // La lecture audio est planifiée par le séquenceur (`useTempoTap` → `PlaybackScheduler`),
   // indépendamment du rendu : aucune note n'est déclenchée depuis ce composant.
@@ -1275,6 +1329,9 @@ export default function App() {
     [books, activeBookId, activeScoreId, activeProjectPath, isCurrentScoreItem],
   );
 
+  /** Morceau affiché verrouillé : ni mode édition, ni modification par l'assistant. */
+  const activeItemLocked = currentBookItem?.locked === true;
+
   const rehearsalMarkers = useMemo<RehearsalMarker[]>(() => {
     const out: RehearsalMarker[] = [];
     if (tempo.structure.length === measures.length) {
@@ -1596,8 +1653,115 @@ export default function App() {
     onStatus: setStatusMessage,
     onOpenDetailedEditor: (partId, measureNumber) => setRepairTarget({ partId, measureNumber }),
     keyboardBlocked:
-      isPdfModalOpen || repairTarget !== null || bookPropsModalMode !== null || isAppPrefsOpen,
+      isPdfModalOpen ||
+      repairTarget !== null ||
+      bookPropsModalMode !== null ||
+      isAppPrefsOpen ||
+      isAssistantPanelOpen ||
+      scoreInfoTarget !== null,
   });
+
+  // Connecteur Claude Desktop : Claude lit les Books, corrige le morceau affiché et fait répéter.
+  const scoreLoader = useMemo(() => createScoreLoader(adapter), [adapter]);
+  /** Mesure à rejoindre dès que le morceau ouvert par l'assistant est prêt. */
+  const pendingAssistantMeasureRef = useRef<number | null>(null);
+  useEffect(() => {
+    const m = pendingAssistantMeasureRef.current;
+    if (m === null || measures.length === 0) return;
+    pendingAssistantMeasureRef.current = null;
+    const entry = measures[Math.min(m, measures.length) - 1];
+    if (entry) void handleSeekBeat(entry.startBeat);
+  }, [handleSeekBeat, measures]);
+
+  const assistantCurrent: ScoreSource | null = musicxml
+    ? {
+        bookId: activeBook?.book_id ?? null,
+        scoreId: activeScoreId || null,
+        filePath: activeProjectPath,
+        title: meta.title,
+        parts: meta.parts.map((p) => ({ part_id: p.part_id, label: p.label })),
+        musicxml,
+        totalMeasures: measures.length,
+        locked: activeItemLocked,
+        isOpen: true,
+        images: async () => ({ pages: sourcePdfPages, map: measureMap }),
+        readMeasure: editor.readMeasure,
+      }
+    : null;
+
+  const assistantHost: AssistantHost = {
+    current: assistantCurrent,
+    books,
+    activeBookId: activeBook?.book_id ?? null,
+    loadScore: (bookId, item) =>
+      assistantCurrent && item.file_path === activeProjectPath
+        ? Promise.resolve(assistantCurrent)
+        : scoreLoader.source(bookId, item),
+    runExternalEdit: editor.runExternalEdit,
+    openScore: async (bookId, item, measure) => {
+      if (bookId !== activeBook?.book_id) {
+        if (activeBook && dirtyBooksRef.current.has(activeBook.book_id)) {
+          throw new Error(
+            `Le Book « ${activeBook.title} » a des modifications non enregistrées : demandez à l'utilisateur de l'enregistrer avant de changer de Book.`,
+          );
+        }
+        setActiveBookId(bookId);
+      }
+      pendingAssistantMeasureRef.current = measure ?? null;
+      if (item.file_path === activeProjectPath && measure) {
+        pendingAssistantMeasureRef.current = null;
+        const entry = measures[Math.min(measure, measures.length) - 1];
+        if (entry) await handleSeekBeat(entry.startBeat);
+        return;
+      }
+      if (item.file_path !== activeProjectPath) await openBookItem(item);
+    },
+    updateBookItem: async (bookId, scoreId, patch) => {
+      await updateBookItem(bookId, scoreId, (i) => ({ ...i, ...patch }));
+      if (patch.custom_label && scoreId === activeScoreId) {
+        setMeta((m) => ({ ...m, title: patch.custom_label as string }));
+      }
+    },
+    playback: {
+      rehearse: async ({ fromMeasure, toMeasure, loop, tempoBpm, play }) => {
+        const parts: string[] = [];
+        if (tempoBpm) {
+          tempo.setManualBpm(Math.round(tempoBpm));
+          parts.push(`tempo ♩ = ${Math.round(tempoBpm)}`);
+        }
+        let startBeat = tempo.currentBeat;
+        if (fromMeasure !== undefined) {
+          const last = Math.min(toMeasure ?? fromMeasure, measures.length);
+          tempo.setLoop(loop ? { fromMeasure: fromMeasure - 1, toMeasure: last - 1 } : null);
+          startBeat = measures[fromMeasure - 1]?.startBeat ?? 0;
+          await handleSeekBeat(startBeat);
+          parts.push(loop ? `boucle mesures ${fromMeasure} à ${last}` : `départ mesure ${fromMeasure}`);
+        }
+        if (play && !tempo.isRunning) {
+          tempo.start(startBeat);
+          setTouchMode("follow");
+          await adapter.transportControl({ type: "seek_beat", beat: startBeat });
+          await adapter.transportControl({ type: "play" });
+          parts.push("lecture lancée");
+        }
+        const msg = parts.length > 0 ? `Répétition : ${parts.join(", ")}.` : "Rien à changer.";
+        setStatusMessage(msg);
+        return msg;
+      },
+      stop: async () => {
+        if (tempo.isRunning) await handlePlayPause();
+      },
+      setMix: (partId, mode) => handleUpdatePart(partId, { mix_mode: mode }),
+      startingChord: () => handlePlayStartingChord(),
+    },
+    onStatus: setStatusMessage,
+  };
+  useAssistantConnector(adapter, assistantHost);
+
+  // Morceau verrouillé pendant l'édition : on quitte le mode édition.
+  useEffect(() => {
+    if (activeItemLocked && editor.editMode) editor.setEditMode(false);
+  }, [activeItemLocked, editor]);
 
   const handlePlayStartingChord = async () => {
     const currentMeasure = currentMeasureNumber;
@@ -1636,6 +1800,10 @@ export default function App() {
     );
     const changed = updatedParts.find((p) => p.part_id === partId);
     setMeta((prev) => ({ ...prev, parts: updatedParts }));
+    // Nouveau nom de pupitre : enregistré avec la partition (pas un nom vide en cours de frappe).
+    if (patch.label !== undefined && patch.label.trim()) {
+      schedulePersistMeta({ ...metaRef.current, parts: updatedParts });
+    }
 
     if (changed) {
       await adapter.setMix(
@@ -1715,25 +1883,48 @@ export default function App() {
     setStatusMessage(`Propriétés du Book « ${values.title} » enregistrées.`);
   };
 
-  const handleReorderItem = async (
-    bookId: string,
-    index: number,
-    direction: -1 | 1,
-  ) => {
+  /** Glisser-déposer d'un morceau dans la liste du Book. */
+  const handleMoveItem = async (bookId: string, from: number, to: number) => {
     const targetBook = books.find((b) => b.book_id === bookId);
     if (!targetBook) return;
     const sorted = [...targetBook.items].sort((a, b) => a.order - b.order);
-    const swapIdx = index + direction;
-    if (swapIdx < 0 || swapIdx >= sorted.length) return;
-    const [moved] = sorted.splice(index, 1);
-    sorted.splice(swapIdx, 0, moved);
+    if (from < 0 || from >= sorted.length || to < 0 || to >= sorted.length || from === to) return;
+    const [moved] = sorted.splice(from, 1);
+    sorted.splice(to, 0, moved);
     const reindexed = sorted.map((item, order) => ({ ...item, order }));
     await persistBook({ ...targetBook, items: reindexed });
+  };
+
+  /** Modifie un morceau d'un Book (informations, verrou). */
+  const updateBookItem = async (
+    bookId: string,
+    scoreId: string,
+    patch: (item: BookItem) => BookItem,
+  ) => {
+    const targetBook = books.find((b) => b.book_id === bookId);
+    if (!targetBook) return;
+    await persistBook({
+      ...targetBook,
+      items: targetBook.items.map((i) => (i.score_id === scoreId ? patch(i) : i)),
+    });
+  };
+
+  const handleToggleLockItem = async (bookId: string, scoreId: string) => {
+    const item = books.find((b) => b.book_id === bookId)?.items.find((i) => i.score_id === scoreId);
+    if (!item) return;
+    const locked = !item.locked;
+    await updateBookItem(bookId, scoreId, (i) => ({ ...i, locked }));
+    setStatusMessage(
+      locked
+        ? `« ${item.custom_label ?? scoreId} » est verrouillé : la partition ne peut plus être modifiée.`
+        : `« ${item.custom_label ?? scoreId} » est déverrouillé.`,
+    );
   };
 
   const handleRemoveItem = async (bookId: string, scoreId: string) => {
     const targetBook = books.find((b) => b.book_id === bookId);
     if (!targetBook) return;
+    if (targetBook.items.find((i) => i.score_id === scoreId)?.locked) return;
     const remaining = targetBook.items
       .filter((i) => i.score_id !== scoreId)
       .map((item, order) => ({ ...item, order }));
@@ -1935,9 +2126,12 @@ export default function App() {
           setBookPropsModalMode(activeBook ? "edit" : "create")
         }
         onOpenAppPreferences={() => setIsAppPrefsOpen(true)}
-        onReorderItem={(bookId, idx, dir) =>
-          void handleReorderItem(bookId, idx, dir)
+        onOpenClaude={
+          adapter.capabilities.supportsAssistantConnector ? () => setIsAssistantPanelOpen(true) : undefined
         }
+        onMoveItem={(bookId, from, to) => void handleMoveItem(bookId, from, to)}
+        onEditItem={(bookId, item) => setScoreInfoTarget({ bookId, item })}
+        onToggleLockItem={(bookId, scoreId) => void handleToggleLockItem(bookId, scoreId)}
         onRemoveItem={(bookId, scoreId) =>
           void handleRemoveItem(bookId, scoreId)
         }
@@ -2081,7 +2275,13 @@ export default function App() {
             onSeekBeat={(beat) => void handleSeekBeat(beat)}
             onCursorDragStateChange={handleCursorDragStateChange}
             editMode={editor.editMode}
-            onToggleEditMode={editor.setEditMode}
+            onToggleEditMode={(on: boolean) => {
+              if (on && activeItemLocked) {
+                setStatusMessage("Ce morceau est verrouillé : déverrouillez-le (menu ⋮ du Book) pour le modifier.");
+                return;
+              }
+              editor.setEditMode(on);
+            }}
             editToolbar={<EditToolbar editor={editor} />}
             editSelection={editor.selection}
             lyricEditing={editor.lyricEditing}
@@ -2161,6 +2361,28 @@ export default function App() {
         adapter={adapter}
         onClose={() => setIsPdfModalOpen(false)}
         onOpenImportedScore={(res) => void handleOpenImportedPdf(res)}
+      />
+
+      <AssistantPanel
+        open={isAssistantPanelOpen}
+        adapter={adapter}
+        host={assistantHost}
+        onClose={() => setIsAssistantPanelOpen(false)}
+        onOpenPreferences={() => {
+          setIsAssistantPanelOpen(false);
+          setIsAppPrefsOpen(true);
+        }}
+      />
+
+      <ScoreInfoModal
+        item={scoreInfoTarget?.item ?? null}
+        onClose={() => setScoreInfoTarget(null)}
+        onSave={async (values) => {
+          if (!scoreInfoTarget) return;
+          const { bookId, item } = scoreInfoTarget;
+          await updateBookItem(bookId, item.score_id, (i) => ({ ...i, ...values }));
+          if (item.score_id === activeScoreId) setMeta((m) => ({ ...m, title: values.custom_label }));
+        }}
       />
 
       <BookPropertiesModal

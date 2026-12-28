@@ -12,6 +12,7 @@
    - Menus déroulants / popovers rendus via `createPortal(..., document.body)` en `position: fixed; z-index: 9999;` lorsqu'ils proviennent d'un panneau défilant (`MixerPanel`).
 3. **Architecture double cible** :
    - Tout appel natif (audio, fichiers, Books, import PDF, réanalyse) passe exclusivement par `PlatformAdapter` (`src/platform/tauriAdapter.ts` et `src/platform/webAdapter.ts`).
+   - Assistant Claude : connecteur MCP pour Claude Desktop (exécutable de l'application lancé avec `--mcp`), relayé par un pont local vers la partition ouverte ; outils définis une seule fois dans `src/assistant/tools.json` (voir `docs/assistant-claude.md`).
 4. **Tests & validation obligatoires avant commit** :
    - Frontend Tauri + PWA : `npm run build && npm run build:web`
    - Logique frontend (déroulé des reprises, séquenceur de lecture) : `npm test`

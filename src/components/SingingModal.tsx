@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, Download, Loader2, Mic, Square, Timer, X } from "lucide-react";
+import { AlertTriangle, Check, Download, Loader2, Speech, Square, Timer, X } from "lucide-react";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type {
   PartConfig,
@@ -311,7 +311,7 @@ export function SingingModal({
       <div className="modal-panel singing-modal">
         <div className="modal-header">
           <div className="modal-title-group">
-            <Mic size={16} />
+            <Speech size={16} />
             <h2 id="singing-title">Chant avec les paroles</h2>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Fermer">
@@ -550,7 +550,7 @@ export function SingingModal({
           )}
           {(stage === "options" || stage === "error") && status && (
             <button type="button" className="primary-btn" onClick={() => void startGeneration()} disabled={!canGenerate}>
-              {toDownload.length > 0 ? <Download size={14} /> : <Mic size={14} />}
+              {toDownload.length > 0 ? <Download size={14} /> : <Speech size={14} />}
               <span>
                 {toDownload.length > 0
                   ? `Télécharger (${formatSize(sizeOf(toDownload))}) et générer`

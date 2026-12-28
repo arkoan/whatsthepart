@@ -3,6 +3,7 @@ import { Check, Plus, SlidersHorizontal, X } from "lucide-react";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import type { PlatformAdapter } from "../platform/PlatformAdapter";
 import type { SoundBankState } from "../types/choral";
+import { ClaudeDesktopSection } from "./ClaudeDesktopSection";
 
 export interface AppPreferences {
   defaultVoiceLabel: string;
@@ -340,6 +341,10 @@ export function AppPreferencesModal({
               )}
               {bankError && <div className="omr-warning-box error">{bankError}</div>}
             </div>
+
+            {adapter.capabilities.supportsAssistantConnector && (
+              <ClaudeDesktopSection adapter={adapter} />
+            )}
 
             <label className="keep-voice-toggle">
               <input

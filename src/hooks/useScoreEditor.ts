@@ -591,6 +591,41 @@ export function useScoreEditor({
     [enqueue, onStatus, redoStack, restoreXml],
   );
 
+  /**
+   * Modification d'une mesure demandée de l'extérieur (assistant Claude) : relue dans la partition
+   * courante, écrite comme une modification ordinaire (affichage immédiat, enregistrement, annulation).
+   * `edit` peut lever une erreur pour refuser la modification.
+   */
+  const runExternalEdit = useCallback(
+    <T,>(
+      partId: string,
+      measureNumber: number,
+      edit: (ctx: MeasureContext) => { events: EditableMeasureEvent[]; value: T },
+    ): Promise<T> =>
+      enqueue(async () => {
+        const ctx = await loadContext(partId, measureNumber);
+        const { events, value } = edit(ctx);
+        const before = xmlRef.current;
+        const updated = await adapter.replaceMeasureInProject(
+          "",
+          partId,
+          measureNumber,
+          events,
+          null,
+          before,
+        );
+        xmlRef.current = updated;
+        setUndoStack((u) => [...u.slice(-(UNDO_LIMIT - 1)), before]);
+        setRedoStack([]);
+        setMusicxml(updated);
+        setContext(null);
+        scheduleSave(updated);
+        onEdited();
+        return value;
+      }),
+    [adapter, enqueue, loadContext, onEdited, scheduleSave, setMusicxml],
+  );
+
   const setEditMode = useCallback((on: boolean) => {
     if (!on) void flushSave();
     setEditModeState(on);
@@ -750,6 +785,8 @@ export function useScoreEditor({
   );
 
   return {
+    readMeasure: loadContext,
+    runExternalEdit,
     pitchDrag,
     linkStart,
     editMode,

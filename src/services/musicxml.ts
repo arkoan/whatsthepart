@@ -199,3 +199,36 @@ export async function readScoreFileInBrowser(file: File): Promise<ProjectPayload
   const meta = buildProjectMetaFromMusicXml(musicxml, baseTitle);
   return { path: `scores/${baseTitle}.choral`, meta, musicxml };
 }
+
+/**
+ * Applique au MusicXML les noms de pupitres choisis dans le mixeur (`part-name` et `part-abbreviation`
+ * de chaque `score-part`), pour que la partition affiche les mêmes noms. Renvoie le texte d'origine
+ * quand rien ne change.
+ */
+export function withPartNames(
+  musicxml: string,
+  labels: ReadonlyArray<{ part_id: string; label: string }>,
+): string {
+  if (!musicxml.trim() || labels.length === 0) return musicxml;
+  const doc = new DOMParser().parseFromString(musicxml, "application/xml");
+  if (doc.getElementsByTagName("parsererror").length > 0) return musicxml;
+  let changed = false;
+  for (const scorePart of Array.from(doc.querySelectorAll("part-list > score-part"))) {
+    const wanted = labels.find((l) => l.part_id === scorePart.getAttribute("id"))?.label.trim();
+    if (!wanted) continue;
+    let name = scorePart.querySelector(":scope > part-name");
+    if (name?.textContent?.trim() === wanted) continue;
+    if (!name) {
+      name = doc.createElement("part-name");
+      scorePart.insertBefore(name, scorePart.firstChild);
+    }
+    name.textContent = wanted;
+    // L'abréviation (systèmes suivants) suit le nouveau nom ; les variantes d'affichage sont retirées.
+    const abbr = scorePart.querySelector(":scope > part-abbreviation");
+    if (abbr) abbr.textContent = wanted;
+    scorePart.querySelector(":scope > part-name-display")?.remove();
+    scorePart.querySelector(":scope > part-abbreviation-display")?.remove();
+    changed = true;
+  }
+  return changed ? new XMLSerializer().serializeToString(doc) : musicxml;
+}

@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AssistantToolCall,
+  ClaudeDesktopStatus,
   AppMenuAction,
   BookPayload,
   BookSummary,
@@ -45,6 +47,7 @@ export class TauriAdapter implements PlatformAdapter {
     supportsNativeAudio: true,
     supportsFileSystemPaths: true,
     supportsSinging: true,
+    supportsAssistantConnector: true,
   };
 
   async omrGetStatus(): Promise<OmrStatus> {
@@ -173,6 +176,36 @@ export class TauriAdapter implements PlatformAdapter {
     return listen<AppMenuAction>("menu-action", (evt) => {
       listener(evt.payload);
     });
+  }
+
+  async readProject(path: string): Promise<ProjectPayload> {
+    return invoke<ProjectPayload>("read_project", { path });
+  }
+
+  async onAssistantToolCall(
+    listener: (call: AssistantToolCall) => void,
+  ): Promise<() => void> {
+    return listen<AssistantToolCall>("assistant-tool-call", (evt) => listener(evt.payload));
+  }
+
+  async assistantToolResult(id: number, result: unknown): Promise<void> {
+    await invoke("assistant_tool_result", { id, result });
+  }
+
+  async claudeDesktopStatus(): Promise<ClaudeDesktopStatus | null> {
+    return invoke<ClaudeDesktopStatus>("claude_desktop_status");
+  }
+
+  async claudeDesktopConnect(): Promise<ClaudeDesktopStatus> {
+    return invoke<ClaudeDesktopStatus>("claude_desktop_connect");
+  }
+
+  async claudeDesktopDisconnect(): Promise<ClaudeDesktopStatus> {
+    return invoke<ClaudeDesktopStatus>("claude_desktop_disconnect");
+  }
+
+  async claudeDesktopOpen(): Promise<void> {
+    await invoke("claude_desktop_open");
   }
 
   async setRecentDocuments(paths: string[]): Promise<void> {

@@ -72,6 +72,8 @@ export interface BookItem {
   override_transposition?: number | null;
   /** Repères nommés ajoutés par le musicien. */
   markers?: ScoreMarker[];
+  /** Morceau verrouillé : ni modification de la partition, ni retrait du Book. */
+  locked?: boolean;
 }
 
 export interface ScoreMarker {
@@ -170,6 +172,27 @@ export interface PlatformCapabilities {
   supportsFileSystemPaths: boolean;
   /** Chant de synthèse avec les paroles (application de bureau). */
   supportsSinging: boolean;
+  /** Connecteur Claude Desktop : Claude agit sur la partition ouverte (application de bureau). */
+  supportsAssistantConnector: boolean;
+}
+
+/** Raccordement de l'application à Claude Desktop. */
+export interface ClaudeDesktopStatus {
+  /** Raccordement possible sur ce système (macOS, Windows). */
+  supported: boolean;
+  claude_installed: boolean;
+  claude_running: boolean;
+  /** Claude Desktop utilise cette application comme connecteur. */
+  connected: boolean;
+  /** Claude Desktop est raccordé à un autre exemplaire de l'application. */
+  connected_elsewhere: boolean;
+}
+
+/** Appel d'un outil de l'assistant Claude, reçu du connecteur. */
+export interface AssistantToolCall {
+  id: number;
+  tool: string;
+  arguments: unknown;
 }
 
 export type OmrBackendKind = "local_onnx" | "remote_server";

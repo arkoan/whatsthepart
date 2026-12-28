@@ -703,6 +703,190 @@ select {
   border-left: 1px solid var(--border);
 }
 
+/* Assistant Claude : panneau du bouton cerveau */
+.assistant-panel {
+  width: min(620px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  display: flex;
+  flex-direction: column;
+}
+.assistant-panel-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.assistant-panel-connect {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.assistant-panel-connect p {
+  margin: 0;
+  flex: 1;
+  font-size: 0.84rem;
+  color: var(--text-primary);
+}
+.assistant-panel-connect .primary-btn {
+  flex-shrink: 0;
+}
+.assistant-panel-subtitle {
+  margin: 6px 0 0;
+  font-size: 0.9rem;
+}
+.assistant-panel-empty {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+.assistant-panel-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  font-size: 0.82rem;
+}
+.assistant-journal {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.assistant-journal li {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.assistant-journal li.reverted {
+  opacity: 0.6;
+}
+.assistant-journal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  font-size: 0.84rem;
+}
+.assistant-journal-head span {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+.assistant-journal-diff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.86rem;
+}
+.assistant-journal-diff .before {
+  color: var(--danger-text);
+  text-decoration: line-through;
+}
+.assistant-journal-diff .after {
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.assistant-journal-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.assistant-journal-tag {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* Panneau latéral : icônes bien visibles */
+.sidebar-header-actions .icon-btn,
+.sidebar-book-selector .icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+/* Liste des morceaux : glisser-déposer et menu « ⋮ » */
+.book-item-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.book-item-menu-btn:hover,
+.book-item-menu-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.book-item-main.reorderable {
+  touch-action: none;
+}
+.book-item-card.dragging {
+  opacity: 0.45;
+}
+.book-item-card.drop-before {
+  box-shadow: 0 -2px 0 0 var(--accent);
+}
+.book-item-card.drop-after {
+  box-shadow: 0 2px 0 0 var(--accent);
+}
+.book-item-lock {
+  flex-shrink: 0;
+  margin-left: 4px;
+  color: var(--text-muted);
+}
+.book-item-menu {
+  min-width: 230px;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+}
+.book-item-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: none;
+  background: none;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.86rem;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.book-item-menu button:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.book-item-menu button.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.book-item-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .sidebar-footer {
   display: flex;
   flex-direction: column;
@@ -3436,6 +3620,20 @@ select {
 .prefs-bank-row .muted-hint {
   flex: 1;
   line-height: 1.4;
+}
+
+/* Préférences : assistant Claude (raccordement à Claude Desktop) */
+.claude-desktop-icon {
+  vertical-align: -2px;
+  color: var(--accent);
+}
+.claude-desktop-ok {
+  color: var(--accent-strong);
+}
+.claude-desktop-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* ---------------------------------------------------------------------------------------------

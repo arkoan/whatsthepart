@@ -1,0 +1,213 @@
+[
+  {
+    "name": "list_books",
+    "description": "Liste des Books (répertoires) de What's The Part! : book_id, titre, chœur, saison, nombre de morceaux, et le Book actif.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": { "title": "Lister les Books", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "get_book",
+    "description": "Contenu d'un Book dans l'ordre du programme : pour chaque morceau, score_id, titre, pupitres, nombre de mesures, tempo, transposition, repères, note, verrou, nombre de mesures aux paroles douteuses, et lequel est affiché. Sans book_id : le Book actif.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "book_id": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Lire un Book", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "find_lyric_issues",
+    "description": "Mesures aux paroles douteuses (plusieurs mots sous une note, note chantée sans parole) de tous les morceaux d'un Book, ou d'un seul avec score_id. Sans book_id : le Book actif.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "book_id": { "type": "string" },
+        "score_id": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Repérer les paroles douteuses", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "search_lyrics",
+    "description": "Cherche un mot ou un fragment dans les paroles (1er couplet) de tous les morceaux d'un Book, sans tenir compte des accents ni des majuscules : morceau, pupitre, mesure et mot complet de chaque occurrence. Utile pour corriger la même faute partout.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "book_id": { "type": "string" }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Chercher dans les paroles", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "get_score_overview",
+    "description": "Aperçu d'un morceau : titre, pupitres (part_id, nom), nombre de mesures, verrou, et pour chaque pupitre les mesures aux paroles douteuses. Sans score_id : le morceau affiché.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "score_id": { "type": "string", "description": "Morceau du Book actif (voir get_book) ; absent = morceau affiché." }
+      },
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Aperçu d'un morceau", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "read_measures",
+    "description": "Contenu d'une plage de mesures d'un pupitre (au plus 16 mesures) : chiffrage et, pour chaque événement dans l'ordre, son index, note ou silence, hauteur (ex. G4, Bb3), durée (whole, half, quarter, eighth, 16th…), points, liaisons, et la parole du 1er couplet sous forme imprimée. Forme imprimée : « Glo- » = le mot continue sur la note chantée suivante ; « a_ » = syllabe tenue sur les notes suivantes (mélisme) ; « men. » = fin de mot. Les notes d'accord (is_chord) ne portent pas de parole. Sans score_id : le morceau affiché.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "score_id": { "type": "string" },
+        "part_id": { "type": "string", "description": "Identifiant du pupitre (voir get_score_overview)." },
+        "from_measure": { "type": "integer", "minimum": 1 },
+        "to_measure": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["part_id", "from_measure", "to_measure"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Lire des mesures", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "get_measure_image",
+    "description": "Image de la partition originale (PDF importé) pour une plage de mesures d'un pupitre (au plus 8), portée et ligne de paroles comprises. C'est la référence pour vérifier les paroles et leur placement sous les notes. Indisponible si le morceau n'a pas été importé d'un PDF. Sans score_id : le morceau affiché.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "score_id": { "type": "string" },
+        "part_id": { "type": "string" },
+        "from_measure": { "type": "integer", "minimum": 1 },
+        "to_measure": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["part_id", "from_measure", "to_measure"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Voir l'original", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "open_score",
+    "description": "Affiche un morceau dans What's The Part! (et place le curseur sur une mesure si demandé). Nécessaire avant de modifier ses paroles avec set_measure_lyrics. Sans book_id : le Book actif.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "score_id": { "type": "string" },
+        "book_id": { "type": "string" },
+        "measure": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["score_id"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Ouvrir un morceau", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "set_measure_lyrics",
+    "description": "Remplace les paroles du 1er couplet d'une mesure d'un pupitre du morceau affiché (ouvrir d'abord avec open_score ; refusé si le morceau est verrouillé). Donner exactement une entrée par note chantée de la mesure (ni silence ni note d'accord), dans l'ordre, sous forme imprimée (« Glo- », « ri- », « a_ », « men. ») ; null ou \"\" = pas de parole sous cette note (suite d'un mélisme). Les notes et rythmes ne sont jamais modifiés. Chaque modification est notée dans le journal des corrections (list_lyric_changes) et peut être rétablie.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "part_id": { "type": "string" },
+        "measure": { "type": "integer", "minimum": 1 },
+        "syllables": {
+          "type": "array",
+          "items": { "type": ["string", "null"] }
+        }
+      },
+      "required": ["part_id", "measure", "syllables"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Corriger des paroles", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "list_lyric_changes",
+    "description": "Journal des corrections de paroles faites par Claude (les plus récentes d'abord) : change_id, morceau, pupitre, mesure, paroles avant et après, rétablie ou non. Sans book_id : le Book actif.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "book_id": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Journal des corrections", "readOnlyHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "revert_lyric_change",
+    "description": "Rétablit les paroles d'avant une correction du journal (le morceau concerné doit être affiché : open_score).",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "change_id": { "type": "string" } },
+      "required": ["change_id"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Rétablir une correction", "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "update_score_info",
+    "description": "Modifie les informations d'un morceau dans un Book : titre affiché, note de répétition, repères (liste complète qui remplace l'actuelle, ex. Intro, Couplet 1, Refrain, Coda, avec leur mesure de début). Seuls les champs fournis changent. Sans book_id : le Book actif.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "score_id": { "type": "string" },
+        "book_id": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "note": { "type": ["string", "null"] },
+        "markers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "measure": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["label", "measure"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["score_id"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Informations d'un morceau", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+  },
+  {
+    "name": "rehearse",
+    "description": "Prépare et lance la répétition du morceau affiché : place le curseur au début de la plage, boucle éventuelle sur la plage, tempo éventuel (noires par minute), puis lecture (sauf play=false). Combiner avec set_voice_mix pour faire ressortir un pupitre.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from_measure": { "type": "integer", "minimum": 1 },
+        "to_measure": { "type": "integer", "minimum": 1 },
+        "loop": { "type": "boolean", "description": "Boucler sur from_measure–to_measure." },
+        "tempo_bpm": { "type": "number", "minimum": 30, "maximum": 220 },
+        "play": { "type": "boolean", "description": "Lancer la lecture (par défaut : oui)." }
+      },
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Répéter", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+  },
+  {
+    "name": "stop_playback",
+    "description": "Arrête la lecture du morceau affiché (la boucle éventuelle est conservée).",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": { "title": "Arrêter la lecture", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "set_voice_mix",
+    "description": "Règle l'écoute d'un pupitre du morceau affiché : focus = en avant (les autres plus bas), solo = seul ce pupitre, normal = égal aux autres, mute = muet.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "part_id": { "type": "string" },
+        "mode": { "type": "string", "enum": ["focus", "solo", "normal", "mute"] }
+      },
+      "required": ["part_id", "mode"],
+      "additionalProperties": false
+    },
+    "annotations": { "title": "Mixage des pupitres", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+  },
+  {
+    "name": "play_starting_chord",
+    "description": "Joue l'accord de départ (la première note de chaque pupitre) à l'endroit du curseur, pour que le chœur prenne ses notes.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": { "title": "Accord de départ", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+  }
+]

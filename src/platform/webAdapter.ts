@@ -1,5 +1,7 @@
 import JSZip from "jszip";
 import type {
+  AssistantToolCall,
+  ClaudeDesktopStatus,
   AppMenuAction,
   BookPayload,
   BookSummary,
@@ -188,6 +190,7 @@ export class WebAdapter implements PlatformAdapter {
     supportsNativeAudio: false,
     supportsFileSystemPaths: false,
     supportsSinging: false,
+    supportsAssistantConnector: false,
   };
 
   private audioCtx: AudioContext | null = null;
@@ -635,6 +638,12 @@ export class WebAdapter implements PlatformAdapter {
     return () => {};
   }
 
+  async readProject(path: string): Promise<ProjectPayload> {
+    const found = this.readProjectsMap()[path];
+    if (!found) throw new Error(`Partition '${path}' introuvable dans le stockage Web local.`);
+    return found;
+  }
+
   async loadProject(path: string): Promise<ProjectPayload> {
     const projects = this.readProjectsMap();
     const found = projects[path];
@@ -706,6 +715,30 @@ export class WebAdapter implements PlatformAdapter {
     _listener: (action: AppMenuAction) => void,
   ): Promise<() => void> {
     return () => {};
+  }
+
+  async onAssistantToolCall(
+    _listener: (call: AssistantToolCall) => void,
+  ): Promise<() => void> {
+    return () => {};
+  }
+
+  async assistantToolResult(_id: number, _result: unknown): Promise<void> {}
+
+  async claudeDesktopStatus(): Promise<ClaudeDesktopStatus | null> {
+    return null;
+  }
+
+  async claudeDesktopConnect(): Promise<ClaudeDesktopStatus> {
+    throw new Error("Claude Desktop se raccorde depuis l'application de bureau.");
+  }
+
+  async claudeDesktopDisconnect(): Promise<ClaudeDesktopStatus> {
+    throw new Error("Claude Desktop se raccorde depuis l'application de bureau.");
+  }
+
+  async claudeDesktopOpen(): Promise<void> {
+    throw new Error("Claude Desktop s'ouvre depuis l'application de bureau.");
   }
 
   async setRecentDocuments(_paths: string[]): Promise<void> {

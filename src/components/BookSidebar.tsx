@@ -1,19 +1,18 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   BookOpen,
   Download,
   Lock,
   PanelLeftClose,
   Plus,
   Search,
+  Brain,
   Settings2,
-  Trash2,
   Upload,
 } from "lucide-react";
 import type { BookItem, BookPayload } from "../types/choral";
 import { WhatsThePartLogo } from "./WhatsThePartLogo";
+import { BookItemList } from "./BookItemList";
 
 export interface BookSidebarProps {
   isOpen: boolean;
@@ -29,8 +28,13 @@ export interface BookSidebarProps {
   onCreateBook: (title: string) => void;
   onOpenBookProperties: () => void;
   onOpenAppPreferences: () => void;
-  onReorderItem: (bookId: string, index: number, direction: -1 | 1) => void;
+  /** Ouvre Claude Desktop (assistant), absent si la plateforme ne le permet pas. */
+  onOpenClaude?: () => void;
+  /** Déplace un morceau de la position `from` à la position `to` (glisser-déposer). */
+  onMoveItem: (bookId: string, from: number, to: number) => void;
   onRemoveItem: (bookId: string, scoreId: string) => void;
+  onEditItem: (bookId: string, item: BookItem) => void;
+  onToggleLockItem: (bookId: string, scoreId: string) => void;
   onExportBook: (bookId: string) => void;
   onImportBookNative?: () => void;
   onImportChoralbookFile?: (file: File) => void;
@@ -51,8 +55,11 @@ export function BookSidebar({
   onCreateBook,
   onOpenBookProperties,
   onOpenAppPreferences,
-  onReorderItem,
+  onOpenClaude,
+  onMoveItem,
   onRemoveItem,
+  onEditItem,
+  onToggleLockItem,
   onExportBook,
   onImportBookNative,
   onImportChoralbookFile,
@@ -100,6 +107,17 @@ export function BookSidebar({
       <div className="sidebar-header">
         <WhatsThePartLogo />
         <div className="sidebar-header-actions">
+          {onOpenClaude && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onOpenClaude}
+              title="Assistant Claude : corriger la partition avec Claude"
+              aria-label="Assistant Claude"
+            >
+              <Brain size={19} />
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn"
@@ -107,7 +125,7 @@ export function BookSidebar({
             title="Préférences de l'application (pupitre par défaut…)"
             aria-label="Préférences de l'application"
           >
-            <Settings2 size={14} />
+            <Settings2 size={18} />
           </button>
           <button
             type="button"
@@ -116,7 +134,7 @@ export function BookSidebar({
             title="Replier le panneau latéral"
             aria-label="Replier le panneau latéral"
           >
-            <PanelLeftClose size={15} />
+            <PanelLeftClose size={18} />
           </button>
         </div>
       </div>
@@ -150,7 +168,7 @@ export function BookSidebar({
             title="Propriétés du Book (nom, chorale, notes…)"
             aria-label="Propriétés du Book"
           >
-            <Settings2 size={13} />
+            <Settings2 size={16} />
           </button>
           <button
             type="button"
@@ -159,7 +177,7 @@ export function BookSidebar({
             title="Nouveau Book"
             aria-label="Créer un nouveau Book"
           >
-            <Plus size={14} />
+            <Plus size={17} />
           </button>
         </div>
 
@@ -233,87 +251,16 @@ export function BookSidebar({
                 : "Créez votre premier Book."}
             </p>
           ) : (
-            filteredItems.map((item, idx) => {
-              const isActive = item.score_id === activeScoreId;
-              return (
-                <div
-                  key={item.score_id}
-                  className={`book-item-card ${isActive ? "active" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="book-item-main"
-                    onClick={() => onSelectItem(item)}
-                  >
-                    <div className="book-item-head">
-                      <span className="book-item-index">{idx + 1}.</span>
-                      <span className="book-item-title">
-                        {item.custom_label || item.score_id}
-                      </span>
-                    </div>
-                    {(item.override_bpm || item.override_transposition) && (
-                      <div className="book-item-meta">
-                        {item.override_bpm ? (
-                          <span className="meta-pill">♩={item.override_bpm}</span>
-                        ) : null}
-                        {item.override_transposition ? (
-                          <span className="meta-pill">
-                            {item.override_transposition > 0
-                              ? `+${item.override_transposition}`
-                              : item.override_transposition}{" "}
-                            dt
-                          </span>
-                        ) : null}
-                      </div>
-                    )}
-                    {item.note ? (
-                      <p className="book-item-note">{item.note}</p>
-                    ) : null}
-                  </button>
-
-                  <div className="book-item-actions">
-                    <button
-                      type="button"
-                      className="icon-btn-xs"
-                      disabled={idx === 0 || filterQuery.length > 0}
-                      onClick={() =>
-                        onReorderItem(activeBook.book_id, idx, -1)
-                      }
-                      title="Monter"
-                      aria-label="Monter le morceau"
-                    >
-                      <ArrowUp size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn-xs"
-                      disabled={
-                        idx === filteredItems.length - 1 ||
-                        filterQuery.length > 0
-                      }
-                      onClick={() =>
-                        onReorderItem(activeBook.book_id, idx, 1)
-                      }
-                      title="Descendre"
-                      aria-label="Descendre le morceau"
-                    >
-                      <ArrowDown size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn-xs danger"
-                      onClick={() =>
-                        onRemoveItem(activeBook.book_id, item.score_id)
-                      }
-                      title="Retirer du Book"
-                      aria-label="Retirer du Book"
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })
+            <BookItemList
+              items={filteredItems}
+              activeScoreId={activeScoreId}
+              reorderable={filterQuery.trim().length === 0 && filteredItems.length > 1}
+              onSelect={onSelectItem}
+              onMove={(from, to) => onMoveItem(activeBook.book_id, from, to)}
+              onEdit={(item) => onEditItem(activeBook.book_id, item)}
+              onToggleLock={(item) => onToggleLockItem(activeBook.book_id, item.score_id)}
+              onRemove={(item) => onRemoveItem(activeBook.book_id, item.score_id)}
+            />
           )}
         </div>
       </div>

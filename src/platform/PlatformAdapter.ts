@@ -25,6 +25,8 @@ import type {
   SingingRequest,
   SingingStatus,
   AppUpdateStatus,
+  AssistantToolCall,
+  ClaudeDesktopStatus,
   AppUpdateProgress,
   SoundBankState,
   ProjectMeta,
@@ -86,6 +88,8 @@ export interface PlatformAdapter {
     listener: (event: OmrProgressEvent) => void,
   ): Promise<() => void>;
   loadProject(path: string): Promise<ProjectPayload>;
+  /** Lit un morceau sans l'ouvrir : le lecteur, les pupitres et le tempo ne changent pas. */
+  readProject(path: string): Promise<ProjectPayload>;
   saveProject(
     path: string,
     meta: ProjectMeta,
@@ -163,6 +167,19 @@ export interface PlatformAdapter {
   ): Promise<void>;
   setBpm(bpm: number): Promise<number>;
   setTransposition(semitones: number): Promise<void>;
+
+  // Assistant Claude (connecteur Claude Desktop)
+  /** Appels d'outils de Claude à exécuter sur la partition ouverte. */
+  onAssistantToolCall(listener: (call: AssistantToolCall) => void): Promise<() => void>;
+  /** Renvoie le résultat (contenu MCP) de l'appel `id`. */
+  assistantToolResult(id: number, result: unknown): Promise<void>;
+  /** État du raccordement à Claude Desktop (`null` si la plateforme ne le permet pas). */
+  claudeDesktopStatus(): Promise<ClaudeDesktopStatus | null>;
+  /** Raccorde l'application à Claude Desktop (redémarré s'il est ouvert). */
+  claudeDesktopConnect(): Promise<ClaudeDesktopStatus>;
+  claudeDesktopDisconnect(): Promise<ClaudeDesktopStatus>;
+  /** Ouvre Claude Desktop. */
+  claudeDesktopOpen(): Promise<void>;
 
   // Books & .choralbook
   listBooks(): Promise<BookPayload[]>;

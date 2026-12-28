@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Flag, Hourglass, Mic, Repeat, Trash2, Volume2, VolumeX, X } from "lucide-react";
+import { ChevronDown, Flag, Hourglass, Repeat, Speech, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { MetronomeIcon } from "./MetronomeIcon";
 import type { LoopRange, ProgressiveTempo } from "../services/playbackScheduler";
 import type { MetronomeSound } from "../types/choral";
@@ -276,7 +276,7 @@ export function RehearsalBar({
                 : `Tempo différent du chant (♩ ${singing.generatedBpm}) : lecture avec les instruments. Revenez à ♩ ${singing.generatedBpm} pour entendre le chant.`
           }
         >
-          <Mic size={13} />
+          <Speech size={13} />
           <span>
             {singing.generatedBpm === null ? "Chant" : singing.active ? "Chant" : `Chant ♩${singing.generatedBpm}`}
           </span>

@@ -84,6 +84,9 @@ pub struct BookItem {
     /// Repères nommés ajoutés par le musicien (« Refrain », « Coda »…).
     #[serde(default)]
     pub markers: Vec<ScoreMarker>,
+    /// Morceau verrouillé : ni modification de la partition, ni retrait du Book.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
